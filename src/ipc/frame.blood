@@ -38,10 +38,11 @@ priv fn Decoder.more(mut d: Decoder) -> Step {
     d.at = 0
     .More
 }
-priv fn Decoder.close(mut d: Decoder) -> Step {
+priv fn close_decoder(mut d: Decoder) -> Step {
     d.closed = true
     d.buf.clear()
     d.at = 0
+    d.discard = 0
     .Close
 }
 
@@ -54,7 +55,7 @@ pub fn Decoder.next(mut d: Decoder) -> Step {
         let r = std.bytes.Reader.new(d.buf.view_range(d.at, d.at + HEADER_LEN))
         let good = r.take(6) is .Some(magic) && std.bytes.cmp(magic, b"i3-ipc") == .Equal
         let (size, kind) = (r.u32_le() ?? 0, r.u32_le() ?? 0)
-        if !good { return d.close() }
+        if !good { return close_decoder(mut d) }
         let len = size.to_u64()
         if len <= MAX_BODY {
             if have - HEADER_LEN < len { return d.more() }
@@ -69,7 +70,7 @@ pub fn Decoder.next(mut d: Decoder) -> Step {
     let n = std.num.min(have, d.discard)
     d.at = d.at + n
     d.discard = d.discard - n
-    if d.discard == 0 { d.close() } else { d.more() }
+    if d.discard == 0 { close_decoder(mut d) } else { d.more() }
 }
 
 test "oversized body is counted down, then the stream closes" {

@@ -30,8 +30,7 @@ pub fn query(s: bloodward.command.Session, kind: u32, payload: str) -> Option<st
         GET_OUTPUTS => outputs(s),
         GET_TREE => tree(s),
         GET_MARKS => std.json.encode(marks(s.tree)),
-        // No `bar` block is parsed yet, so no ID can match.
-        GET_BAR_CONFIG => if payload.is_empty() { "[]" } else { r#"{ "success": false, "error": "No bar with that ID" }"# },
+        GET_BAR_CONFIG => bar_config(s.settings, payload),
         GET_VERSION => std.json.encode(Version {
             human_readable: "bloodward ${bloodward.command.VERSION}", variant: "bloodward"
             major: 0, minor: 1, patch: 0, loaded_config_file_name: s.config_path.clone()
@@ -46,17 +45,172 @@ pub fn query(s: bloodward.command.Session, kind: u32, payload: str) -> Option<st
     })
 }
 
+/// ref: sway/ipc-server.c:ipc_client_handle_command, sway/ipc-json.c:ipc_json_describe_bar_config
+priv fn bar_config(c: bloodward.command.SessionConfig, id: str) -> str {
+    if id.is_empty() { return std.json.encode(c.bars.map { bar => bar.id.clone() }) }
+    for bar in c.bars { if bar.id == id { return describe_bar(c, bar) } }
+    r#"{ "success": false, "error": "No bar with that ID" }"#
+}
+
+priv fn setting(options: [(str, str)], key: str) -> Option<str> {
+    for (k, v) in options { if k == key { return .Some(v.clone()) } }
+    .None
+}
+priv fn option_bool(v: str, default: bool) -> bool {
+    match std.text.ascii_lower_str(v) {
+        "1" | "yes" | "on" | "true" | "enable" | "enabled" | "active" => true,
+        "toggle" => !default,
+        _ => false,
+    }
+}
+priv fn pixels(v: str) -> i64 {
+    let s = std.text.ascii_lower_str(v)
+    let first: u64 = if s.starts_with("+") { 1 } else { 0 }
+    let end = if s.ends_with("px") { s.len() - 2 } else { s.len() }
+    std.num.parse_i64(s[first..end]) ?? 0
+}
+priv fn bar_gaps(mut w: std.json.Writer, value: str) {
+    let g = std.text.split(value, " ").map { v => pixels(v) }
+    // ref: sway/commands/bar/gaps.c:bar_cmd_gaps. Unspecified sides inherit preceding values.
+    let top = g.get(0) ?? 0
+    let right = g.get(1) ?? top
+    w.field_object("gaps") { mut w =>
+        w.field_i64("top", top)
+        w.field_i64("right", right)
+        w.field_i64("bottom", g.get(2) ?? top)
+        w.field_i64("left", g.get(3) ?? right)
+    }
+}
+priv fn bar_colors(mut w: std.json.Writer, options: [(str, str)]) {
+    w.field_object("colors") { mut w =>
+        for key in ["background", "statusline", "separator"] { w.field_str(key, setting(options, key) ?? "") }
+        for key in ["background", "statusline", "separator"] {
+            let focus = "focused_$key"
+            w.field_str(focus, setting(options, focus) ?? setting(options, key) ?? "")
+        }
+        for key in ["focused_workspace", "inactive_workspace", "active_workspace", "urgent_workspace", "binding_mode"] {
+            let fallback = if key == "binding_mode" { "urgent_workspace" } else { key }
+            let colors = std.text.split(setting(options, key) ?? setting(options, fallback) ?? "", " ")
+            for (i, suffix) in [(0u64, "border"), (1u64, "bg"), (2u64, "text")] {
+                w.field_str("${key}_$suffix", colors.get(i) ?? "")
+            }
+        }
+    }
+}
+
+@derive(std.Json) priv struct BarBinding { input_code: u64, event_code: u32, command: str, release: bool }
+@derive(std.Json) priv struct TrayBinding { input_code: u64, event_code: u32, command: str }
+// ref: sway/input/cursor.c:get_mouse_bindsym, sway/ipc-json.c:event_to_x11_button
+priv const BUTTON_CODES: [u32; 9] = [272, 274, 273, 768, 769, 770, 771, 275, 276]
+priv fn button_code(name: str) -> u32 {
+    if std.text.ascii_lower_str(name).starts_with("button") {
+        let n = std.num.parse_u64(name[6..name.len()]) ?? 0
+        return if n > 0 && n <= BUTTON_CODES.len() { BUTTON_CODES[n - 1] } else { 0 }
+    }
+    match name {
+        "BTN_LEFT" | "BTN_MOUSE" => 272, "BTN_RIGHT" => 273, "BTN_MIDDLE" => 274,
+        "BTN_SIDE" => 275, "BTN_EXTRA" => 276, "BTN_FORWARD" => 277, "BTN_BACK" => 278, "BTN_TASK" => 279,
+        "BTN_TOUCH" => 330, "BTN_STYLUS" => 331, "BTN_STYLUS2" => 332, "BTN_STYLUS3" => 329,
+        _ => 0,
+    }
+}
+priv fn bar_bindings(options: [(str, str)], tray: bool) -> Vec<BarBinding> {
+    let bindings: Vec<BarBinding> = []
+    for (kind, value) in options {
+        let (code, remove) = match (tray, kind) {
+            (false, "bindsym") | (true, "tray_bindsym") => (false, false),
+            (false, "bindcode") | (true, "tray_bindcode") => (true, false),
+            (false, "unbindsym") => (false, true), (false, "unbindcode") => (true, true),
+            _ => continue,
+        }
+        let release = value.starts_with("--release ")
+        let args = if release { value[10..value.len()] } else { value }
+        let end = args.find(" ") catch { std.NotFound {} => args.len() }
+        let name = args[0..end]
+        let event_code = if code { std.num.parse_u32(name) ?? 0 } else { button_code(name) }
+        if event_code == 0 { continue }
+        let i = bindings.find_index { b => b.event_code == event_code && b.release == release }
+        if remove { if i is .Some(at) { let _ = bindings.try_remove(at) }; continue }
+        let input_code: u64 = 0
+        for n in 0..BUTTON_CODES.len() { if BUTTON_CODES[n] == event_code { input_code = n + 1; break } }
+        let bind = BarBinding { input_code, event_code, command: args[std.num.min(end + 1, args.len())..args.len()].clone(), release }
+        if i is .Some(at) { bindings[at] = move bind } else { bindings.push(move bind) }
+    }
+    bindings
+}
+priv fn bar_outputs(options: [(str, str)], key: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for (k, name) in options {
+        if k != key { continue }
+        if key == "tray_output" {
+            if name == "*" || name == "none" || names == ["none"] { names.clear() }
+            if name != "*" { names.push(name.clone()) }
+        } else {
+            if name == "*" || names == ["*"] { names.clear() }
+            if !names.contains(name) { names.push(name.clone()) }
+        }
+    }
+    names
+}
+priv fn describe_bar(c: bloodward.command.SessionConfig, bar: bloodward.command.BarConfig) -> str {
+    let w = std.json.Writer.new()
+    let o = bar.settings
+    w.begin_object()
+    w.field_str("id", bar.id)
+    for key in ["mode", "hidden_state", "position"] { w.field_str(key, setting(o, key) ?? "") }
+    let status = setting(o, "status_command")
+    put_nullable(mut w, "status_command", if status == .Some("-") { .None } else { status })
+    let raw_font = setting(o, "font")
+    let pango_prefix = raw_font is .Some(font) && font.starts_with("pango:")
+    let font = raw_font ?? c.font
+    w.field_str("font", if pango_prefix { font[6..font.len()] } else { font })
+    bar_gaps(mut w, setting(o, "gaps") ?? "0")
+    if setting(o, "separator_symbol") is .Some(v) { w.field_str("separator_symbol", v) }
+    for (field, key) in [("bar_height", "height"), ("status_padding", "status_padding"), ("status_edge_padding", "status_edge_padding")] {
+        w.field_i64(field, pixels(setting(o, key) ?? "0"))
+    }
+    for key in ["wrap_scroll", "workspace_buttons", "strip_workspace_numbers", "strip_workspace_name"] {
+        w.field_bool(key, option_bool(setting(o, key) ?? "no", key == "workspace_buttons"))
+    }
+    w.field_i64("workspace_min_width", pixels(setting(o, "workspace_min_width") ?? "0"))
+    w.field_bool("binding_mode_indicator", option_bool(setting(o, "binding_mode_indicator") ?? "yes", true))
+    w.field_bool("verbose", option_bool(setting(o, "verbose") ?? "no", false))
+    // ref: sway/commands/bar/font.c:bar_cmd_font. Explicit markup overrides the font default.
+    let markup = if raw_font.is_some() { pango_prefix } else { c.pango_markup }
+    w.field_bool("pango_markup", if setting(o, "pango_markup") is .Some(v) { option_bool(v, markup) } else { markup })
+    bar_colors(mut w, o)
+    let bindings = bar_bindings(o, false)
+    if !bindings.is_empty() { w.field("bindings", bindings) }
+    let outputs = bar_outputs(o, "output")
+    if !outputs.is_empty() { w.field("outputs", outputs) }
+    let tray_outputs = bar_outputs(o, "tray_output")
+    if !tray_outputs.is_empty() { w.field("tray_outputs", tray_outputs) }
+    let tray_bindings = bar_bindings(o, true)
+    // ref: sway/commands/bar/tray_bind.c:tray_bind. New buttons are prepended.
+    tray_bindings.reverse()
+    if !tray_bindings.is_empty() {
+        w.field("tray_bindings", tray_bindings.map { b => TrayBinding { input_code: b.input_code, event_code: b.event_code, command: b.command.clone() } })
+    }
+    if setting(o, "icon_theme") is .Some(v) { w.field_str("icon_theme", v) }
+    w.field_i64("tray_padding", pixels(setting(o, "tray_padding") ?? "2"))
+    w.end_object()
+    w.finish()
+}
+
 /// What every node has, starting from i3's defaults.
 /// ref: sway/ipc-json.c:ipc_json_create_node
+@derive(Copy) priv enum NodeKind { Root, Output, Workspace, Container(ContainerKind) }
+@derive(Copy) priv enum ContainerKind { Tiling, Floating }
+
 priv struct Node {
-    id: u64, kind: str, orientation: str = "horizontal", percent: Option<f64> = .None, urgent: bool = false
+    id: u64, kind: NodeKind, layout: bloodward.tree.Layout = .Horiz, percent: Option<f64> = .None, urgent: bool = false
     marks: Vec<str> = []
     /// `.None` leaves `focused` for the caller to write, where Sway moves it to the end.
     focused: Option<bool> = .Some(false)
-    layout: str = "splith", border: str = "none", border_width: i32 = 0
-    rect: bloodward.tree.Rect, deco: bloodward.tree.Rect = .{}, window: bloodward.tree.Rect = .{}
-    name: Option<str> = .None, floating_nodes: Vec<std.SlotMap.Key<bloodward.tree.Container>> = [], focus: Vec<u64> = [], fullscreen: u64 = 0
-    sticky: bool = false, floating: Option<str> = .None, scratchpad: Option<str> = .None
+    border: bloodward.tree.Border = .None, border_width: i32 = 0
+    rect: bloodward.tree.Rect, deco: bloodward.tree.Rect = .{}, window: bloodward.tree.Rect = .{}, geometry: bloodward.tree.Rect = .{}
+    name: Option<str> = .None, floating_nodes: Vec<std.SlotMap.Key<bloodward.tree.Container>> = [], focus: Vec<u64> = []
+    fullscreen: bloodward.tree.FullscreenMode = .None, sticky: bool = false, scratchpad: bool = false
 }
 
 priv fn put_rect(mut w: std.json.Writer, name: str, r: bloodward.tree.Rect) {
@@ -75,33 +229,38 @@ priv fn put_nullable(mut w: std.json.Writer, name: str, v: Option<str>) {
 priv fn begin(mut w: std.json.Writer, s: bloodward.command.Session, n: Node, nodes: |mut std.json.Writer| -> ()) {
     w.begin_object()
     w.field_u64("id", n.id)
-    w.field_str("type", n.kind)
-    w.field_str("orientation", n.orientation)
+    w.field_str("type", match n.kind {
+        .Root => "root", .Output => "output", .Workspace => "workspace",
+        .Container(.Tiling) => "con", .Container(.Floating) => "floating_con",
+    })
+    w.field_str("orientation", match n.layout { .Horiz => "horizontal", .Vert => "vertical", _ => "none" })
     if n.percent is .Some(p) { w.field_f64("percent", p) } else { w.field_null("percent") }
     w.field_bool("urgent", n.urgent)
     w.field("marks", n.marks)
     if n.focused is .Some(f) { w.field_bool("focused", f) }
-    w.field_str("layout", n.layout)
-    w.field_str("border", n.border)
+    w.field_str("layout", if n.kind is .Output { "output" } else { n.layout.ipc_name() })
+    w.field_str("border", match n.border { .None => "none", .Pixel => "pixel", .Normal => "normal", .Csd => "csd" })
     w.field_i64("current_border_width", n.border_width.to_i64())
     put_rect(mut w, "rect", n.rect)
     put_rect(mut w, "deco_rect", n.deco)
     put_rect(mut w, "window_rect", n.window)
-    put_rect(mut w, "geometry", .{}) // the tree does not record a view's natural size yet
+    put_rect(mut w, "geometry", n.geometry)
     put_nullable(mut w, "name", n.name)
     w.field_null("window")
     w.field_array("nodes") { mut w => nodes(mut w) }
     w.field_array("floating_nodes") { mut w => for k in n.floating_nodes { container(mut w, s, k) } }
     w.field("focus", n.focus)
-    w.field_u64("fullscreen_mode", n.fullscreen)
+    w.field_u64("fullscreen_mode", match n.fullscreen { .None => 0, .Workspace => 1, .Global => 2 })
     w.field_bool("sticky", n.sticky)
-    put_nullable(mut w, "floating", n.floating)
-    put_nullable(mut w, "scratchpad_state", n.scratchpad)
+    if n.kind is .Container(kind) {
+        w.field_str("floating", match kind { .Tiling => "auto_off", .Floating => "user_on" })
+        w.field_str("scratchpad_state", if n.scratchpad { "fresh" } else { "none" })
+    } else {
+        w.field_null("floating")
+        w.field_null("scratchpad_state")
+    }
 }
 
-priv fn orientation(l: bloodward.tree.Layout) -> str {
-    match l { .Vert => "vertical", .Horiz => "horizontal", .None | .Stacked | .Tabbed => "none" }
-}
 priv fn is_focused(t: bloodward.tree.Tree, n: bloodward.tree.NodeRef) -> bool { t.seat_focus(t.default_seat) == .Some(n) }
 /// Sway truncates toward zero when a double becomes a `wlr_box` field.
 priv fn box_of(g: bloodward.tree.FRect) -> bloodward.tree.Rect {
@@ -116,7 +275,7 @@ priv fn share(width: f64, height: f64, parent: bloodward.tree.Rect) -> Option<f6
 priv fn tree(s: bloodward.command.Session) -> str {
     let w = std.json.Writer.new()
     let t = s.tree
-    let root = Node { id: t.root_id, kind: "root", focused: .Some(is_focused(t, .Root)), rect: t.rect, name: .Some("root"), focus: root_focus(t) }
+    let root = Node { id: t.root_id, kind: .Root, focused: .Some(is_focused(t, .Root)), rect: t.rect, name: .Some("root"), focus: root_focus(t) }
     begin(mut w, s, root) { mut w =>
         scratchpad(mut w, s)
         for k in t.outputs { output(mut w, s, k, false) }
@@ -155,8 +314,8 @@ priv fn scratchpad(mut w: std.json.Writer, s: bloodward.command.Session) {
         if t.containers_map.get_view(k) is .Some(c) { focus.push(c.id) }
     }
     focus.reverse()
-    let out = Node { id: bloodward.tree.I3_OUTPUT_ID, kind: "output", layout: "output", rect: t.rect, name: .Some("__i3"), focus: [bloodward.tree.I3_SCRATCH_ID] }
-    let ws = Node { id: bloodward.tree.I3_SCRATCH_ID, kind: "workspace", rect: t.rect, name: .Some("__i3_scratch"), floating_nodes: move hidden, focus: move focus, fullscreen: 1 }
+    let out = Node { id: bloodward.tree.I3_OUTPUT_ID, kind: .Output, rect: t.rect, name: .Some("__i3"), focus: [bloodward.tree.I3_SCRATCH_ID] }
+    let ws = Node { id: bloodward.tree.I3_SCRATCH_ID, kind: .Workspace, rect: t.rect, name: .Some("__i3_scratch"), floating_nodes: move hidden, focus: move focus, fullscreen: .Workspace }
     begin(mut w, s, out) { mut w =>
         begin(mut w, s, ws) { _ => () }
         w.end_object()
@@ -176,13 +335,36 @@ priv fn put_wlr_output(mut w: std.json.Writer) {
     }
 }
 
+/// Field-wise projection of command/config.blood:output_rule.
+priv fn output_field<T>(rules: [bloodward.command.OutputConfig], name: str, description: str,
+    value: |bloodward.command.OutputConfig| -> Option<T>) -> Option<T> {
+    let (connector, identifier): (Option<T>, Option<T>) = (.None, .None)
+    for r in rules {
+        let .Some(v) = value(r) else { continue }
+        if r.selector == "*" { connector = .Some(v); identifier = .None }
+        else if description != "" && r.selector == description { identifier = .Some(v) }
+        else if std.text.ascii_lower_str(r.selector) == name {
+            connector = .Some(v)
+            if r.live_name { identifier = .None }
+        }
+    }
+    if identifier.is_some() { identifier } else { connector }
+}
+
 /// `listing` is GET_OUTPUTS: no children, and `focused` means the output of the focused workspace.
 /// ref: sway/ipc-json.c:ipc_json_describe_enabled_output
 priv fn output(mut w: std.json.Writer, s: bloodward.command.Session, k: std.SlotMap.Key<bloodward.tree.Output>, listing: bool) {
     let t = s.tree
     let .Some(o) = t.outputs_map.get_view(k) else { return }
+    let rules = s.settings.outputs
+    let name = std.text.ascii_lower_str(o.name)
+    let description = ""
+    for physical in s.physical_outputs {
+        if physical.name == o.name { description = physical.description.clone(); break }
+    }
+    let power = output_field(rules, name, description) { r => r.power } ?? true
     let node = Node {
-        id: o.id, kind: "output", orientation: "none", layout: "output", rect: o.rect, name: .Some(o.name.clone())
+        id: o.id, kind: .Output, layout: .None, rect: o.rect, name: .Some(o.name.clone())
         percent: share(o.rect.width.to_f64(), o.rect.height.to_f64(), t.rect)
         focused: if listing { .None } else { .Some(is_focused(t, .Output(k))) }
         focus: t.direct_child_focus(t.default_seat, .Output(k))
@@ -190,23 +372,32 @@ priv fn output(mut w: std.json.Writer, s: bloodward.command.Session, k: std.Slot
     begin(mut w, s, node) { mut w => if !listing { for ws in o.workspaces { workspace(mut w, s, ws, false) } } }
     put_wlr_output(mut w)
     w.field_bool("non_desktop", false)
-    for name in ["active", "dpms", "power"] { w.field_bool(name, true) }
+    w.field_bool("active", true)
+    w.field_bool("dpms", power)
+    w.field_bool("power", power)
     w.field_f64("scale", o.scale)
-    w.field_str("scale_filter", "nearest")
-    w.field_str("transform", "normal")
+    let filter = output_field(rules, name, description) { r => setting(r.settings, "scale_filter") } ?? "smart"
+    w.field_str("scale_filter", if filter != "smart" { filter } else if o.scale.floor() == o.scale { "nearest" } else { "linear" })
+    let transform = output_field(rules, name, description) { r => r.transform.clone() } ?? "normal"
+    w.field_str("transform", transform)
     w.field_str("adaptive_sync_status", "disabled")
     if o.active_workspace is .Some(wk) && t.workspaces_map.get_view(wk) is .Some(ws) { w.field_str("current_workspace", ws.name) }
+    let rotated = transform == "90" || transform == "270" || transform == "flipped-90" || transform == "flipped-270"
+    let (logical_w, logical_h) = if rotated { (o.rect.height, o.rect.width) } else { (o.rect.width, o.rect.height) }
+    let (width, height, refresh) = output_field(rules, name, description) { r => r.mode } ?? ((logical_w.to_f64() * o.scale).round().to_i32(), (logical_h.to_f64() * o.scale).round().to_i32(), 0)
     w.field_object("current_mode") { mut w =>
-        w.field_i64("width", (o.rect.width.to_f64() * o.scale).round().to_i64())
-        w.field_i64("height", (o.rect.height.to_f64() * o.scale).round().to_i64())
-        w.field_u64("refresh", 0) // ref: wlroots/backend/headless/output.c:wlr_headless_add_output
+        w.field_i64("width", width.to_i64())
+        w.field_i64("height", height.to_i64())
+        w.field_i64("refresh", refresh.to_i64())
     }
-    w.field_u64("max_render_time", 0)
-    w.field_bool("allow_tearing", false)
+    let render_time = output_field(rules, name, description) { r => setting(r.settings, "max_render_time") } ?? "0"
+    w.field_i64("max_render_time", std.num.parse_i64(render_time) ?? 0)
+    let tearing = output_field(rules, name, description) { r => setting(r.settings, "allow_tearing") } ?? "no"
+    w.field_bool("allow_tearing", option_bool(tearing, false))
     w.field_bool("hdr", false)
     if listing {
         w.field_bool("focused", workspace_output(t, t.focused_workspace()) == .Some(k))
-        w.field_str("subpixel_hinting", "unknown")
+        w.field_str("subpixel_hinting", output_field(rules, name, description) { r => setting(r.settings, "subpixel") } ?? "unknown")
     }
     w.end_object()
 }
@@ -254,7 +445,7 @@ priv fn representation(t: bloodward.tree.Tree, l: bloodward.tree.Layout, kids: V
     let parts: Vec<str> = []
     for k in kids {
         let .Some(c) = t.containers_map.get_view(k) else { continue }
-        parts.push(if c.view_id is .Some(_) { c.app_id.clone() } else { representation(t, c.pending.layout, c.pending.children) })
+        parts.push(if c.view_id is .None { t.title_text(k) } else { app_id(c) ?? "(null)" })
     }
     let letter = match l { .Vert => "V", .Horiz => "H", .Tabbed => "T", .Stacked => "S", .None => "D" }
     "$letter[${std.text.join(parts, " ")}]"
@@ -266,16 +457,18 @@ priv fn workspace(mut w: std.json.Writer, s: bloodward.command.Session, k: std.S
     let t = s.tree
     let .Some(ws) = t.workspaces_map.get_view(k) else { return }
     let node = Node {
-        id: ws.id, kind: "workspace", orientation: orientation(ws.layout), layout: ws.layout.ipc_name(), urgent: ws.urgent
+        id: ws.id, kind: .Workspace, layout: ws.layout, urgent: ws.urgent
         focused: if listing { .None } else { .Some(is_focused(t, .Workspace(k))) }
-        rect: ws.rect, name: .Some(ws.name.clone()), floating_nodes: ws.floating.clone(), fullscreen: 1
+        rect: ws.rect, name: .Some(ws.name.clone()), floating_nodes: ws.floating.clone(), fullscreen: .Workspace
         focus: t.direct_child_focus(t.default_seat, .Workspace(k))
     }
     begin(mut w, s, node) { mut w => if !listing { for c in ws.tiling { container(mut w, s, c) } } }
     w.field_i64("num", number_of(ws.name))
     if ws.output is .Some(ok) && t.outputs_map.get_view(ok) is .Some(o) { w.field_str("output", o.name) } else { w.field_null("output") }
-    // Sway has none until a window has been here, and keeps an empty one after.
-    if ws.tiling.is_empty() && ws.floating.is_empty() { w.field_null("representation") } else { w.field_str("representation", representation(t, ws.layout, ws.tiling)) }
+    // Floating children don't enter the representation, but a floating-only workspace
+    // still has an empty tiling representation.
+    let has_representation = !ws.tiling.is_empty() || !ws.floating.is_empty()
+    put_nullable(mut w, "representation", if has_representation { .Some(representation(t, ws.layout, ws.tiling)) } else { .None })
     if listing {
         w.field_bool("focused", t.focused_workspace() == .Some(k))
         w.field_bool("visible", is_active(t, k))
@@ -321,10 +514,11 @@ priv fn placement(t: bloodward.tree.Tree, k: std.SlotMap.Key<bloodward.tree.Cont
 
 /// The title bar, relative to the parent.
 /// ref: sway/ipc-json.c:get_deco_rect
-priv fn deco_rect(t: bloodward.tree.Tree, k: std.SlotMap.Key<bloodward.tree.Container>, c: bloodward.tree.Container, at: Option<Placement>, title: i32) -> bloodward.tree.Rect {
+priv fn deco_rect(t: bloodward.tree.Tree, k: std.SlotMap.Key<bloodward.tree.Container>, c: bloodward.tree.Container, at: Option<Placement>, a: bloodward.tree.Arranger) -> bloodward.tree.Rect {
     let .Some(p) = at else { return .{} }
+    let title = a.titlebar_height
     let floating = is_floating(t, k)
-    let strip = (p.layout == .Tabbed || p.layout == .Stacked) && !floating
+    let strip = (p.layout == .Tabbed || p.layout == .Stacked) && !floating && (p.siblings.len() > 1 || !a.hide_lone_tab)
     if (!strip && border_of(c) != .Normal) || c.pending.fullscreen_mode != .None || c.pending.workspace is .None { return .{} }
     let g = c.pending.geom
     let r = bloodward.tree.Rect { x: (g.x - p.origin.0).to_i32(), y: (g.y - p.origin.1).to_i32(), width: g.width.to_i32(), height: title }
@@ -385,22 +579,21 @@ priv fn container(mut w: std.json.Writer, s: bloodward.command.Session, k: std.S
     let t = s.tree
     let .Some(c) = t.containers_map.get_view(k) else { return }
     let (view, floating, g, at) = (c.view_id is .Some(_), is_floating(t, k), c.pending.geom, placement(t, k, c))
-    let deco = deco_rect(t, k, c, at, s.arranger.titlebar_height)
+    let deco = deco_rect(t, k, c, at, s.arranger)
     let strip = deco.height * (if at is .Some(p) && p.layout == .Stacked { p.siblings.len().to_i32() } else { 1 })
     let rect = box_of(g)
     rect.y = rect.y + strip
     rect.height = rect.height - strip
     let node = Node {
-        id: c.id, kind: if floating { "floating_con" } else { "con" }, orientation: orientation(c.pending.layout)
+        id: c.id, kind: .Container(if floating { .Floating } else { .Tiling }), layout: c.pending.layout
         percent: if at is .Some(p) { share(g.width, g.height, p.rect) } else { .None }
-        urgent: is_urgent(t, c), marks: c.marks.clone(), focused: .Some(is_focused(t, .Container(k))), layout: c.pending.layout.ipc_name()
-        border: match border_of(c) { .None => "none", .Pixel => "pixel", .Normal => "normal", .Csd => "csd" }
-        border_width: if view { c.current.border_thickness } else { 0 }, rect, deco
+        urgent: is_urgent(t, c), marks: c.marks.clone(), focused: .Some(is_focused(t, .Container(k)))
+        border: border_of(c), border_width: if view { c.current.border_thickness } else { 0 }, rect, deco
         window: if view { window_rect(c, deco.height != 0 || border_of(c) == .Normal) } else { .{} }
+        geometry: .{ width: c.natural_width, height: c.natural_height }
         name: if view { .Some(c.title.clone()) } else { .None }
         focus: t.direct_child_focus(t.default_seat, .Container(k))
-        fullscreen: match c.pending.fullscreen_mode { .None => 0, .Workspace => 1, .Global => 2 }
-        sticky: c.is_sticky, floating: .Some(if floating { "user_on" } else { "auto_off" }), scratchpad: .Some(if c.scratchpad { "fresh" } else { "none" })
+        fullscreen: c.pending.fullscreen_mode, sticky: c.is_sticky, scratchpad: c.scratchpad
     }
     begin(mut w, s, node) { mut w => for kid in c.pending.children { container(mut w, s, kid) } }
     if view { put_view(mut w, c, is_visible(t, k)) }
@@ -417,10 +610,13 @@ priv fn window_rect(c: bloodward.tree.Container, titlebar: bool) -> bloodward.tr
     }
 }
 
+/// The tree uses an empty string for missing xdg-shell metadata.
+priv fn app_id(c: bloodward.tree.Container) -> Option<str> { if c.app_id.is_empty() { .None } else { .Some(c.app_id.clone()) } }
+
 /// The nulls and constants belong to protocols that are not advertised.
 priv fn put_view(mut w: std.json.Writer, c: bloodward.tree.Container, visible: bool) {
     w.field_i64("pid", c.pid.to_i64())
-    w.field_str("app_id", c.app_id)
+    put_nullable(mut w, "app_id", app_id(c))
     w.field_null("foreign_toplevel_identifier")
     w.field_bool("visible", visible)
     w.field_u64("max_render_time", 0)
@@ -481,4 +677,125 @@ priv fn container_marks(t: bloodward.tree.Tree, k: std.SlotMap.Key<bloodward.tre
     let .Some(c) = t.containers_map.get_view(k) else { return }
     for m in c.marks { out.push(m.clone()) }
     for kid in c.pending.children { container_marks(t, kid, mut out) }
+}
+
+test "ipc bar config lists configured IDs in order" {
+    let s = bloodward.command.Session { tree: bloodward.tree.Tree.new(), config_path: "", config_text: "" }
+    s.settings.bars = [bloodward.command.BarConfig { id: "bottom" }, bloodward.command.BarConfig { id: "top" }]
+    let ids = query(s, GET_BAR_CONFIG, "") ?? ""
+    assert (std.json.decode<Vec<str>>(ids) ?? []) == ["bottom", "top"]
+}
+
+test "ipc bar tray bindings have only Sway fields" {
+    let bar = bloodward.command.BarConfig { id: "bar-0", settings: [("tray_bindsym", "button1 Activate")] }
+    let json = std.json.Value.parse(describe_bar(.{}, bar))?
+    let bind = json.get("tray_bindings")?.at(0)?
+    assert bind.len() == 3
+    assert bind.get("input_code")?.as_i64() == .Some(1)
+    assert bind.get("event_code")?.as_i64() == .Some(272)
+    assert bind.get("command")?.as_str() == .Some("Activate")
+}
+
+test "ipc bar tray bindings prepend new buttons and update existing buttons in place" {
+    let bar = bloodward.command.BarConfig { id: "bar-0", settings: [
+        ("tray_bindsym", "button1 Activate"), ("tray_bindcode", "273 ContextMenu"), ("tray_bindcode", "272 nop"),
+    ] }
+    let tray = std.json.Value.parse(describe_bar(.{}, bar))?.get("tray_bindings")?
+    assert tray.len() == 2
+    assert tray.at(0)?.get("command")?.as_str() == .Some("ContextMenu")
+    assert tray.at(1)?.get("command")?.as_str() == .Some("nop")
+}
+
+test "ipc bar font prefix enables markup and a plain font does not inherit it" {
+    for (raw, want_markup) in [("pango:serif 12", true), ("serif 12", false)] {
+        let bar = bloodward.command.BarConfig { id: "bar-0", settings: [("font", raw.clone())] }
+        let json = std.json.Value.parse(describe_bar(.{ pango_markup: !want_markup }, bar))?
+        assert json.get("font")?.as_str() == .Some("serif 12")
+        assert json.get("pango_markup")?.as_bool() == .Some(want_markup)
+    }
+}
+
+test "ipc bar status command dash disables the command" {
+    let bar = bloodward.command.BarConfig { id: "bar-0", settings: [("status_command", "-")] }
+    assert std.json.Value.parse(describe_bar(.{}, bar))?.get("status_command")?.is_null()
+}
+
+test "ipc output power off preserves active output and physical mode" {
+    let s = bloodward.command.Session { tree: bloodward.tree.Tree.new(), config_path: "", config_text: "" }
+    let k = s.tree.add_output("HEADLESS-1", .{ width: 540, height: 960 }, true)?
+    let _ = s.tree.create_workspace(k, "1")?
+    s.tree.outputs_map.update(k) { mut o => o.scale = 2.0 }?
+    s.settings.outputs = [.{ selector: "*", power: .Some(false), mode: .Some((1920, 1080, 60000)), transform: .Some("90") }]
+    let o = std.json.Value.parse(query(s, GET_OUTPUTS, "") ?? "[]")?.at(0)?
+    assert o.get("active")?.as_bool() == .Some(true)
+    assert o.get("dpms")?.as_bool() == .Some(false) && o.get("power")?.as_bool() == .Some(false)
+    assert o.get("transform")?.as_str() == .Some("90")
+    assert o.get("current_mode")?.get("width")?.as_i64() == .Some(1920)
+    assert o.get("current_mode")?.get("refresh")?.as_i64() == .Some(60000)
+}
+
+test "ipc outputs match physical descriptions, not the tree identifier" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host } { provide { std.sys.MemFs() } {
+        for (selector, want) in [("Headless output 1", "90"), ("Unknown Unknown Unknown", "normal")] {
+            let physical: Vec<bloodward.wayland.output.Output> = [.{ number: 1, name: "HEADLESS-1", description: "Headless output 1", width: 1280, height: 720, refresh_mhz: 0, scale: 1 }]
+            std.sys.Fs.write("/config", std.bytes.of_str("output \"$selector\" transform 90\n"))?
+            let s = bloodward.command.Session.open(.Some("/config"), mut physical)?
+            let o = std.json.Value.parse(query(s, GET_OUTPUTS, "") ?? "[]")?.at(0)?
+            assert o.get("transform")?.as_str() == .Some(want.clone())
+        }
+    } }
+}
+
+test "ipc output live connector rules supersede only the fields they set" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } { provide { std.sys.MemFs() } {
+        let physical: Vec<bloodward.wayland.output.Output> = [.{ number: 1, name: "HEADLESS-1", description: "Headless output 1", width: 1280, height: 720, refresh_mhz: 0, scale: 1 }]
+        std.sys.Fs.write("/config", b"output \"Headless output 1\" transform 90 scale_filter linear\n")?
+        let s = bloodward.command.Session.open(.Some("/config"), mut physical)?
+        assert s.run("output headless-1 transform 180") == r#"[{"success":true}]"#
+        let o = std.json.Value.parse(query(s, GET_OUTPUTS, "") ?? "[]")?.at(0)?
+        assert o.get("transform")?.as_str() == .Some("180")
+        assert o.get("scale_filter")?.as_str() == .Some("linear")
+    } }
+}
+
+test "ipc tree keeps empty tiling representation on a floating-only workspace" {
+    let s = bloodward.command.Session { tree: bloodward.tree.Tree.new(), config_path: "", config_text: "" }
+    let o = s.tree.add_output("HEADLESS-1", .{ width: 1280, height: 720 }, true)?
+    let ws = s.tree.create_workspace(o, "1")?
+    let k = s.tree.create_view(1, "Window", "app")?
+    s.tree.add_floating(ws, k)?
+    let root = std.json.Value.parse(query(s, GET_TREE, "") ?? "{}")?
+    let workspace = root.get("nodes")?.at(1)?.get("nodes")?.at(0)?
+    assert workspace.get("representation")?.as_str() == .Some("H[]")
+}
+
+test "ipc tree reports zero window y for a hidden normal-border scratchpad view" {
+    let s = bloodward.command.Session { tree: bloodward.tree.Tree.new(), config_path: "", config_text: "" }
+    let o = s.tree.add_output("HEADLESS-1", .{ width: 1280, height: 720 }, true)?
+    let ws = s.tree.create_workspace(o, "1")?
+    let k = s.tree.create_view(1, "Window", "app")?
+    let _ = s.tree.add_tiling(ws, k, 0)?
+    s.tree.scratchpad_add(mut s.arranger, k)?
+    s.tree.containers_map.update(k) { mut c =>
+        c.current.border = .Normal
+        c.pending.content.y = c.pending.geom.y + 27.0
+    }?
+    let root = std.json.Value.parse(query(s, GET_TREE, "") ?? "{}")?
+    let view = root.get("nodes")?.at(0)?.get("nodes")?.at(0)?.get("floating_nodes")?.at(0)?
+    assert view.get("window_rect")?.get("y")?.as_i64() == .Some(0)
+}
+
+test "ipc tree reports natural geometry and null app id" {
+    let s = bloodward.command.Session { tree: bloodward.tree.Tree.new(), config_path: "", config_text: "" }
+    let o = s.tree.add_output("HEADLESS-1", .{ width: 1280, height: 720 }, true)?
+    let ws = s.tree.create_workspace(o, "1")?
+    let k = s.tree.create_view(1, "Window", "")?
+    let _ = s.tree.add_tiling(ws, k, 0)?
+    s.tree.containers_map.update(k) { mut c => c.natural_width = 696; c.natural_height = 491 }?
+    let root = std.json.Value.parse(query(s, GET_TREE, "") ?? "{}")?
+    let workspace = root.get("nodes")?.at(1)?.get("nodes")?.at(0)?
+    let view = workspace.get("nodes")?.at(0)?
+    assert view.get("geometry")?.get("width")?.as_i64() == .Some(696)
+    assert view.get("app_id")?.is_null()
+    assert workspace.get("representation")?.as_str() == .Some("H[(null)]")
 }

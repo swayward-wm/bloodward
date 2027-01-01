@@ -23,50 +23,85 @@ priv fn event_number(name: str) -> Option<u32> {
     }
 }
 
+@derive(Copy, Eq) priv enum ReadPhase {
+    Idle      // Waiting for readable interest.
+    Ready     // The poller reported input or a read-side error.
+    Buffered  // Decode before reading again (including after a frame budget cut).
+}
+@derive(Copy, Eq) priv enum ClientState {
+    Live(ReadPhase)   // Reading and writing normally.
+    Draining          // No more input; finish queued replies.
+    Muted(ReadPhase)  // Replies cannot be sent; keep reading and decoding until EOF/error.
+    Closed            // Nothing more can be sent or received.
+}
+
 priv linear struct Client {
     fd: std.os.Fd
     rx: Decoder
     tx: std.bytes.Bytes
     /// Subscribed events, one bit per event number.
     events: u32 = 0
-    /// The socket has something to read, or reported an error that reading will explain.
-    ready: bool = false
-    /// The frame budget ran out with input left over.
-    more: bool = false
-    /// Nothing else will be read. The client goes once its queue is empty.
-    eof: bool = false
-    /// Nothing else can be sent. Commands already sent to us still run.
-    mute: bool = false
+    state: ClientState = .Live(.Idle)
     /// What the poller watches for.
     watch: std.sys.Interest
 }
 
 priv fn Client.push(mut c: Client, kind: u32, body: [u8]) {
-    if c.mute { return }
+    if c.state is .Closed || c.state is .Muted(_) { return }
     encode(mut c.tx, kind, body)
     if c.tx.len() > MAX_QUEUED { c.hang_up() }
 }
 priv fn Client.hang_up(mut c: Client) {
-    c.eof = true
-    c.mute = true
-    c.more = false
+    c.state = .Closed
     c.tx.clear()
 }
 priv fn Client.receive(mut c: Client) needs { std.sys.Net } {
+    let muted = c.state is .Muted(_)
     try {
-        if std.sys.Net.recv_upto(c.fd, mut c.rx.buf, READ_BUDGET)? == 0 { c.eof = true }
+        if std.sys.Net.recv_upto(c.fd, mut c.rx.buf, READ_BUDGET)? == 0 {
+            // Only read when the decoder needed more bytes. EOF can therefore only leave
+            // an incomplete frame, including one we were discarding for the size limit.
+            // Spec 02 closes after draining; pinned Sway wire-fuzz times out on these half-closes.
+            let _ = close_decoder(mut c.rx)
+            c.state = if muted { .Closed } else { .Draining }
+        } else { c.state = if muted { .Muted(.Buffered) } else { .Live(.Buffered) } }
     } catch {
-        std.sys.IoError { kind, .. } => if kind != .WouldBlock && !kind.is_interrupted() { c.hang_up() },
+        std.sys.IoError { kind, .. } => {
+            if kind == .WouldBlock || kind.is_interrupted() { c.state = if muted { .Muted(.Idle) } else { .Live(.Idle) } }
+            else { c.hang_up() }
+        },
     }
 }
 priv fn Client.flush(mut c: Client) needs { std.sys.Net } {
     let sent: u64 = 0
     try {
         while sent < c.tx.len() { sent = sent + std.sys.Net.send_from(c.fd, c.tx, sent)? }
+        c.tx.clear()
     } catch {
-        std.sys.IoError { kind, .. } => if kind != .WouldBlock && !kind.is_interrupted() { c.mute = true },
+        std.sys.IoError { kind, .. } => {
+            if kind == .WouldBlock || kind.is_interrupted() { c.tx.consume(sent) }
+            else {
+                match c.state {
+                    .Live(phase) => { c.state = .Muted(phase); c.tx.clear() },
+                    .Muted(_) => c.tx.clear(),
+                    .Draining | .Closed => c.hang_up(),
+                }
+            }
+        },
     }
-    if c.mute { c.tx.clear() } else { c.tx.consume(sent) }
+}
+
+/// None means remove the client. Don't watch reads after EOF: they'd wake us forever.
+priv fn Client.interest(c: Client) -> Option<std.sys.Interest> {
+    match c.state {
+        .Closed => .None,
+        .Muted(_) => .Some(std.sys.Interest.of(.Readable)),
+        .Draining => if c.tx.is_empty() { .None } else { .Some(std.sys.Interest.of(.Writable)) },
+        .Live(_) => {
+            let reads = std.sys.Interest.of(.Readable)
+            .Some(if c.tx.is_empty() { reads } else { reads.with(.Writable) })
+        },
+    }
 }
 
 pub linear struct Server {
@@ -152,7 +187,15 @@ pub fn Server.turn(mut sv: Server, mut s: bloodward.command.Session, mut p: std.
     }
     for ev in ready {
         if ev.token.raw == token { sv.accept(mut p)? }
-        else if std.SlotMap.Key.from_raw<Client>(ev.token.raw) is .Some(k) { sv.with(k) { mut c => c.ready = true } }
+        else if (ev.readable || ev.hangup || ev.error) && std.SlotMap.Key.from_raw<Client>(ev.token.raw) is .Some(k) {
+            sv.with(k) { mut c =>
+                match c.state {
+                    .Live(.Idle) => c.state = .Live(.Ready),
+                    .Muted(.Idle) => c.state = .Muted(.Ready),
+                    _ => (),
+                }
+            }
+        }
     }
     let keys = sv.clients.keys_view().to_vec()
     for k in keys { sv.take_input(mut s, k) }
@@ -181,42 +224,43 @@ priv fn Server.accept(mut sv: Server, mut p: std.sys.Poller) needs { std.sys.Net
 
 /// Reads once, then handles up to a budget of frames in order.
 priv fn Server.take_input(mut sv: Server, mut s: bloodward.command.Session, k: std.SlotMap.Key<Client>) needs { bloodward.wayland.xkb.Xkb, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
-    sv.with(k) { mut c =>
-        if c.ready && !c.more && !c.eof { c.receive() }
-        c.ready = false
-        c.more = false
-    }
-    for n in 0..FRAME_BUDGET {
+    sv.with(k) { mut c => if c.state == .Live(.Ready) || c.state == .Muted(.Ready) { c.receive() } }
+    for _ in 0..FRAME_BUDGET {
         if !s.running { return }
-        let step = Step.More
-        sv.with(k) { mut c => step = c.rx.next() }
-        match move step {
-            .More => return,
-            .Close => { sv.with(k) { mut c => c.eof = true }; return },
-            .Frame { kind, body } => sv.handle(mut s, k, kind, body),
+        let frame: Option<(u32, Vec<u8>)> = .None
+        sv.with(k) { mut c =>
+            if c.state == .Live(.Buffered) || c.state == .Muted(.Buffered) {
+                let muted = c.state is .Muted(_)
+                match c.rx.next() {
+                    .More => c.state = if muted { .Muted(.Idle) } else { .Live(.Idle) },
+                    .Close => c.state = if muted { .Closed } else { .Draining },
+                    .Frame { kind, body } => frame = .Some((kind, body)),
+                }
+            }
         }
-        if n + 1 == FRAME_BUDGET { sv.with(k) { mut c => c.more = true } }
+        let .Some((kind, body)) = move frame else { return }
+        sv.handle(mut s, k, kind, body)
     }
 }
 
 /// Sends what fits, then closes the client or updates what the poller watches for.
 priv fn Server.settle(mut sv: Server, mut p: std.sys.Poller, k: std.SlotMap.Key<Client>) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    let (raw, more, finished, changed, watch) = (-1i32, false, false, false, std.sys.Interest.of(.Readable))
-    sv.with(k) { mut c =>
+    let (raw, more) = (-1i32, false)
+    let watch: Option<std.sys.Interest> = .None
+    let change: Option<std.sys.Interest> = .None
+    let found = sv.with(k) { mut c =>
         c.flush()
         raw = c.fd.borrow().raw_fd()
-        more = c.more
-        finished = c.eof && !c.more && c.tx.is_empty()
-        // After EOF the socket is always readable, which would wake us for nothing.
-        if !c.tx.is_empty() { watch = if c.eof { std.sys.Interest.of(.Writable) } else { watch.with(.Writable) } }
-        changed = watch != c.watch
-        c.watch = watch
+        more = c.state == .Live(.Buffered) || c.state == .Muted(.Buffered)
+        watch = c.interest()
+        if watch is .Some(next) && next != c.watch { change = .Some(next); c.watch = next }
     }
-    if finished {
+    if !found { return false }
+    if watch is .None {
         std.sys.Poll.deregister(mut p, raw)?
         if sv.clients.remove(k) is .Some(c) { drop_client(move c) }
-    } else if changed {
-        std.sys.Poll.modify(mut p, raw, .{ raw: k.raw() }, watch)?
+    } else if change is .Some(next) {
+        std.sys.Poll.modify(mut p, raw, .{ raw: k.raw() }, next)?
     }
     more
 }
@@ -259,6 +303,81 @@ priv fn parse_events(text: [u8]) -> (u32, bool) {
         else { return (mask, false) }
     }
     (mask, true)
+}
+
+test "ipc executes every accepted pipelined command after reply sends fail" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("XDG_RUNTIME_DIR", "/tmp")])?) } {
+            for count in [40i32, 100, 3000] {
+                let s = bloodward.command.Session { tree: bloodward.tree.Tree.new(), config_path: "", config_text: "" }
+                let o = s.tree.add_output("HEADLESS-1", .{ width: 1280, height: 720 }, true)?
+                let ws = s.tree.create_workspace(o, "1")?
+                let sv = Server.open()?
+                defer Server.close(move sv)?
+                let p = std.sys.Poll.open()?
+                defer std.sys.Poll.close(mut p)?
+                let token = std.u64.MAX
+                let ready: Vec<std.sys.PollEvent> = []
+                let _ = sv.turn(mut s, mut p, token, ready)?
+                let tx = std.bytes.Bytes.new()
+                for _ in 0..count.to_u64() { encode(mut tx, RUN_COMMAND, b"gaps inner all plus 1") }
+                {
+                    let peer = std.sys.Unix.connect(sv.path)?
+                    defer std.sys.Net.close_quiet(move peer)
+                    let _ = std.sys.Poll.wait(mut p, mut ready, .Some(0))?
+                    let _ = sv.turn(mut s, mut p, token, ready)?
+                    std.sys.Net.send(peer, tx.view_range(0, tx.len()))?
+                }
+                let more = false
+                for _ in 0..200 {
+                    if sv.clients.is_empty() { break }
+                    if more { more = sv.turn(mut s, mut p, token, [])? }
+                    else {
+                        let _ = std.sys.Poll.wait(mut p, mut ready, .Some(50))?
+                        more = sv.turn(mut s, mut p, token, ready)?
+                    }
+                }
+                let gaps = if s.tree.workspaces_map.get_view(ws) is .Some(workspace) { workspace.gaps_inner } else { -1 }
+                assert gaps == count
+                assert !more && sv.clients.is_empty()
+            }
+            // Two commands: second sent and peer closed after first is handled but before its reply flushes.
+            {
+                let s = bloodward.command.Session { tree: bloodward.tree.Tree.new(), config_path: "", config_text: "" }
+                let o = s.tree.add_output("HEADLESS-1", .{ width: 1280, height: 720 }, true)?
+                let ws = s.tree.create_workspace(o, "1")?
+                let sv = Server.open()?
+                defer Server.close(move sv)?
+                let p = std.sys.Poll.open()?
+                defer std.sys.Poll.close(mut p)?
+                let token = std.u64.MAX
+                let ready: Vec<std.sys.PollEvent> = []
+                let _ = sv.turn(mut s, mut p, token, ready)?
+                let one = std.bytes.Bytes.new()
+                encode(mut one, RUN_COMMAND, b"gaps inner all plus 1")
+                {
+                    let peer = std.sys.Unix.connect(sv.path)?
+                    defer std.sys.Net.close_quiet(move peer)
+                    let _ = std.sys.Poll.wait(mut p, mut ready, .Some(0))?
+                    let _ = sv.turn(mut s, mut p, token, ready)?
+                    std.sys.Net.send(peer, one.view_range(0, one.len()))?
+                    let _ = std.sys.Poll.wait(mut p, mut ready, .Some(50))?
+                    let k = sv.clients.keys_view()[0]
+                    sv.with(k) { mut c => c.state = .Live(.Ready) }
+                    sv.take_input(mut s, k)
+                    std.sys.Net.send(peer, one.view_range(0, one.len()))?
+                }
+                let k = sv.clients.keys_view()[0]
+                let _ = sv.settle(mut p, k)?
+                let _ = std.sys.Poll.wait(mut p, mut ready, .Some(50))?
+                let _ = sv.turn(mut s, mut p, token, ready)?
+                let _ = std.sys.Poll.wait(mut p, mut ready, .Some(50))?
+                let _ = sv.turn(mut s, mut p, token, ready)?
+                let gaps = if s.tree.workspaces_map.get_view(ws) is .Some(workspace) { workspace.gaps_inner } else { -1 }
+                assert gaps == 2 && sv.clients.is_empty()
+            }
+        }
+    }
 }
 
 test "subscribe keeps the names before a bad one" {
