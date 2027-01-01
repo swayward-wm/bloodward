@@ -1,0 +1,4 @@
+# Pango 1.58 initializes Fontconfig on a background GLib worker thread; short-lived
+# ASan unit tests can exit while that thread still holds a reference to FcConfig.
+leak:libfontconfig.so
+leak:libpangoft2-1.0.so
