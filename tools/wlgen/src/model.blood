@@ -1,0 +1,84 @@
+namespace wlgen
+
+pub struct Arg { pub name: str, pub kind: u8, pub iface: str, pub nullable: bool }
+pub struct Msg { pub name: str, pub since: u64, pub args: Vec<Arg> }
+pub struct Entry { pub name: str, pub value: str }
+pub struct Iface {
+    pub name: str
+    pub version: u64
+    pub requests: Vec<Msg>
+    pub events: Vec<Msg>
+    pub entries: Vec<Entry>
+}
+pub struct BadProtocol { pub what: str }
+
+/// wl_message signature letter for an `<arg type=...>`.
+pub fn kind_of(t: str) -> u8 fails { BadProtocol } {
+    match t {
+        "int" => 'i',
+        "uint" => 'u',
+        "fixed" => 'f',
+        "string" => 's',
+        "object" => 'o',
+        "new_id" => 'n',
+        "array" => 'a',
+        "fd" => 'h',
+        _ => { fail BadProtocol { what: t.clone() } }
+    }
+}
+
+priv fn attr(t: xml.Token, buf: [u8], name: str) -> str {
+    match t.attr(buf, name) {
+        .Some(a) => a.value(buf),
+        .None => "",
+    }
+}
+
+priv fn number(s: str, fallback: u64) -> u64 {
+    if s.is_empty() { fallback } else { std.num.parse_u64(s) ?? fallback }
+}
+
+/// Appends every interface of one protocol XML document to `out`.
+pub fn parse(src: [u8], mut out: Vec<Iface>) fails { xml.Error, BadProtocol } {
+    let sc = xml.Scanner.new()
+    sc.try_push(src)?
+    sc.finish()
+    let in_event = false
+    let enum_name = ""
+    while true {
+        let step = sc.next()?
+        let .Token { token } = step else { break }
+        let buf = sc.buffer()
+        if token.kind is .StartTag | .EmptyTag {
+            let name = attr(token, buf, "name")
+            if token.named(buf, "interface") {
+                out.push(Iface { name, version: number(attr(token, buf, "version"), 1), requests: [], events: [], entries: [] })
+            } else if token.named(buf, "request") || token.named(buf, "event") {
+                in_event = token.named(buf, "event")
+                let m = Msg { name, since: number(attr(token, buf, "since"), 1), args: [] }
+                let i = out.len() - 1
+                if in_event { out[i].events.push(move m) } else { out[i].requests.push(move m) }
+            } else if token.named(buf, "arg") {
+                let a = Arg {
+                    name
+                    kind: kind_of(attr(token, buf, "type"))?
+                    iface: attr(token, buf, "interface")
+                    nullable: attr(token, buf, "allow-null") == "true"
+                }
+                let i = out.len() - 1
+                if in_event {
+                    let j = out[i].events.len() - 1
+                    out[i].events[j].args.push(move a)
+                } else {
+                    let j = out[i].requests.len() - 1
+                    out[i].requests[j].args.push(move a)
+                }
+            } else if token.named(buf, "enum") {
+                enum_name = name
+            } else if token.named(buf, "entry") {
+                let i = out.len() - 1
+                out[i].entries.push(Entry { name: "${enum_name}_$name", value: attr(token, buf, "value") })
+            }
+        }
+    }
+}

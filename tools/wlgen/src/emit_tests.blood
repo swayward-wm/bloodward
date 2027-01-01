@@ -1,0 +1,10 @@
+namespace wlgen
+
+test "signature carries since, nullability and order" {
+    let src = "<protocol name='p'><interface name='a_b' version='2'><request name='r' since='2'><arg name='id' type='new_id' interface='a_b'/><arg name='s' type='string' allow-null='true'/></request></interface></protocol>"
+    let all: Vec<Iface> = []
+    parse(std.bytes.of_str(src), mut all)?
+    assert signature(all[0].requests[0]) == "2n?s"
+    assert pascal("a_b") == "AB"
+    assert emit(all).contains("Shim.msg(0, 0, c\"r\", c\"2n?s\", [0, -1])")
+}

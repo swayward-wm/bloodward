@@ -1,0 +1,64 @@
+namespace bloodward.wl
+
+/// The whole libwayland-server surface Blood sees.
+pub extern service Shim {
+    fn open(queue: u64) -> i32 = "bw_open"
+    fn socket() -> i32 = "bw_socket"
+    fn dispatch() -> i32 = "bw_dispatch"
+    fn flush() = "bw_flush"
+    fn serial() -> u32 = "bw_serial"
+    fn close() = "bw_close"
+    fn global(iface: u32, version: i32, token: u64) -> i32 = "bw_global"
+    fn global_remove(token: u64) = "bw_global_remove"
+    fn post(target: u64, op: u32, args: [u64], bytes: [u8]) -> i32 = "bw_post"
+    fn error(target: u64, code: u32, msg: std.ffi.CStr) = "bw_error"
+    fn destroy(target: u64) = "bw_destroy"
+    fn create(like: u64, iface: u32) -> u64 = "bw_create"
+    fn version(target: u64) -> i32 = "bw_version"
+    fn proto(n: u32) -> i32 = "bw_proto"
+    fn iface(i: u32, name: std.ffi.CStr, version: i32, requests: i32, events: i32) = "bw_iface"
+    fn msg(i: u32, m: u32, name: std.ffi.CStr, sig: std.ffi.CStr, types: [i32]) = "bw_msg"
+}
+
+/// Any resource whose interface the protocol leaves open.
+@derive(Copy, Eq, Hash, Show)
+pub struct Res { pub raw: u64 }
+
+const NIL: u64 = std.u64.MAX
+
+fn blob_view(slot: u64, b: [u8]) -> [u8] {
+    if slot == NIL { return b[0..0] }
+    let off = slot >> 32
+    b[off..off + (slot & 0xffff_ffff)]
+}
+fn blob(slot: u64, b: [u8]) -> Vec<u8> { blob_view(slot, b).to_vec() }
+fn text(slot: u64, b: [u8]) -> str fails { std.Malformed } { std.text.from_utf8_slice(blob_view(slot, b))? }
+fn opt_text(slot: u64, b: [u8]) -> Option<str> fails { std.Malformed } {
+    if slot == NIL { .None } else { .Some(text(slot, b)?) }
+}
+fn put_blob(mut out: std.bytes.Bytes, v: [u8]) -> u64 {
+    let off = out.len()
+    out.push_bytes(v)
+    off << 32 | v.len()
+}
+fn put_text(mut out: std.bytes.Bytes, s: str) -> u64 {
+    let off = out.len()
+    out.push_str(s)
+    out.push_byte(0)
+    off << 32 | s.len()
+}
+fn put_opt_text(mut out: std.bytes.Bytes, s: Option<str>) -> u64 {
+    if s is .Some(v) { put_text(mut out, v) } else { NIL }
+}
+
+test "decode attach" {
+    let r = WlSurface.decode(1, [0, 3, (-4i64).to_u64()], [])?
+    if r is .Attach { buffer, x, y } {
+        assert buffer is .None
+        assert x == 3 && y == -4
+    } else { assert false }
+}
+test "decode rejects bad utf8" {
+    let bad = try XdgToplevel.decode(2, [1], [0xffu8])
+    assert bad.is_err()
+}

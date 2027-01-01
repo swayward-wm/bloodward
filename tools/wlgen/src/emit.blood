@@ -1,0 +1,178 @@
+namespace wlgen
+
+/// `xdg_toplevel` -> `XdgToplevel`.
+pub fn pascal(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let up = true
+    for b in std.bytes.of_str(s) {
+        if b == '_' {
+            up = true
+        } else {
+            out.push_byte(if up && b >= 'a' && b <= 'z' { b - 32 } else { b })
+            up = false
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn upper(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) { out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b }) }
+    out.to_str() ?? ""
+}
+
+/// Argument names that are Blood keywords.
+pub fn ident(s: str) -> str {
+    match s {
+        "region" | "test" | "recur" | "type" | "view" | "move" | "mut" | "enum" | "struct" | "service" | "layer" => "r#$s",
+        _ => s.clone(),
+    }
+}
+
+pub fn signature(m: Msg) -> str {
+    let out = if m.since > 1 { "${m.since}" } else { "" }
+    for a in m.args {
+        if a.kind == 'n' && a.iface.is_empty() { out.push("su") }
+        if a.nullable { out.push("?") }
+        out.push_byte(a.kind & 127)
+    }
+    out
+}
+
+priv fn index_of(all: Vec<Iface>, name: str) -> i64 {
+    for i in 0..all.len() { if all[i].name == name { return i.to_i64() } }
+    -1
+}
+
+priv fn types(all: Vec<Iface>, m: Msg) -> str {
+    let v: Vec<str> = []
+    for a in m.args {
+        if a.kind == 'n' && a.iface.is_empty() {
+            v.push("-1")
+            v.push("-1")
+        }
+        v.push("${index_of(all, a.iface)}")
+    }
+    std.text.join(v, ", ")
+}
+
+priv fn field_type(a: Arg) -> str {
+    let base = match a.kind {
+        'i' | 'f' | 'h' => "i32",
+        'u' => "u32",
+        's' => "str",
+        'a' => "Vec<u8>",
+        _ => if a.iface.is_empty() { "Res" } else { pascal(a.iface) },
+    }
+    if a.nullable { "Option<$base>" } else { base }
+}
+
+priv fn decode_arg(a: Arg, i: u64) -> str {
+    match a.kind {
+        'i' | 'f' | 'h' => "a[$i].to_i32()",
+        'u' => "a[$i].to_u32()",
+        's' => if a.nullable { "opt_text(a[$i], b)?" } else { "text(a[$i], b)?" },
+        'a' => "blob(a[$i], b)",
+        _ => {
+            let t = if a.iface.is_empty() { "Res" } else { pascal(a.iface) }
+            if a.nullable { "if a[$i] == 0 { .None } else { .Some($t { raw: a[$i] }) }" } else { "$t { raw: a[$i] }" }
+        }
+    }
+}
+
+priv fn encode_arg(a: Arg) -> str {
+    let n = ident(a.name)
+    match a.kind {
+        'i' | 'f' | 'h' => "$n.to_i64().to_u64()",
+        'u' => "$n.to_u64()",
+        's' => if a.nullable { "put_opt_text(mut b, $n)" } else { "put_text(mut b, $n)" },
+        'a' => "put_blob(mut b, $n)",
+        _ => if a.nullable { "if $n is .Some(v) { v.raw } else { 0 }" } else { "$n.raw" },
+    }
+}
+
+priv fn emit_request(mut o: std.bytes.Bytes, f: Iface) {
+    let p = pascal(f.name)
+    if f.requests.is_empty() { return }
+    let owned = false
+    for m in f.requests { for a in m.args { if a.kind == 's' || a.kind == 'a' { owned = true } } }
+    if !owned { o.push_str("@derive(Copy)\n") }
+    o.push_str("pub enum ${p}Request {\n")
+    for m in f.requests {
+        let fields: Vec<str> = [("${ident(a.name)}: ${field_type(a)}") for a in m.args]
+        o.push_str(if fields.is_empty() { "    ${pascal(m.name)}\n" } else { "    ${pascal(m.name)} { ${std.text.join(fields, ", ")} }\n" })
+    }
+    o.push_str("}\n\npub fn $p.decode(op: u32, a: [u64], b: [u8]) -> ${p}Request fails { std.Malformed } {\n    match op {\n")
+    for k in 0..f.requests.len() {
+        let m = f.requests[k]
+        let fields: Vec<str> = [("${ident(m.args[i].name)}: ${decode_arg(m.args[i], i)}") for i in 0..m.args.len()]
+        let body = if fields.is_empty() { "${p}Request.${pascal(m.name)}" } else { "${p}Request.${pascal(m.name)} { ${std.text.join(fields, ", ")} }" }
+        o.push_str("        $k => $body,\n")
+    }
+    o.push_str("        _ => { fail std.Malformed { at: op.to_u64() } }\n    }\n}\n\n")
+}
+
+priv fn emit_events(mut o: std.bytes.Bytes, f: Iface) {
+    let p = pascal(f.name)
+    for k in 0..f.events.len() {
+        let m = f.events[k]
+        let params = "me: $p"
+        let blob = false
+        for a in m.args {
+            let ty = field_type(a)
+            params.push(", ${ident(a.name)}: ${if a.kind == 'a' { "[u8]" } else { ty }}")
+            if a.kind == 's' || a.kind == 'a' { blob = true }
+        }
+        let args: Vec<str> = [encode_arg(a) for a in m.args]
+        o.push_str("pub fn $p.send_${m.name}($params) needs { Shim } {\n")
+        if blob { o.push_str("    let b = std.bytes.Bytes.new()\n") }
+        let bytes = if blob { "b.view_of()" } else { "[]" }
+        o.push_str("    let args: [u64; ${args.len()}] = [${std.text.join(args, ", ")}]\n")
+        o.push_str("    let _ = Shim.post(me.raw, $k, args, $bytes)\n}\n\n")
+    }
+}
+
+/// Fds arrive owned. A request that is skipped or fails to decode must still close them.
+priv fn emit_close_fds(mut o: std.bytes.Bytes, all: Vec<Iface>) {
+    o.push_str("/// Closes the fds of a request nobody will decode.\npub fn close_fds(iface: u32, op: u32, a: [u64]) needs { std.os.Libc } {\n    match (iface, op) {\n")
+    for i in 0..all.len() {
+        for k in 0..all[i].requests.len() {
+            for n in 0..all[i].requests[k].args.len() {
+                if all[i].requests[k].args[n].kind == 'h' {
+                    o.push_str("        ($i, $k) => std.os.close_quiet(std.os.from_raw(a[$n].to_i32())),\n")
+                }
+            }
+        }
+    }
+    o.push_str("        _ => {}\n    }\n}\n\n")
+}
+
+pub fn emit(all: Vec<Iface>) -> str {
+    let o = std.bytes.Bytes.with_capacity(262144)
+    o.push_str("// Generated by tools/wlgen. Do not edit.\nnamespace bloodward.wl\n\n")
+    for i in 0..all.len() { o.push_str("pub const ${upper(all[i].name)}: u32 = $i\n") }
+    o.push_str("\n/// Publishes every wl_interface to the shim. Call once, before any global.\npub fn register() needs { Shim } {\n    let _ = Shim.proto(${all.len()})\n")
+    for i in 0..all.len() {
+        let f = all[i]
+        o.push_str("    Shim.iface($i, c\"${f.name}\", ${f.version}, ${f.requests.len()}, ${f.events.len()})\n")
+        let k: u64 = 0
+        for m in f.requests {
+            o.push_str("    Shim.msg($i, $k, c\"${m.name}\", c\"${signature(m)}\", [${types(all, m)}])\n")
+            k += 1
+        }
+        for m in f.events {
+            o.push_str("    Shim.msg($i, $k, c\"${m.name}\", c\"${signature(m)}\", [${types(all, m)}])\n")
+            k += 1
+        }
+    }
+    o.push_str("}\n\n")
+    emit_close_fds(mut o, all)
+    for f in all {
+        o.push_str("@derive(Copy, Eq, Hash, Show)\npub struct ${pascal(f.name)} { pub raw: u64 }\n")
+        for e in f.entries { o.push_str("pub const ${upper(f.name)}_${upper(e.name)}: u32 = ${e.value}\n") }
+        o.push_str("\n")
+        emit_request(mut o, f)
+        emit_events(mut o, f)
+    }
+    "${std.text.trim_end(o.to_str() ?? "")}\n"
+}
