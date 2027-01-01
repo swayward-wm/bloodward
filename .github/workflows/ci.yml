@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Deep fuzzing once a week; pushes and PRs run a fast 200-case budget.
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-and-test:
+    name: check, wlgen & unit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          show-progress: false
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - run: |
+          nix develop -c bash -euc '
+            cc -std=c11 -O2 -Wall -Wextra -Werror -c src/ffi/shim.c -o /dev/null
+            test "$(wc -l < src/ffi/shim.c)" -le 400
+            tools/wlgen/generate.sh --check
+            (cd tools/wlgen && blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test)
+            blood check
+            BLOOD_NO_VERDICT_CACHE=1 blood test
+          '
+
+  asan-and-gate:
+    name: ASan tests & Wayland integration gate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          show-progress: false
+      - uses: actions/checkout@v6
+        with:
+          repository: swayward-wm/sway-ipc-oracle
+          path: .oracle
+          show-progress: false
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - run: |
+          nix develop -c bash -euc '
+            BLOOD_NO_VERDICT_CACHE=1 blood test --asan
+            mkdir -p build
+            blood build bloodward.main --asan -o build/bw-asan
+            XDG_TOPLEVEL_FIXTURE_SOURCE="$PWD/.oracle/contrib/xdg-toplevel-fixture.c" \
+              timeout 90 tests/gate.sh build/bw-asan
+          '
+
+  fuzz:
+    name: VM fuzz targets
+    runs-on: ubuntu-24.04
+    env:
+      DEEP: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          show-progress: false
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - run: |
+          cases=200
+          if [ "$DEEP" = true ]; then cases=2000; fi
+          echo "fuzz budget: $cases cases per target"
+          nix develop -c bash -euc "
+            BLOOD_NO_VERDICT_CACHE=1 blood test --engine vm -k ipc_frame --fuzz $cases
+            BLOOD_NO_VERDICT_CACHE=1 blood test --engine vm -k lexer --fuzz $cases
+            BLOOD_NO_VERDICT_CACHE=1 blood test --engine vm -k criteria --fuzz $cases
+          "
+
+  release-build:
+    name: release build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          show-progress: false
+      - uses: cachix/install-nix-action@v31
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+      - run: |
+          nix develop -c bash -euc '
+            mkdir -p build
+            blood build bloodward.main --release -o build/bloodward
+            build/bloodward -v
+          '
