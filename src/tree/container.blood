@@ -378,8 +378,8 @@ priv fn move_to_ws(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, 
         let crosses = old.and_then { move w => output_of(t, .Workspace(w)) } != output_of(t, .Workspace(ws))
         t.add_floating(ws, k)?
         let refit = crosses && fullscreen_of(t, k) == .None
-        if refit { floating_fix_coordinates(mut t, mut a, k, from, to) }
-        if crosses && t.containers_map.get_view(k) is .Some(c) && c.scratchpad { set_transform(mut t, k, if refit { to } else { c.transform }) }
+        if refit { floating_fix_coordinates(mut t, k, from, to) }
+        if refit && in_scratchpad(t, k) { edit(mut t, k) { mut c => c.transform = to } }
     } else if is_empty(t, ws) && !t.container_is_view(k) {
         // A group that lands on an empty workspace becomes that workspace.
         t.detach_container(k)?
@@ -561,7 +561,6 @@ priv fn resize_floating(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Contain
     let shift = match edge { .Width | .Height => -grow / 2, .Edge(d) => if d.is_forward() { 0 } else { -grow } }
     stretch(mut t, k, along, shift.to_f64(), size_of(t, k, along) + grow.to_f64())
     stretch(mut t, k, !along, 0.0, size_of(t, k, !along) + across.to_f64())
-    keep_saved(t, mut a, k)
     t.arrange_container(mut a, k)
 }
 priv fn stretch(mut t: Tree, k: std.SlotMap.Key<Container>, horizontal: bool, shift: f64, size: f64) {
@@ -586,7 +585,7 @@ pub fn Tree.resize_set(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Containe
             stretch(mut t, k, horizontal, -((px.to_f64() - size).to_i32() / 2).to_f64(), px.to_f64())
         } else { resize_tiled(mut t, mut a, k, if horizontal { .Width } else { .Height }, (px.to_f64() - size).to_i32()) }
     }
-    if floating { keep_saved(t, mut a, k); t.arrange_container(mut a, k) }
+    if floating { t.arrange_container(mut a, k) }
 }
 
 // ---- marks, borders and titles

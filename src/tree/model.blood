@@ -8,7 +8,7 @@ pub const I3_SCRATCH_ID: u64 = 2147483646u64
 pub const I3_OUTPUT_ID: u64 = 2147483647u64
 
 @derive(Copy, Eq) pub struct Rect { pub x: i32 = 0, pub y: i32 = 0, pub width: i32 = 0, pub height: i32 = 0 }
-@derive(Copy) pub struct FRect { pub x: f64 = 0.0, pub y: f64 = 0.0, pub width: f64 = 0.0, pub height: f64 = 0.0 }
+@derive(Copy, Eq) pub struct FRect { pub x: f64 = 0.0, pub y: f64 = 0.0, pub width: f64 = 0.0, pub height: f64 = 0.0 }
 @derive(Copy, Eq) pub struct SideGaps { pub top: i32 = 0, pub right: i32 = 0, pub bottom: i32 = 0, pub left: i32 = 0 }
 
 // ref: include/sway/tree/container.h:sway_container_layout, sway_container_border, sway_fullscreen_mode
@@ -20,18 +20,24 @@ pub const I3_OUTPUT_ID: u64 = 2147483647u64
 pub fn Layout.ipc_name(l: Layout) -> str { match l { .None => "none", .Horiz => "splith", .Vert => "splitv", .Stacked => "stacked", .Tabbed => "tabbed" } }
 
 // ref: include/sway/tree/node.h:sway_node_type
-@derive(Copy, Eq, Hash) pub enum NodeRef { Root, Output(std.SlotMap.Key<Output>), Workspace(std.SlotMap.Key<Workspace>), Container(std.SlotMap.Key<Container>) }
+@derive(Copy, Eq, Hash, Show) pub enum NodeRef { Root, Output(std.SlotMap.Key<Output>), Workspace(std.SlotMap.Key<Workspace>), Container(std.SlotMap.Key<Container>) }
+
+/// What an output is. The fallback holds the workspaces that have no output and is never on.
+@derive(Copy, Eq) pub enum OutputLifecycle { Fallback, Attached, Destroying }
 
 // ref: include/sway/output.h:sway_output
 pub struct Output {
-    pub id: u64, pub name: str, pub enabled: bool = true, pub is_fallback: bool = false,
+    /// `identifier` is make, model and serial. Headless outputs have none, so they all share this one.
+    /// Only an attached output can be `enabled`, and exactly those that are make up `Tree.outputs`. This is
+    /// no `OutputLifecycle` because src/command/settings.blood sets it directly.
+    pub id: u64, pub name: str, pub identifier: str = "Unknown Unknown Unknown", pub lifecycle: OutputLifecycle = .Attached, pub enabled: bool = true,
     pub rect: Rect = Rect {}, pub usable_area: Rect = Rect {}, pub scale: f64 = 1.0,
     pub workspaces: Vec<std.SlotMap.Key<Workspace>> = [], pub active_workspace: Option<std.SlotMap.Key<Workspace>> = .None,
-    pub dirty: bool = false, pub destroying: bool = false, pub txn_refs: u32 = 0u32,
+    pub dirty: bool = false, pub txn_refs: u32 = 0u32,
 }
 
 // ref: include/sway/tree/workspace.h:sway_workspace_state, sway_workspace
-pub struct WorkspaceState {
+@derive(Eq) pub struct WorkspaceState {
     pub fullscreen: Option<std.SlotMap.Key<Container>> = .None, pub rect: Rect = Rect {},
     pub layout: Layout = .Horiz, pub focused: bool = false, pub output: Option<std.SlotMap.Key<Output>> = .None,
     pub floating: Vec<std.SlotMap.Key<Container>> = [], pub tiling: Vec<std.SlotMap.Key<Container>> = [],
@@ -47,7 +53,7 @@ pub struct Workspace {
 }
 
 // ref: include/sway/tree/container.h:sway_container_state, sway_container
-pub struct ContainerState {
+@derive(Eq) pub struct ContainerState {
     pub layout: Layout = .None, pub geom: FRect = FRect {}, pub content: FRect = FRect {},
     pub fullscreen_mode: FullscreenMode = .None, pub workspace: Option<std.SlotMap.Key<Workspace>> = .None,
     pub parent: Option<std.SlotMap.Key<Container>> = .None, pub children: Vec<std.SlotMap.Key<Container>> = [],
@@ -61,8 +67,8 @@ pub struct Container {
     pub using_csd: bool = false, pub saved_border: Border = .None,
     pub prev_split_layout: Layout = .None, pub is_sticky: bool = false, pub scratchpad: bool = false,
     /// `saved_geom` is the box from before fullscreen. `transform` is the box that the place of a
-    /// scratchpad window counts from, set while the usable area of its output began at `transform_at`.
-    pub saved_geom: FRect = FRect {}, pub transform: Rect = Rect {}, pub transform_at: Rect = Rect {},
+    /// scratchpad window counts from.
+    pub saved_geom: FRect = FRect {}, pub transform: Rect = Rect {},
     /// The size the client chose when it mapped. A side it left open is 0, and floats at the smallest size.
     pub natural_width: i32 = 0, pub natural_height: i32 = 0, pub width_fraction: f64 = 0.0, pub height_fraction: f64 = 0.0,
     pub alpha: f64 = 1.0, pub urgent: bool = false, pub urgent_timer: bool = false, pub marks: Vec<str> = [],
@@ -100,7 +106,7 @@ pub fn Tree.new() -> Tree {
     let seats_map = std.SlotMap.new<Seat>()
     let id_to_node = std.Map.new<u64, NodeRef>()
     id_to_node.insert(ROOT_NODE_ID, .Root)
-    let fallback_output = outputs_map.insert(Output { id: 2u64, name: "FALLBACK", enabled: false, is_fallback: true })
+    let fallback_output = outputs_map.insert(Output { id: 2u64, name: "FALLBACK", lifecycle: .Fallback, enabled: false })
     id_to_node.insert(2u64, .Output(fallback_output))
     let default_seat = seats_map.insert(Seat { name: "seat0" })
     Tree {
@@ -128,7 +134,7 @@ pub fn Tree.alloc_id(mut t: Tree) -> u64 fails { TreeError } {
 pub fn Tree.mark_dirty(mut t: Tree, n: NodeRef) {
     match n {
         .Root => (),
-        .Output(k) => { let _ = try_upd<Output>(mut t.outputs_map, k) { mut o => if !o.destroying { o.dirty = true } } },
+        .Output(k) => { let _ = try_upd<Output>(mut t.outputs_map, k) { mut o => if o.lifecycle != .Destroying { o.dirty = true } } },
         .Workspace(k) => { let _ = try_upd<Workspace>(mut t.workspaces_map, k) { mut w => if !w.destroying { w.dirty = true } } },
         .Container(k) => { let _ = try_upd<Container>(mut t.containers_map, k) { mut c => if !c.destroying { c.dirty = true } } },
     }
@@ -144,7 +150,7 @@ pub fn Tree.add_output(mut t: Tree, name: str, rect: Rect, enabled: bool) -> std
 // ref: sway/tree/workspace.c:workspace_create, workspace_detach
 pub fn Tree.create_workspace(mut t: Tree, out_k: std.SlotMap.Key<Output>, name: str) -> std.SlotMap.Key<Workspace> fails { TreeError } {
     let .Some(ov) = t.outputs_map.get_view(out_k) else { fail TreeError.NotFound {} }
-    if ov.destroying { fail TreeError.NotFound {} }
+    if ov.lifecycle == .Destroying { fail TreeError.NotFound {} }
     let (rect, id) = (ov.usable_area, t.alloc_id()?)
     let ws_k = t.workspaces_map.insert(Workspace { id, name: name.clone(), output: .Some(out_k), rect })
     t.id_to_node.insert(id, .Workspace(ws_k))
@@ -228,7 +234,7 @@ priv fn Tree.repair_fullscreen_reparent(mut t: Tree, k: std.SlotMap.Key<Containe
         (.Workspace, .Some(ws_k)) => {
             let prev = match t.workspaces_map.get_view(ws_k) { .Some(w) => w.fullscreen, .None => return }
             if prev == .Some(k) { return }; if prev is .Some(pk) { exit_fullscreen(mut t, pk) }
-            let _ = try_upd<Workspace>(mut t.workspaces_map, ws_k) { mut w => w.fullscreen = .Some(k) }
+            edit_ws(mut t, ws_k) { mut w => w.fullscreen = .Some(k) }
         },
         (.Global, .Some(_)) => { if t.fullscreen_global is .Some(gk) && gk != k { exit_fullscreen(mut t, gk) }; t.fullscreen_global = .Some(k) },
         _ => (),
@@ -240,10 +246,12 @@ priv fn Tree.propagate_workspace(mut t: Tree, root_k: std.SlotMap.Key<Container>
         let cur = try { stack.pop()? } catch { std.NotFound {} => break }
         let (old_ws, fs, kids) = match t.containers_map.get_view(cur) { .Some(c) => (c.pending.workspace, c.pending.fullscreen_mode, c.pending.children.clone()), .None => continue }
         if ws.is_none() {
-            if fs == .Workspace && old_ws is .Some(wk) { let _ = try_upd<Workspace>(mut t.workspaces_map, wk) { mut w => if w.fullscreen == .Some(cur) { w.fullscreen = .None } } }
+            if fs == .Workspace && old_ws is .Some(wk) { edit_ws(mut t, wk) { mut w => if w.fullscreen == .Some(cur) { w.fullscreen = .None } } }
             if fs == .Global && t.fullscreen_global == .Some(cur) { t.fullscreen_global = .None }
         }
         let _ = try_upd<Container>(mut t.containers_map, cur) { mut c => c.pending.workspace = ws }
+        // Sway marks only `root_k`, so what it published for the rest can name a workspace that is gone.
+        if old_ws != ws { t.mark_dirty(.Container(cur)) }
         if ws.is_some() { t.repair_fullscreen_reparent(cur) }
         for kid in kids { stack.push(kid) }
     }
@@ -434,13 +442,13 @@ pub fn Tree.container_by_mark(t: Tree, mark: str) -> Option<std.SlotMap.Key<Cont
 priv fn Tree.is_live_node(t: Tree, n: NodeRef) -> bool {
     match n {
         .Root => true, .Container(k) => t.is_live_container(k),
-        .Output(k) => match t.outputs_map.get_view(k) { .Some(o) => !o.destroying, .None => false },
+        .Output(k) => match t.outputs_map.get_view(k) { .Some(o) => o.lifecycle != .Destroying, .None => false },
         .Workspace(k) => match t.workspaces_map.get_view(k) { .Some(w) => !w.destroying, .None => false },
     }
 }
 // ref: sway/input/seat.c:handle_new_node, seat_node_from_node
 priv fn Tree.seat_append_all(mut t: Tree, target: NodeRef) { for sk in t.seats_map.keys_view().to_vec() { let _ = try_upd<Seat>(mut t.seats_map, sk) { mut s => if !s.focus_stack.contains(target) { s.focus_stack.push(target) } } } }
-priv fn Tree.seat_remove_all(mut t: Tree, target: NodeRef) { for sk in t.seats_map.keys_view().to_vec() { let _ = try_upd<Seat>(mut t.seats_map, sk) { mut s => let _ = vec_remove_item<NodeRef>(mut s.focus_stack, target) } } }
+fn Tree.seat_remove_all(mut t: Tree, target: NodeRef) { for sk in t.seats_map.keys_view().to_vec() { let _ = try_upd<Seat>(mut t.seats_map, sk) { mut s => let _ = vec_remove_item<NodeRef>(mut s.focus_stack, target) } } }
 
 // Only reorders the history. Commands use `set_focus` in focus.blood, which follows all of Sway's rules.
 // ref: sway/input/seat.c:seat_set_focus
@@ -539,6 +547,19 @@ pub fn Tree.check_invariants(t: Tree) -> Option<str> {
         for ck in w.floating { if !seen.insert(ck) || !(t.containers_map.get_view(ck) is .Some(c) && !c.destroying && c.pending.parent.is_none() && c.pending.workspace == .Some(wk)) { return .Some("floating forward mismatch") } }
         if w.fullscreen is .Some(fk) && !(t.containers_map.get_view(fk) is .Some(fc) && !fc.destroying && fc.pending.workspace == .Some(wk) && fc.pending.fullscreen_mode == .Workspace) { return .Some("ws fullscreen mismatch") }
     }
+    for ok in t.outputs { if !(t.outputs_map.get_view(ok) is .Some(o) && o.enabled && o.lifecycle == .Attached) { return .Some("enabled output list mismatch") } }
+    let (homes, kept) = (std.Set.new<std.SlotMap.Key<Workspace>>(), t.all_outputs.clone())
+    kept.push(t.fallback_output)
+    for ok in kept {
+        let .Some(o) = t.outputs_map.get_view(ok) else { return .Some("missing output") }
+        if ok == t.fallback_output && o.enabled { return .Some("fallback output enabled") }
+        if t.outputs.filter({ k => k == ok }).len() != (if o.enabled { 1 } else { 0 }) { return .Some("enabled output list mismatch") }
+        if o.lifecycle != (if ok == t.fallback_output { .Fallback } else { .Attached }) { return .Some("output lifecycle mismatch") }
+        if !o.enabled && o.lifecycle != .Fallback && o.workspaces.len() > 0u64 { return .Some("workspace on a disabled output") }
+        if !(if o.active_workspace is .Some(wk) { o.workspaces.contains(wk) } else { o.workspaces.is_empty() }) { return .Some("active workspace mismatch") }
+        for wk in o.workspaces { if !homes.insert(wk) || !(t.workspaces_map.get_view(wk) is .Some(w) && !w.destroying && w.output == .Some(ok)) { return .Some("output forward mismatch") } }
+    }
+    for wk in t.workspaces_map.keys_view() { if t.workspaces_map.get_view(wk) is .Some(w) && !w.destroying && !homes.contains(wk) { return .Some("workspace without an output") } }
     if t.fullscreen_global is .Some(gk) && !(t.containers_map.get_view(gk) is .Some(gc) && !gc.destroying && gc.pending.fullscreen_mode == .Global) { return .Some("global fullscreen mismatch") }
     for m in t.mark_owner.keys_view() { if !(t.mark_owner.lookup(m) is .Some(ck) && t.containers_map.get_view(ck) is .Some(c) && !c.destroying && c.marks.contains(m)) { return .Some("stale mark owner") } }
     for id in t.id_to_node.keys_view() { if !(t.id_to_node.lookup(id) is .Some(nr) && t.is_live_node(nr)) { return .Some("stale id entry") } }

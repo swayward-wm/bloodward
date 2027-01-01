@@ -1,0 +1,88 @@
+// The event loop on a virtual clock (Spec 04 §4): random commands and outputs against the real tree, arranger and barrier,
+// with clients that answer late, twice, out of order or never. Times are whole 10 ms, so that answers and deadlines often meet.
+namespace bloodward.verify_tests
+@derive(Copy) priv struct SimReply { due: u64, win: std.SlotMap.Key<bloodward.tree.Container>, serial: u32 } const SIM_TICK: u64 = 10_000_000
+priv struct Sim { t: bloodward.tree.Tree, a: bloodward.tree.Arranger, serial: u32 = 0, what: u64 = 0, asked: Map<std.SlotMap.Key<bloodward.tree.Container>, u32>, replies: Vec<SimReply> = [] }
+/// What a transaction publishes about one node: its state, and the child that it shows.
+@derive(Eq) priv enum SimState { Lost, Output(bloodward.tree.OutputState), Workspace(bloodward.tree.WorkspaceState), Container(bloodward.tree.ContainerState) }
+@derive(Eq) priv struct SimNode { state: SimState, active: Option<std.SlotMap.Key<bloodward.tree.Container>> }
+/// All that the barrier has on screen. `Lost` stands for a node without a state of its own.
+priv fn sim_shown(t: bloodward.tree.Tree, b: bloodward.tree.Barrier) -> Map<bloodward.tree.NodeRef, SimNode> {
+    let (out, all) = (Map.new<bloodward.tree.NodeRef, SimNode>(), b.shown.items()); for k in b.outputs.keys_view() { all.push(.Output(k)) }; for n in b.active_children.keys_view() { all.push(n) }
+    for n in all { if n == .Root { continue }; let state: SimState = match n {
+        .Output(k) => if b.outputs.get_cloned(k) is .Some(o) { .Output(o) } else { .Lost }, .Workspace(k) => if t.workspaces_map.get_view(k) is .Some(w) { .Workspace(w.current.clone()) } else { .Lost },
+        .Container(k) => if t.containers_map.get_view(k) is .Some(c) { .Container(c.current.clone()) } else { .Lost }, .Root => .Lost }; out.insert(n, SimNode { state, active: b.active_children.lookup(n) }) }
+    out }
+/// All that should be on screen once nothing is in flight. An output without workspaces may not have been shown yet.
+priv fn sim_wanted(t: bloodward.tree.Tree, b: bloodward.tree.Barrier) -> Map<bloodward.tree.NodeRef, SimNode> {
+    let (out, kids, order) = (Map.new<bloodward.tree.NodeRef, SimNode>(), Map.new<bloodward.tree.NodeRef, std.SlotMap.Key<bloodward.tree.Container>>(), if t.seats_map.get_view(t.default_seat) is .Some(s) { s.focus_stack.clone() } else { [] }); let head = order.get_cloned(0)
+    for n in order { if n is .Container(k) && !t.container_is_floating(k) && t.containers_map.get_view(k) is .Some(c) { if c.pending.parent is .Some(p) { let _ = kids.ensure(.Container(p), k) } else if c.pending.workspace is .Some(w) { let _ = kids.ensure(.Workspace(w), k) } } }
+    for k in t.outputs_map.keys_view() { if t.outputs_map.get_view(k) is .Some(o) && o.lifecycle != .Destroying && (b.shown.contains(.Output(k)) || !o.workspaces.is_empty()) { out.insert(.Output(k), SimNode { state: .Output(.{ workspaces: o.workspaces.clone(), active_workspace: o.active_workspace }), active: .None }) } }
+    for k in t.workspaces_map.keys_view() { let n = bloodward.tree.NodeRef.Workspace(k); if t.workspaces_map.get_view(k) is .Some(w) && !w.destroying { out.insert(n, SimNode { state: .Workspace(.{ fullscreen: w.fullscreen, rect: w.rect, layout: w.layout, focused: head == .Some(n), output: w.output, floating: w.floating.clone(), tiling: w.tiling.clone() }), active: kids.lookup(n) }) } }
+    for k in t.containers_map.keys_view() { let n = bloodward.tree.NodeRef.Container(k); if t.containers_map.get_view(k) is .Some(c) && !c.destroying { out.insert(n, SimNode { state: .Container(.{ focused: head == .Some(n), ..c.pending.clone() }), active: kids.lookup(n) }) } }
+    out }
+/// With nothing in flight, the screen shows the tree as it is, and nothing else.
+priv fn sim_behind(t: bloodward.tree.Tree, b: bloodward.tree.Barrier) -> Option<str> {
+    if b.deadline() is .Some(_) { return .None }; let (now, want) = (sim_shown(t, b), sim_wanted(t, b)); if now == want { return .None }
+    for n in want.keys_view() { if now.get_cloned(n) != want.get_cloned(n) { return .Some("never published: $n") } }; .Some("still on screen: ${now.keys().filter { n => !want.contains(n) }}") }
+/// What is wrong after a turn of the loop.
+priv fn sim_fault(s: Sim, b: bloodward.tree.Barrier, now: u64) -> Option<str> {
+    if s.t.check_invariants() is .Some(why) { return .Some(why) }
+    if !s.t.outputs.is_empty() && s.t.focused_workspace() is .None && s.t.fullscreen_global is .None { return .Some("focus on nothing") }
+    if (b.deadline() is .None) != b.waiters.is_empty() || (b.deadline() is .Some(d) && (d < now || d > now + bloodward.tree.TXN_TIMEOUT_NS)) { return .Some("deadline") }
+    for w in b.waiters { if !s.t.is_live_container(w.container) || w.serial is .None || w.serial != s.asked.lookup(w.container) { return .Some("waiter") } }
+    // What is on screen is one whole tree, never half of an old one.
+    for (k, o) in b.outputs.entries() { for w in o.workspaces { if !(s.t.workspaces_map.get_view(w) is .Some(x) && x.current.output == .Some(k)) { return .Some("torn output") } } }
+    for w in s.t.workspaces_map.keys_view() { if s.t.workspaces_map.get_view(w) is .Some(x) { for list in [x.current.tiling.clone(), x.current.floating.clone()] { for k in list { if !(s.t.containers_map.get_view(k) is .Some(c) && c.current.workspace == .Some(w) && c.current.parent is .None) { return .Some("torn workspace") } } } } }
+    for k in s.t.containers_map.keys_view() { if s.t.containers_map.get_view(k) is .Some(c) { for kid in c.current.children { if !(s.t.containers_map.get_view(kid) is .Some(x) && x.current.parent == .Some(k) && x.current.workspace == c.current.workspace) { return .Some("torn group") } } } }
+    .None }
+priv fn sim_command(mut s: Sim, mut d: std.Tape) fails { bloodward.tree.TreeError, bloodward.tree.Refused } {
+    let (seat, name) = (s.t.default_seat, "${d.pick(6) + 1}"); let here = s.t.seat_focus(seat) ?? .Root; let way = [bloodward.tree.Direction.Left, .Right, .Up, .Down][d.pick(4)]
+    let all = s.t.containers_map.keys_view().to_vec().filter { k => s.t.container_is_view(k) }; s.what = d.pick(24); let ws = s.t.focused_workspace(); let con = if here is .Container(k) { Option.Some(k) } else { Option<std.SlotMap.Key<bloodward.tree.Container>>.None }
+    if here == .Root && s.what < 20 { return } // nothing is plugged in
+    match s.what {
+        0 | 1 | 2 | 3 | 4 if all.len() < 9 => if ws is .Some(w) { let k = s.t.create_view(s.serial.to_u64(), "w", "w")?; let _ = (try s.t.containers_map.update(k) { mut c => c.natural_width = 300; c.natural_height = 200 }).ok(); let _ = s.t.add_tiling(w, k, d.pick(3))?; s.t.arrange_workspace(mut s.a, w); s.t.set_focus(mut s.a, seat, .Container(k))? },
+        0 | 1 | 2 | 3 | 4 | 5 | 6 => { if all.is_empty() { return }; let k = all[d.pick(all.len())]; let .Some(c) = s.t.containers_map.get_view(k) else { return }; let (p, w) = (c.pending.parent, c.pending.workspace)
+            s.t.destroy_container(mut s.a, k)?; if p is .Some(g) { s.t.reap(mut s.a, g)? } else if w is .Some(x) { s.t.consider_destroy(mut s.a, x)? }; s.t.arrange_root(mut s.a) },
+        7 | 8 => { let _ = s.t.switch_workspace(mut s.a, .Named(name), true)? }, 9 => s.t.move_container(mut s.a, here, .Workspace(.Named(name)), true)?, 10 => if con is .Some(k) { if s.t.container_is_floating(k) || s.t.container_is_scratchpad_hidden(k) { s.t.floating_move_by(mut s.a, k, way, 300)? } else { let _ = s.t.move_direction(mut s.a, k, way)? } }, 11 => s.t.focus_direction(mut s.a, here, way, true)?,
+        12 => s.t.fullscreen_toggle(mut s.a, here, d.pick(3) == 0)?, 13 => s.t.floating_toggle(mut s.a, here)?, 14 => if con is .Some(k) { s.t.sticky_toggle(mut s.a, k)? }, 15 => s.t.move_to_scratchpad(mut s.a, here)?, 16 => s.t.scratchpad_toggle(mut s.a, .None)?,
+        17 => s.t.split_node(mut s.a, here, .None)?, 18 => if ws is .Some(_) { s.t.change_layout(mut s.a, here, ["toggle", "all"])? }, 19 => if ws is .Some(w) { s.t.move_workspace(mut s.a, w, if d.pick(2) == 0 { "left" } else { "right" })? },
+        _ => { let all = s.t.all_outputs.clone(); let k = if all.len() < 3 { s.t.add_output(name, .{ width: 640, height: 480 }, false)? } else { all[d.pick(3)] }; let on = s.t.outputs.contains(k)
+            match d.pick(6) { 0 => s.t.output_begin_destroy(mut s.a, k)?, 1 => if on { s.t.output_disable(mut s.a, k)? }, 2 | 3 => if !on { s.t.output_enable(mut s.a, k)? }, _ => s.t.output_layout(mut s.a, k, .{ x: d.pick(3).to_i32() * 800, y: d.pick(2).to_i32() * 600, width: 400 + d.pick(5).to_i32() * 100, height: 600 }, .{ top: d.pick(2).to_i32() * 30 })? }; s.t.arrange_root(mut s.a) },
+    }
+}
+/// The end of a turn: publishes what changed, as `publish` in src/main.blood does, and lets the clients decide when to answer.
+priv fn sim_publish(mut s: Sim, mut d: std.Tape, mut hits: verify.ReachTracker, mut b: bloodward.tree.Barrier, shown: (u64, Map<bloodward.tree.NodeRef, SimNode>)) -> Option<str> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now(); let _ = hits.sometimes("queued", b.deadline() is .Some(_) && !s.t.dirty_nodes.is_empty()); b.commit_dirty(mut s.t, now, true)
+    for c in std.mem.take(mut b.configures) {
+        if !s.t.is_live_container(c.container) { continue }; s.serial = s.serial + 1; b.configured(c, s.serial); s.asked.insert(c.container, s.serial); if d.pick(8) == 0 { continue } // this client hangs
+        for _ in 0..1 + d.pick(5) / 4 { s.replies.push(SimReply { due: now + d.pick(26) * SIM_TICK, win: c.container, serial: s.serial }) } }
+    if sim_fault(s, b, now) is .Some(why) { .Some(why) } else if b.applied == shown.0 && sim_shown(s.t, b) != shown.1 { .Some("changed in flight") } else { sim_behind(s.t, b) } }
+/// Handles the answers and the deadline that are due by `until`, each at its own time and in either order when they meet.
+priv fn sim_wait(mut s: Sim, mut d: std.Tape, mut hits: verify.ReachTracker, mut b: bloodward.tree.Barrier, until: u64) -> Option<str> needs { std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl } {
+    loop {
+        let (at, first) = (until + 1, Option<u64>.None); for i in 0..s.replies.len() { if s.replies[i].due < at { at = s.replies[i].due; first = .Some(i) } }
+        let (due, now) = (b.deadline() ?? std.u64.MAX, std.sys.Clock.now()); let (early, tie) = (due < at || (due == at && d.pick(2) == 0), due == at); let next = if early { due } else { at }; if next > until { break .None }
+        std.sim.Env.advance_ns(next - now); let waits = first is .Some(i) && b.waiters.any({ w => w.container == s.replies[i].win && w.serial == .Some(s.replies[i].serial) })
+        let _ = hits.sometimes(if early { "deadline first" } else { "reply first" }, tie && waits); let shown = (b.applied, sim_shown(s.t, b))
+        if early { b.expire(mut s.t, next - 1); if b.deadline() != .Some(due) { break .Some("early timeout") }; b.expire(mut s.t, next); let _ = hits.sometimes("timeout", true) }
+        else if first is .Some(i) { let r = s.replies[i]; let _ = s.replies.try_remove(i); if b.committed(mut s.t, r.win, r.serial, next) != waits { break .Some("answer") }; let _ = hits.sometimes(if waits { "valid reply" } else { "stale reply" }, true) }
+        if sim_publish(mut s, mut d, mut hits, mut b, shown) is .Some(why) { break .Some(why) } } }
+/// One session, to what went wrong in it.
+priv fn sim_run(mut d: std.Tape, mut hits: verify.ReachTracker) -> str needs { std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl } {
+    let (s, b, bad) = (Sim { t: bloodward.tree.Tree.new(), a: bloodward.tree.Arranger.new(20), asked: Map.new<std.SlotMap.Key<bloodward.tree.Container>, u32>() }, bloodward.tree.Barrier.new(), ""); s.a.smart_gaps = if d.pick(2) == 0 { .On } else { .Off }; s.t.policy.gaps_inner = 8
+    for turn in 0..200u64 {
+        let until = std.sys.Clock.now() + d.pick(7) * SIM_TICK; if sim_wait(mut s, mut d, mut hits, mut b, until) is .Some(why) { bad = "turn $turn: $why"; break }; std.sim.Env.advance_ns(until - std.sys.Clock.now())
+        let shown = (b.applied, sim_shown(s.t, b)); try { sim_command(mut s, mut d)? } catch { bloodward.tree.Refused.Failure(_) | bloodward.tree.Refused.Invalid(_) => (), e => { bad = "turn $turn, command ${s.what}: $e" } }; if !bad.is_empty() { break }
+        if sim_publish(mut s, mut d, mut hits, mut b, shown) is .Some(why) { bad = "turn $turn, command ${s.what}: $why"; break }; let _ = hits.sometimes("no output", turn > 20 && s.t.outputs.is_empty()) }
+    if bad.is_empty() && sim_wait(mut s, mut d, mut hits, mut b, std.sys.Clock.now() + 4 * bloodward.tree.TXN_TIMEOUT_NS) is .Some(why) { bad = why }
+    let applied = b.applied // once nothing happens any more, the loop sleeps
+    b.commit_dirty(mut s.t, std.sys.Clock.now(), true); if bad.is_empty() && (b.deadline() is .Some(_) || b.applied != applied || !b.configures.is_empty()) { bad = "not idle" }; b.close(mut s.t)
+    let pinned = s.t.containers_map.values_view().any({ c => c.txn_refs != 0 || c.destroying }) || s.t.workspaces_map.values_view().any({ w => w.txn_refs != 0 || w.destroying }) || s.t.outputs_map.values_view().any({ o => o.txn_refs != 0 || o.lifecycle == .Destroying })
+    if bad.is_empty() && pinned { "leak" } else { bad } }
+@timeout(ms: 300000) test "sim_loop survives output, workspace and window churn" {
+    let reach = verify.ReachTracker.new(); for site in ["deadline first", "reply first", "timeout", "valid reply", "stale reply", "queued", "no output"] { reach.expect(.Sometimes, site) }
+    verify.simulate_with("sim_loop", .{ seed: 1, trials: 300, shrink_replays: 500 }, mut reach) { mut d, mut hits =>
+        let bad = provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } { std.sim.Env.seed(0); sim_run(mut d, mut hits) }
+        if bad.is_empty() { verify.Check.Pass } else { verify.Check.Fail { op: "sim_loop", kind: .Custom("fault"), detail: bad } }
+    }.assert_ok() }

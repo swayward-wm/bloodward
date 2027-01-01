@@ -51,7 +51,6 @@ priv fn set_floating(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>
         if csd { edit(mut t, k) { mut c => c.saved_border = c.pending.border; c.pending.border = .Csd } }
         default_size(mut t, k, a.titlebar_height)
         resize_and_center(mut t, k, a.titlebar_height)
-        keep_saved(t, mut a, k)
         if parent is .Some(p) {
             if had_focus { t.seat_set_raw_focus(seat, .Container(p))?; t.seat_set_raw_focus(seat, .Container(k))? }
             t.reap(mut a, p)?
@@ -133,7 +132,7 @@ priv fn resize_and_center(mut t: Tree, k: std.SlotMap.Key<Container>, titlebar: 
 
 /// The output that shows a workspace, as a box. Empty if there is none.
 priv fn screen_of(t: Tree, ws: Option<std.SlotMap.Key<Workspace>>) -> Rect {
-    if ws is .Some(k) && output_of(t, .Workspace(k)) is .Some(o) && t.outputs_map.get_view(o) is .Some(out) && !out.is_fallback { out.rect } else { .{} }
+    if ws is .Some(k) && output_of(t, .Workspace(k)) is .Some(o) && t.outputs_map.get_view(o) is .Some(out) && out.lifecycle != .Fallback { out.rect } else { .{} }
 }
 priv fn centred(g: FRect, r: Rect) -> FRect { .{ x: r.x.to_f64() + (r.width.to_f64() - g.width) / 2.0, y: r.y.to_f64() + (r.height.to_f64() - g.height) / 2.0, ..g } }
 /// The output under the middle of a box, or else the closest one.
@@ -153,33 +152,27 @@ priv fn subtree(t: Tree, k: std.SlotMap.Key<Container>) -> Vec<std.SlotMap.Key<C
     for kid in children(t, k) { for x in subtree(t, kid) { out.push(x) } }
     out
 }
-/// The arranger saves any box of a fullscreen container that it did not set itself. Call this after
-/// changing one: the container must still return to the box from before.
-priv fn keep_saved(t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) {
-    if t.containers_map.get_view(k) is .Some(c) && c.pending.fullscreen_mode != .None { a.filled.insert(k, to_box(c.pending.geom)) }
-}
 /// Moves a container to a corner, and its contents along. It stays on its workspace.
 /// ref: sway/tree/container.c:container_floating_translate
-priv fn place_at(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, x: f64, y: f64) {
+priv fn place_at(mut t: Tree, k: std.SlotMap.Key<Container>, x: f64, y: f64) {
     let .Some(c) = t.containers_map.get_view(k) else { return }
     let (dx, dy) = (x - c.pending.geom.x, y - c.pending.geom.y)
     for n in subtree(t, k) {
         edit(mut t, n) { mut c => c.pending.geom.x = c.pending.geom.x + dx; c.pending.geom.y = c.pending.geom.y + dy; c.pending.content.x = c.pending.content.x + dx; c.pending.content.y = c.pending.content.y + dy }
-        keep_saved(t, mut a, n)
     }
 }
 /// ref: sway/tree/container.c:container_floating_move_to_center
-priv fn place_in_middle(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) {
+priv fn place_in_middle(mut t: Tree, k: std.SlotMap.Key<Container>) {
     let to = centred(.{ width: size_of(t, k, true), height: size_of(t, k, false) }, box_of(t, ws_of(t, k)))
-    place_at(mut t, mut a, k, to.x, to.y)
+    place_at(mut t, k, to.x, to.y)
 }
 /// Keeps the middle of a window at the same relative place when it goes from one box to another.
 /// ref: sway/tree/container.c:floating_fix_coordinates
-priv fn floating_fix_coordinates(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, old: Rect, new: Rect) {
-    if old.width == 0 || old.height == 0 { place_in_middle(mut t, mut a, k); return }
+priv fn floating_fix_coordinates(mut t: Tree, k: std.SlotMap.Key<Container>, old: Rect, new: Rect) {
+    if old.width == 0 || old.height == 0 { place_in_middle(mut t, k); return }
     let .Some(c) = t.containers_map.get_view(k) else { return }
     let to = follow(c.pending.geom, old, new)
-    place_at(mut t, mut a, k, to.x, to.y)
+    place_at(mut t, k, to.x, to.y)
 }
 
 /// Moves a floating window to a corner in layout coordinates. It joins the workspace that the
@@ -187,13 +180,13 @@ priv fn floating_fix_coordinates(mut t: Tree, mut a: Arranger, k: std.SlotMap.Ke
 /// ref: sway/tree/container.c:container_floating_move_to
 pub fn Tree.floating_move_to(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, x: f64, y: f64) fails { TreeError } {
     if !floats(t, k) { fail TreeError.InvalidTarget {} }
-    place_at(mut t, mut a, k, x, y)
+    place_at(mut t, k, x, y)
     let .Some(c) = t.containers_map.get_view(k) else { return }
     let .Some(old) = c.pending.workspace else { return } // hidden in the scratchpad
     let .Some(new) = output_under(t, c.pending.geom).and_then { move o => shown_by(t, o) } else { return }
     if new == old { return }
     t.add_floating(new, k)?
-    if in_scratchpad(t, k) { set_transform(mut t, k, screen_of(t, .Some(new))) }
+    if in_scratchpad(t, k) { let screen = screen_of(t, .Some(new)); edit(mut t, k) { mut c => c.transform = screen } }
     for ws in [old, new] { t.arrange_workspace(mut a, ws); t.detect_urgent(ws) }
 }
 

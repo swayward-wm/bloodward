@@ -12,7 +12,7 @@ namespace bloodward.tree
 pub const TXN_TIMEOUT_NS: u64 = 200_000_000
 
 /// ref: include/sway/output.h:sway_output_state
-pub struct OutputState { pub workspaces: Vec<std.SlotMap.Key<Workspace>> = [], pub active_workspace: Option<std.SlotMap.Key<Workspace>> = .None }
+@derive(Eq) pub struct OutputState { pub workspaces: Vec<std.SlotMap.Key<Workspace>> = [], pub active_workspace: Option<std.SlotMap.Key<Workspace>> = .None }
 
 /// A client must be told its new box. The sender also sends it frame callbacks, so that it
 /// can draw while its old buffer is on screen.
@@ -198,7 +198,7 @@ priv fn snapshot(mut t: Tree, n: NodeRef) -> Option<Instruction> {
         .Output(k) => {
             let _ = try_upd<Output>(mut t.outputs_map, k) { mut o => o.dirty = false }
             let .Some(o) = t.outputs_map.get_view(k) else { return .None }
-            .Some(Instruction { node: n, state: .Output(OutputState { workspaces: o.workspaces.clone(), active_workspace: o.active_workspace }), tombstone: o.destroying })
+            .Some(Instruction { node: n, state: .Output(OutputState { workspaces: o.workspaces.clone(), active_workspace: o.active_workspace }), tombstone: o.lifecycle == .Destroying })
         },
         .Workspace(k) => {
             let _ = try_upd<Workspace>(mut t.workspaces_map, k) { mut w => w.dirty = false }
@@ -234,7 +234,7 @@ priv fn unpin(mut t: Tree, n: NodeRef) {
     match n {
         .Root => (),
         .Output(k) => {
-            let _ = try_upd<Output>(mut t.outputs_map, k) { mut o => o.txn_refs = o.txn_refs - 1; reap = o.destroying && o.txn_refs == 0 }
+            let _ = try_upd<Output>(mut t.outputs_map, k) { mut o => o.txn_refs = o.txn_refs - 1; reap = o.lifecycle == .Destroying && o.txn_refs == 0 }
             if reap { let _ = t.outputs_map.remove(k) }
         },
         .Workspace(k) => {
@@ -323,4 +323,28 @@ test "barrier publishes a change of focus alone" {
     assert b.active_children.lookup(.Container(group)) == .Some(x) && b.active_children.lookup(.Workspace(ws)) == .Some(one)
     assert t.containers_map.get_view(one) is .Some(c) && c.current.focused && t.containers_map.get_view(y) is .Some(d) && !d.current.focused
     b.close(mut t)
+}
+test "barrier publishes an unplugged output and its workspaces at once" {
+    let (t, a, l, r) = side_by_side()?
+    t.focus_output(mut a, "R")?
+    let k = open_view(mut t, mut a, "x")?
+    t.output_layout(mut a, r, rect(1280, 0, 800, 600), .{})?
+    let b = Barrier.new()
+    b.commit_dirty(mut t, 0, true)
+    b.expire(mut t, TXN_TIMEOUT_NS)
+    let ws = ws_of(t, k) ?? t.workspaces_map.keys_view()[0]
+    assert b.outputs.get_view(r) is .Some(o) && o.active_workspace == .Some(ws)
+    b.configures.clear()
+    let gone = try t.output_begin_destroy(mut a, r)
+    for now in [1u64, 2] { t.arrange_root(mut a); b.commit_dirty(mut t, now, true) } // the second waits its turn
+    assert gone.is_ok() && b.configures.len() == 1 && b.configures[0].content.width == 1276.0 && b.applied == 1
+    // Until the window answers, the old output still shows it.
+    assert t.outputs_map.contains(r) && b.outputs.get_view(r) is .Some(o) && o.workspaces == [ws]
+    assert t.workspaces_map.get_view(ws) is .Some(w) && w.output == .Some(l) && w.current.output == .Some(r)
+    b.configured(b.configures[0], 7)
+    assert b.committed(mut t, k, 7, 3) && b.applied == 3 && b.deadline() is .None
+    assert !t.outputs_map.contains(r) && !b.outputs.contains(r) && t.workspaces_map.len() == 1
+    assert b.outputs.get_view(l) is .Some(o) && o.workspaces == [ws] && t.workspaces_map.get_view(ws) is .Some(w) && w.current.output == .Some(l)
+    b.close(mut t)
+    assert t.outputs_map.get_view(l) is .Some(o) && o.txn_refs == 0 && t.check_invariants() is .None
 }

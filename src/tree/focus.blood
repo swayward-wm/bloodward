@@ -87,7 +87,7 @@ priv fn parent_of(t: Tree, n: NodeRef) -> Option<NodeRef> {
 priv fn inside(t: Tree, n: NodeRef, outer: NodeRef) -> bool {
     let at = Option.Some(n)
     while at is .Some(x) {
-        if outer == .Root && x is .Container(k) && fullscreen_of(t, k) == .Global { return true }
+        if outer == .Root && x is .Container(k) && t.fullscreen_global == .Some(k) { return true }
         at = parent_of(t, x)
         if at == .Some(outer) { return true }
     }
@@ -150,7 +150,9 @@ priv fn shown_by(t: Tree, out: std.SlotMap.Key<Output>) -> Option<std.SlotMap.Ke
 }
 /// Copies that answer to `Output.active_workspace`, which layout, IPC and the barrier read.
 priv fn sync_active(mut t: Tree) {
-    for k in t.outputs.clone() {
+    let all = t.outputs.clone()
+    all.push(t.fallback_output)
+    for k in all {
         let ws = shown_by(t, k)
         if t.outputs_map.get_view(k) is .Some(o) && o.active_workspace == ws { continue }
         let _ = try_upd<Output>(mut t.outputs_map, k) { mut o => o.active_workspace = ws }
@@ -178,8 +180,15 @@ pub fn Tree.set_focus(mut t: Tree, mut a: Arranger, seat: std.SlotMap.Key<Seat>,
     if t.seat_focus(seat) == .Some(n) { return }
     refocus(mut t, mut a, seat, n)?
 }
+/// `n`, or what has the focus in the fullscreen container that covers it. Sway refuses to focus a
+/// covered window, and can so leave the focus on one that has just been hidden, or nowhere.
+priv fn uncovered(t: Tree, seat: std.SlotMap.Key<Seat>, n: NodeRef) -> NodeRef {
+    if n is .Container(k) && obstructing(t, k) is .Some(fs) { last_focus(t, seat, .Container(fs)) ?? n } else { n }
+}
 /// `set_focus` for a node that may already lead the focus order.
-priv fn refocus(mut t: Tree, mut a: Arranger, seat: std.SlotMap.Key<Seat>, n: NodeRef) fails { TreeError } {
+priv fn refocus(mut t: Tree, mut a: Arranger, seat: std.SlotMap.Key<Seat>, n: NodeRef) fails { TreeError } { refocus_from(mut t, mut a, seat, focused_last(t, seat), n)? }
+/// `was` is the workspace that the seat was on.
+priv fn refocus_from(mut t: Tree, mut a: Arranger, seat: std.SlotMap.Key<Seat>, was: Option<std.SlotMap.Key<Workspace>>, n: NodeRef) fails { TreeError } {
     let (con, ws) = match n {
         .Container(k) => (Option.Some(k), ws_of(t, k)),
         .Workspace(k) => (Option<std.SlotMap.Key<Container>>.None, Option.Some(k)),
@@ -187,7 +196,6 @@ priv fn refocus(mut t: Tree, mut a: Arranger, seat: std.SlotMap.Key<Seat>, n: No
     }
     if con is .Some(k) { if obstructing(t, k) is .Some(_) { return } } else if t.fullscreen_global is .Some(_) { return }
     let hides = output_of(t, n).and_then { move out => shown_by(t, out) }
-    let was = focused_last(t, seat)
     // Inner parents go to the front before outer ones, so they end up behind them.
     let at = con
     while at is .Some(k) { at = parent_con(t, k); if at is .Some(p) { t.seat_set_raw_focus(seat, .Container(p))? } }
@@ -256,10 +264,11 @@ priv fn last_workspace(t: Tree, seat: std.SlotMap.Key<Seat>) -> Option<std.SlotM
 // ---- outputs by direction
 
 /// The output beside `from`, measured from a point on it: the nearest one that way, or the
-/// farthest.
+/// farthest. There is none beside an output that is off or has no size.
 /// ref: wlroots/types/wlr_output_layout.c:wlr_output_layout_output_in_direction
 priv fn output_toward(t: Tree, from: std.SlotMap.Key<Output>, d: Direction, x: f64, y: f64, farthest: bool) -> Option<std.SlotMap.Key<Output>> {
     let .Some(o) = t.outputs_map.get_view(from) else { return .None }
+    if !t.outputs.contains(from) || o.rect.width <= 0 || o.rect.height <= 0 { return .None }
     let (r, best) = (o.rect, Option<(std.SlotMap.Key<Output>, f64)>.None)
     for k in t.outputs {
         let .Some(other) = t.outputs_map.get_view(k) else { continue }
@@ -294,8 +303,10 @@ priv fn output_called(t: Tree, word: str, from: Option<std.SlotMap.Key<Output>>,
     }
     output_named(t, word)
 }
+/// ref: sway/desktop/output.c:output_match_name_or_id
+pub fn Output.answers_to(o: Output, name: str) -> bool { name == "*" || std.text.eq_ignore_ascii_case(o.name, name) || std.text.eq_ignore_ascii_case(o.identifier, name) }
 priv fn output_named(t: Tree, name: str) -> Option<std.SlotMap.Key<Output>> {
-    for k in t.outputs { if t.outputs_map.get_view(k) is .Some(o) && (name == "*" || std.text.eq_ignore_ascii_case(o.name, name)) { return .Some(k) } }
+    for k in t.outputs { if t.outputs_map.get_view(k) is .Some(o) && o.answers_to(name) { return .Some(k) } }
     .None
 }
 
@@ -535,6 +546,7 @@ test "focus and fullscreen, floating and sticky windows" {
 priv fn two_outputs() -> (Tree, Arranger, std.SlotMap.Key<Workspace>, std.SlotMap.Key<Workspace>) fails { TreeError } {
     let (t, a) = (Tree.new(), Arranger.new(27))
     let (l, r) = (t.add_output("L", .{ width: 1280, height: 720 }, true)?, t.add_output("R", .{ x: 1280, width: 1280, height: 720 }, true)?)
+    for k in [l, r] { let _ = try_upd<Output>(mut t.outputs_map, k) { mut o => o.identifier = o.name.clone() } }
     let (one, two) = (t.open_workspace(.Some(l), "1")?, t.open_workspace(.Some(r), "2")?)
     t.set_focus(mut a, t.default_seat, .Workspace(one))?
     t.arrange_root(mut a)

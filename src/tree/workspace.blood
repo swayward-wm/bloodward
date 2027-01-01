@@ -135,20 +135,28 @@ pub fn Tree.open_workspace(mut t: Tree, out: Option<std.SlotMap.Key<Output>>, na
         for o in r.outputs { if o != "*" { wanted.push(o.clone()) } }
         break
     }
-    // The output it starts on is the one it wants least.
-    let own = output_name(t, ok)
-    if !wanted.contains(own) { wanted.push(own) }
     edit_ws(mut t, k) { mut w => w.layout = layout; w.prev_split_layout = .None; w.gaps_inner = inner; w.gaps_outer = outer; w.output_priority = wanted.clone() }
-    t.sort_workspaces(ok)
+    add_priority(mut t, k, ok) // the output it starts on is the one it wants least
+    sort_workspaces(mut t, ok)
     t.changes.push(.WorkspaceInit(k))
     sync_active(mut t)
     k
 }
-priv fn output_name(t: Tree, k: std.SlotMap.Key<Output>) -> str { if t.outputs_map.get_view(k) is .Some(o) { o.name.clone() } else { "" } }
+/// Where an output is among those a workspace wants: the config may use its name, Sway its identifier.
+/// ref: sway/tree/workspace.c:workspace_output_get_priority
+priv fn priority_of(t: Tree, k: std.SlotMap.Key<Workspace>, out: std.SlotMap.Key<Output>) -> Option<u64> {
+    let .Some(w) = t.workspaces_map.get_view(k) else { return .None }
+    let .Some(o) = t.outputs_map.get_view(out) else { return .None }
+    w.output_priority.find_index { x => x == o.name || x == o.identifier }
+}
+/// ref: sway/tree/workspace.c:workspace_output_add_priority
+priv fn add_priority(mut t: Tree, k: std.SlotMap.Key<Workspace>, out: std.SlotMap.Key<Output>) {
+    if priority_of(t, k, out) is .None && t.outputs_map.get_view(out) is .Some(o) { let id = o.identifier.clone(); edit_ws(mut t, k) { mut w => w.output_priority.push(id.clone()) } }
+}
 
 /// Numbers first, in order; then names, in the order they came.
 /// ref: sway/tree/output.c:output_sort_workspaces
-priv fn Tree.sort_workspaces(mut t: Tree, out: std.SlotMap.Key<Output>) {
+priv fn sort_workspaces(mut t: Tree, out: std.SlotMap.Key<Output>) {
     let .Some(o) = t.outputs_map.get_view(out) else { return }
     let sorted = o.workspaces.clone()
     sorted.sort_by_key { k => if ws_number(t, k) is .Some(n) { n } else { std.i64.MAX } }
@@ -185,10 +193,21 @@ pub fn Tree.consider_destroy(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Wo
     if w.destroying || w.tiling.len() > 0 || w.floating.len() > 0 || t.is_visible(k) { return }
     let seats = t.seats_map.keys_view().to_vec()
     for s in seats { if last_focus(t, s, .Root) == .Some(.Workspace(k)) { return } }
+    drop_workspace(mut t, mut a, k)?
+}
+/// Destroys an empty workspace, and moves on the seats that were on it.
+/// ref: sway/tree/workspace.c:workspace_begin_destroy, sway/input/seat.c:handle_seat_node_destroy
+priv fn drop_workspace(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Workspace>) fails { TreeError } {
+    let .Some(w) = t.workspaces_map.get_view(k) else { return }
     t.changes.push(.WorkspaceEmpty(w.to_owned()))
     t.seat_remove_all_of(k)
-    // ref: sway/input/seat.c:handle_seat_node_destroy
-    for s in seats { if t.seats_map.get_view(s) is .Some(seat) && seat.workspace == .Some(k) && last_focus(t, s, .Root) is .Some(n) { refocus(mut t, mut a, s, n)? } }
+    for s in t.seats_map.keys_view().to_vec() {
+        if !(t.seats_map.get_view(s) is .Some(seat) && seat.workspace == .Some(k)) { continue }
+        if last_focus(t, s, .Root) is .Some(n) { refocus(mut t, mut a, s, uncovered(t, s, n))?; continue }
+        // No output is left. The root in front means that nothing has the focus, not even a hidden window.
+        let _ = try_upd<Seat>(mut t.seats_map, s) { mut seat => seat.workspace = .None }
+        t.seat_set_raw_focus(s, .Root)?
+    }
     t.begin_destroy_workspace(k)?
     a.forget(.Workspace(k))
     sync_active(mut t)
@@ -237,7 +256,7 @@ pub fn Tree.rename_workspace(mut t: Tree, k: std.SlotMap.Key<Workspace>, name: s
     }
     if named(t, name) is .Some(other) { if other == k { return } else { fail Refused.Invalid("Workspace already exists") } }
     edit_ws(mut t, k) { mut w => w.name = name.clone() }
-    if output_of(t, .Workspace(k)) is .Some(o) { t.sort_workspaces(o) }
+    if output_of(t, .Workspace(k)) is .Some(o) { sort_workspaces(mut t, o) }
     t.changes.push(.WorkspaceRename(k))
 }
 
@@ -264,29 +283,29 @@ pub fn Tree.workspace_to_output(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key
     if from == .Some(to) { return }
     t.detach_workspace(k)?
     let hides = shown_by(t, to)
-    upd_req<Output>(mut t.outputs_map, to) { mut o => o.workspaces.push(k) }?
-    edit_ws(mut t, k) { mut w => w.output = .Some(to) }
-    t.mark_dirty(.Output(to))
+    add_to_output(mut t, k, to)?
     if from is .Some(old) {
         if t.outputs_map.get_view(old) is .Some(o) && o.workspaces.is_empty() {
             let fresh = t.open_workspace(.Some(old), t.next_name(old))?
             t.seat_set_raw_focus(t.default_seat, .Workspace(fresh))?
         }
-        t.raise_priority(k, output_name(t, old), output_name(t, to))
+        t.raise_priority(k, old, to)
     }
     if hides is .Some(h) { t.consider_destroy(mut a, h)? }
-    t.sort_workspaces(to)
+    sort_workspaces(mut t, to)
     sync_active(mut t)
     t.changes.push(.WorkspaceMove(k))
 }
 /// The user chose `to` over `from`, so it wants `to` at least as much.
 /// ref: sway/tree/workspace.c:workspace_output_raise_priority
-priv fn Tree.raise_priority(mut t: Tree, k: std.SlotMap.Key<Workspace>, from: str, to: str) {
+priv fn Tree.raise_priority(mut t: Tree, k: std.SlotMap.Key<Workspace>, from: std.SlotMap.Key<Output>, to: std.SlotMap.Key<Output>) {
+    let (.Some(old), new) = (priority_of(t, k, from), priority_of(t, k, to)) else { return }
+    let .Some(o) = t.outputs_map.get_view(to) else { return }
+    if new is .Some(n) && n <= old { return }
+    let id = o.identifier.clone()
     edit_ws(mut t, k) { mut w =>
-        let .Some(old) = vec_index_of<str>(w.output_priority, from) else { return }
-        let new = vec_index_of<str>(w.output_priority, to)
-        if new is .Some(n) { if n <= old { return }; let _ = w.output_priority.try_remove(n) }
-        vec_insert_clamped<str>(mut w.output_priority, old, to.clone())
+        if new is .Some(n) { id = w.output_priority[n].clone(); let _ = w.output_priority.try_remove(n) }
+        vec_insert_clamped<str>(mut w.output_priority, old, id.clone())
     }
 }
 

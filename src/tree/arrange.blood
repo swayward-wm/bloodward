@@ -24,15 +24,12 @@ pub struct Arranger {
     pub smart_gaps: SmartGaps = .Off
     /// Sway's `workspace->current_gaps`. A workspace without an entry was never arranged.
     pub gaps: Map<std.SlotMap.Key<Workspace>, SideGaps> = Map.new<std.SlotMap.Key<Workspace>, SideGaps>()
-    /// Fullscreen containers and the box each was stretched to. `saved_geom` has the box before that.
-    pub filled: Map<std.SlotMap.Key<Container>, Rect> = Map.new<std.SlotMap.Key<Container>, Rect>()
+    /// Always empty. Only a test in src/command/session.blood still reads it; drop both together.
+    pub filled: Vec<std.SlotMap.Key<Container>> = []
 }
 pub fn Arranger.new(titlebar_height: i32) -> Arranger { Arranger { titlebar_height } }
 /// Call when a node is destroyed: `arrange_root` also prunes, but most changes never reach it.
-pub fn Arranger.forget(mut a: Arranger, n: NodeRef) {
-    if n is .Workspace(k) { let _ = a.gaps.remove(k) }
-    if n is .Container(k) { let _ = a.filled.remove(k) }
-}
+pub fn Arranger.forget(mut a: Arranger, n: NodeRef) { if n is .Workspace(k) { let _ = a.gaps.remove(k) } }
 
 /// Sway truncates toward zero when a double becomes a `wlr_box` field.
 priv fn to_box(g: FRect) -> Rect { .{ x: g.x.to_i32(), y: g.y.to_i32(), width: g.width.to_i32(), height: g.height.to_i32() } }
@@ -42,7 +39,7 @@ priv fn to_frect(r: Rect) -> FRect { .{ x: r.x.to_f64(), y: r.y.to_f64(), width:
 
 /// The smallest box around every enabled output.
 /// ref: wlroots/types/wlr_output_layout.c:wlr_output_layout_get_box
-priv fn Tree.layout_box(t: Tree) -> Rect {
+priv fn layout_box(t: Tree) -> Rect {
     let all: Option<Rect> = .None
     for k in t.outputs {
         let .Some(o) = t.outputs_map.get_view(k) else { continue }
@@ -60,8 +57,7 @@ priv fn Tree.layout_box(t: Tree) -> Rect {
 /// ref: sway/tree/arrange.c:arrange_root
 pub fn Tree.arrange_root(mut t: Tree, mut a: Arranger) {
     a.gaps.retain { k, _ => t.workspaces_map.contains(k) }
-    a.filled.retain { k, _ => t.containers_map.contains(k) }
-    t.rect = t.layout_box()
+    t.rect = layout_box(t)
     if t.fullscreen_global is .Some(fs) { t.fill_and_arrange(mut a, fs, t.rect); return }
     for k in t.outputs.clone() { t.arrange_output(mut a, k) }
 }
@@ -73,24 +69,10 @@ pub fn Tree.arrange_output(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Outp
     for ws in o.workspaces.clone() { t.arrange_workspace(mut a, ws) }
 }
 
-/// Stretches a fullscreen container over `r`. Filling it again keeps the box saved the first time.
-/// ref: sway/tree/container.c:container_fullscreen_workspace, container_fullscreen_global
+/// Stretches a fullscreen container over `r`. `set_fullscreen` has saved the box it goes back to.
 priv fn Tree.fill_and_arrange(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, r: Rect) {
-    let old = a.filled.lookup(k)
-    let _ = try_upd<Container>(mut t.containers_map, k) { mut c => if old != .Some(to_box(c.pending.geom)) { c.saved_geom = c.pending.geom }; c.pending.geom = to_frect(r) }
-    a.filled.insert(k, r)
+    let _ = try_upd<Container>(mut t.containers_map, k) { mut c => c.pending.geom = to_frect(r) }
     t.arrange_container(mut a, k)
-}
-/// Puts a floating window back where it was before fullscreen, unless it has moved since.
-/// ref: sway/tree/container.c:container_fullscreen_disable
-priv fn Tree.unfill(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) {
-    let .Some(box) = a.filled.lookup(k) else { return }
-    let .Some(c) = t.containers_map.get_view(k) else { return }
-    if c.pending.fullscreen_mode != .None { return }
-    let (saved, moved) = (c.saved_geom, to_box(c.pending.geom) != box)
-    let _ = a.filled.remove(k)
-    if moved || !t.container_is_floating(k) || saved.width <= 0.0 || saved.height <= 0.0 { return }
-    let _ = try_upd<Container>(mut t.containers_map, k) { mut c => c.pending.geom = saved }
 }
 
 /// `Output.usable_area` is in layout coordinates here; Sway's is relative to the output.
@@ -102,10 +84,11 @@ pub fn Tree.arrange_workspace(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<W
     let (area, full, old, fullscreen, layout) = (out.usable_area, out.rect, ws.rect, ws.fullscreen, ws.layout)
     let (outer, inner, tiling, floating) = (ws.gaps_outer, ws.gaps_inner, ws.tiling.clone(), ws.floating.clone())
 
-    for f in floating { t.unfill(mut a, f) }
-    if a.gaps.lookup(k) is .Some(g) && (area.x != old.x - g.left || area.y != old.y - g.top) {
+    // A workspace that was last laid out without an output has no old place to measure from.
+    let placed = old.width != 0 || old.height != 0
+    if a.gaps.lookup(k) is .Some(g) && placed && (area.x != old.x - g.left || area.y != old.y - g.top) {
         // As in Sway, the old box is inside the gaps and the new one is not.
-        for f in floating { if !a.filled.contains(f) { let _ = try_upd<Container>(mut t.containers_map, f) { mut c => c.pending.geom = follow(c.pending.geom, old, area) } } }
+        for f in floating { edit(mut t, f) { mut c => c.pending.geom = follow(c.pending.geom, old, area); if c.scratchpad { c.transform = full } } }
     }
     let gaps = match a.smart_gaps {
         .Off => gaps_for(area, outer, inner),
@@ -151,7 +134,6 @@ priv fn gap_pair(first: i64, second: i64, size: i32, min: i32) -> (i32, i32) {
 
 /// ref: sway/tree/arrange.c:arrange_container
 pub fn Tree.arrange_container(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) {
-    t.unfill(mut a, k)
     let .Some(c) = t.containers_map.get_view(k) else { return }
     if c.view_id is .Some(_) { t.autoconfigure(a, k) }
     else {
@@ -461,6 +443,26 @@ test "arrange returns a floating window from fullscreen" {
     t.set_fullscreen(float, .Workspace)?; t.arrange_root(mut a); t.set_fullscreen(float, .None)?
     upd_req<Container>(mut t.containers_map, float) { mut c => c.pending.geom = to_frect(home) }?; t.arrange_root(mut a)
     assert boxes(t, float).0 == home
+}
+// ref: sway/tree/view.c:view_autoconfigure, sway/tree/arrange.c:apply_tabbed_layout
+test "arrange hides a lone tab" {
+    let (t, a, ws) = fixture_tree()?
+    upd_req<Workspace>(mut t.workspaces_map, ws) { mut w => w.layout = .Tabbed }?
+    let (pixel, full) = (fixture_view(mut t, ws, .Pixel, 2)?, rect(0, 0, 1270, 1408))
+    t.arrange_root(mut a)
+    assert boxes(t, pixel) == (full, rect(2, 27, 1266, 1379))
+    a.hide_lone_tab = true
+    t.arrange_root(mut a)
+    assert boxes(t, pixel) == (full, rect(2, 2, 1266, 1404)) // its own top border is back
+    upd_req<Container>(mut t.containers_map, pixel) { mut c => c.pending.border = .Normal }?
+    t.arrange_root(mut a)
+    assert boxes(t, pixel) == (full, rect(2, 27, 1266, 1379)) // its own title bar, not a tab
+    let _ = fixture_view(mut t, ws, .Normal, 2)?
+    for (layout, top) in [(Layout.Tabbed, 27i32), (Layout.Stacked, 54)] {
+        upd_req<Workspace>(mut t.workspaces_map, ws) { mut w => w.layout = layout }?
+        t.arrange_root(mut a)
+        assert boxes(t, pixel).1 == rect(2, top, 1266, 1406 - top)
+    }
 }
 test "arrange tiny and uneven shares" {
     let shares: Vec<f64> = [0.5, 0.0, 0.25]

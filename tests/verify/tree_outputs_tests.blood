@@ -1,0 +1,92 @@
+// Output evacuation x sticky floating (Spec 04 §1). Outputs 0 and 1 come and go; 2 stands for no output at all.
+// Workspaces 0 and 1 are assigned to the output with their number. Window 2 is tiled and can be fullscreen; window 3 floats.
+// Without an output, `workspace` is left out: Sway then makes a second workspace with the same name.
+namespace bloodward.verify_tests
+@derive(Copy, Eq, Hash) priv enum PlugState { Absent, Off, On }
+/// What can go wrong. Each has a mutant that makes it happen.
+@derive(Copy, Eq, Show) priv enum OutMutant { None, Stray, Unassigned, Bare, Lost, Litter, Stale, Covered, Blind }
+const OUT_MUTANTS: [OutMutant; 8] = [.Stray, .Unassigned, .Bare, .Lost, .Litter, .Stale, .Covered, .Blind]
+/// `at` has the output of each workspace, `on` the workspace of each window, `shows` what each output shows, and `h` the focus history.
+@derive(Eq, Hash) priv struct OutState { plug: Vec<PlugState>, at: Vec<u8>, on: Vec<u8>, shows: Vec<u8>, h: Vec<u8>, sticky: bool = false, full: bool = false }
+@derive(Copy, Eq) priv enum OutAct { Plug(u8), Unplug(u8), On(u8), Off(u8), Switch(u8), Look(u8), Open, Close, Stick, Fill }
+const GONE: u8 = 9; @derive(Copy) priv struct OutModel { bug: OutMutant = .None }
+priv fn OutState.home(s: OutState, n: u8) -> u8 { if n < 2 { n } else { s.on[(n - 2).to_u64()] } }
+priv fn OutState.shown(s: OutState, o: u8) -> u8 { s.h.filter({ n => n < 2 && s.at[n.to_u64()] == o }).get_cloned(0) ?? GONE } priv fn OutState.covered(s: OutState, n: u8) -> bool { n == 3 && s.full && s.on[0] == s.on[1] } priv fn OutState.any_on(s: OutState) -> bool { s.plug.contains(.On) }
+priv fn OutState.refocus(mut s: OutState, n: u8) { front(mut s.h, s.home(n)); front(mut s.h, n) } priv fn OutState.drop(mut s: OutState, w: u8, m: OutModel) { s.at[w.to_u64()] = GONE; if m.bug != .Stale { s.h.retain { n => n != w } } }
+/// Drops a workspace that has no windows and is not shown.
+priv fn OutState.tidy(mut s: OutState, w: u8, m: OutModel) { if w != GONE && !s.on.contains(w) && s.shown(s.at[w.to_u64()]) != w && m.bug != .Litter { s.drop(w, m) } } priv fn OutState.make(mut s: OutState, w: u8, o: u8) { s.at[w.to_u64()] = o; s.h.push(w) }
+priv fn OutState.focus(mut s: OutState, n: u8, m: OutModel) {
+    if s.h[0] == n || s.covered(n) { return }; let (w, old) = (s.home(n), s.shown(s.at[s.home(n).to_u64()])); if m.bug == .Blind { front(mut s.h, n) } else { s.refocus(n) }
+    if old != w { if s.sticky && s.on[1] == old { s.on[1] = w }; s.tidy(old, m) } }
+priv fn OutState.evacuate(mut s: OutState, o: u8, m: OutModel) {
+    let (to, was) = (if s.plug[(1 - o).to_u64()] == .On { 1 - o } else { 2u8 }, s.home(s.h[0]))
+    for w in 0u8..2 { if s.at[w.to_u64()] != o || m.bug == .Stray { continue }; let old = s.shown(to)
+        if s.on[0] != w && (s.on[1] != w || s.sticky) {
+            if s.on[1] == w && old != GONE && m.bug != .Lost { s.on[1] = old; if s.covered(s.h[0]) && m.bug != .Covered { s.focus(2, m) } }
+            if s.on[1] != w || m.bug == .Lost { s.drop(w, m); if was == w && !s.h.is_empty() { s.refocus(if s.covered(s.h[0]) && m.bug != .Covered { 2 } else { s.h[0] }) }; continue } }
+        s.at[w.to_u64()] = to; s.tidy(old, m) } }
+priv fn OutState.restore(mut s: OutState, o: u8, m: OutModel) {
+    let (other, mine) = (1 - o, o.to_u64()); if s.at[mine] == other && m.bug != .Unassigned { s.at[mine] = o; if s.shown(other) == GONE && m.bug != .Bare { s.make(other, other) } }
+    for w in 0u64..2 { if s.at[w] == 2 { s.at[w] = o } }; if s.shown(o) == GONE && s.at[mine] == GONE { s.make(o, o) } }
+impl verify.Named<OutAct> for OutModel { fn action_name(_m: Self, a: OutAct) -> str { match a { .Plug(o) => "plug_$o", .Unplug(o) => "unplug_$o", .On(o) => "on_$o", .Off(o) => "off_$o", .Switch(w) => "switch_$w", .Look(n) => "look_$n", .Open => "open", .Close => "close", .Stick => "stick", .Fill => "fill" } } }
+impl verify.Model<OutState, OutAct> for OutModel {
+    fn init(_m: Self, mut out: Vec<OutState>) { out.push(OutState { plug: [.On, .On], at: [0, 1], on: [GONE, 0], shows: [0, 1, GONE], h: [3, 0, 1] }) }
+    fn actions(_m: Self, s: OutState, mut out: Vec<OutAct>) {
+        for o in 0u8..2 { out.push(match s.plug[o.to_u64()] { .Absent => .Plug(o), .Off => .On(o), .On => .Off(o) }); if s.plug[o.to_u64()] != .Absent { out.push(.Unplug(o)) }; if s.any_on() { out.push(.Switch(o)) } }
+        out.push(.Stick); out.push(.Look(3)); if s.on[0] == GONE { out.push(.Open) } else { out.push(.Look(2)); out.push(.Fill); if s.h[0] == 2 { out.push(.Close) } } }
+    fn step(m: Self, old: OutState, act: OutAct) -> Option<OutState> {
+        let s = old.clone(); match act {
+            .Plug(o) => s.plug[o.to_u64()] = .Off, .On(o) => { s.plug[o.to_u64()] = .On; s.restore(o, m) },
+            .Off(o) => { s.plug[o.to_u64()] = .Off; s.evacuate(o, m) }, .Unplug(o) => { s.plug[o.to_u64()] = .Absent; if old.plug[o.to_u64()] == .On { s.evacuate(o, m) } },
+            .Switch(w) => { if s.at[w.to_u64()] == GONE { s.make(w, if s.plug[w.to_u64()] == .On { w } else { s.at[s.home(s.h[0]).to_u64()] }) }; s.focus(s.h.filter({ n => n > 1 && s.home(n) == w }).get_cloned(0) ?? w, m) },
+            .Look(n) => s.focus(n, m), .Open => { s.on[0] = s.home(s.h[0]); s.h.push(2); s.focus(2, m) },
+            .Close => { let w = s.on[0]; s.on[0] = GONE; s.full = false; s.h.retain { n => n != 2 }; s.refocus(if s.on[1] == w { 3 } else { w }) },
+            .Fill => { s.full = !s.full; if s.full { let keep = s.h[0]; if s.home(keep) == s.on[0] { s.focus(2, m) } else { front(mut s.h, 2); front(mut s.h, keep) } } },
+            .Stick => { s.sticky = !s.sticky; let (w, seen) = (s.on[1], s.shown(s.at[s.on[1].to_u64()])); if s.sticky && seen != w { s.on[1] = seen; s.tidy(w, m) } },
+        }; s.shows = [s.shown(0), s.shown(1), s.shown(2)]; .Some(s) }
+    fn check(_m: Self, s: OutState, mut broken: Vec<verify.FailureId>) {
+        let bad: Vec<OutMutant> = if s.h.is_empty() { [.Blind] } else if s.covered(s.h[0]) { [.Covered] } else { [] }
+        for i in 0u64..2 { let (at, win, on) = (s.at[i], s.on[i], s.plug[i] == .On)
+            if at == 2 && s.any_on() || at < 2 && s.plug[at.to_u64()] != .On { bad.push(.Stray) } // a workspace is where nobody can see it
+            if on && s.shows[i] == GONE { bad.push(.Bare) }; if on && at != GONE && at != i.to_u8() { bad.push(.Unassigned) }
+            if if win == GONE { i == 1 } else { s.at[win.to_u64()] == GONE } { bad.push(.Lost) }; if at != GONE && !s.on.contains(i.to_u8()) && s.shows[at.to_u64()] != i.to_u8() { bad.push(.Litter) }
+            for (n, live) in [(i.to_u8(), at != GONE), (i.to_u8() + 2, win != GONE)] { if s.h.filter({ x => x == n }).len() != (if live { 1 } else { 0 }) { bad.push(.Stale) } } }
+        if !bad.contains(.Lost) && !bad.contains(.Stale) && !bad.contains(.Blind) { let w = s.home(s.h[0]); if s.shows[s.at[w.to_u64()].to_u64()] != w { bad.push(.Blind) } } // the focus is on what can be seen
+        for kind in OUT_MUTANTS { if bad.contains(kind) { broken.push(verify.FailureId.invariant("outputs", .Custom("$kind"))) } }
+    } }
+priv struct OutSut { t: bloodward.tree.Tree, a: bloodward.tree.Arranger, outs: Vec<Option<std.SlotMap.Key<bloodward.tree.Output>>>, wins: Vec<Option<std.SlotMap.Key<bloodward.tree.Container>>>, barrier: u64 = 0 }
+priv fn out_plug(mut s: OutSut, o: u64) fails { bloodward.tree.TreeError } { let name = ["A", "B"][o].clone(); let k = s.t.add_output(name, .{ x: o.to_i32() * 1280, width: 1280, height: 720 }, false)?; let _ = (try s.t.outputs_map.update(k) { mut x => x.identifier = "Acme $name" }).ok(); s.outs[o] = .Some(k) }
+priv fn out_sut() -> OutSut fails { bloodward.tree.TreeError, bloodward.tree.Refused } {
+    let s = OutSut { t: bloodward.tree.Tree.new(), a: bloodward.tree.Arranger.new(27), outs: [.None, .None], wins: [.None, .None] }; s.t.policy.workspaces = [.{ name: "1", outputs: ["A"] }, .{ name: "2", outputs: ["B"] }]
+    for o in 0u64..2 { out_plug(mut s, o)?; if s.outs[o] is .Some(k) { s.t.output_enable(mut s.a, k)? } }
+    let f = s.t.create_view(2, "f", "f")?; s.t.insert_tiling(s.t.workspaces_map.keys_view()[0], f, 0)?; s.t.arrange_root(mut s.a); s.t.set_focus(mut s.a, s.t.default_seat, .Container(f))?; s.t.floating_enable(mut s.a, .Container(f))?; s.wins[1] = .Some(f)
+    match move std.hot.try_box_new<bloodward.tree.Barrier>(bloodward.tree.Barrier.new()) { .Ok(b) => s.barrier = b, .Err(b) => b.close(mut s.t) }; s }
+priv fn out_step(mut s: OutSut, act: OutAct) fails { bloodward.tree.TreeError, bloodward.tree.Refused } {
+    let seat = s.t.default_seat; match act {
+        .Plug(o) => out_plug(mut s, o.to_u64())?, .On(o) => if s.outs[o.to_u64()] is .Some(k) { s.t.output_enable(mut s.a, k)? }, .Off(o) => if s.outs[o.to_u64()] is .Some(k) { s.t.output_disable(mut s.a, k)? },
+        .Unplug(o) => if s.outs[o.to_u64()] is .Some(k) { s.t.output_begin_destroy(mut s.a, k)?; s.outs[o.to_u64()] = .None }, .Switch(w) => { let _ = s.t.switch_workspace(mut s.a, .Named("${w + 1}"), true)? },
+        .Look(n) => if s.wins[(n - 2).to_u64()] is .Some(k) { s.t.set_focus(mut s.a, seat, .Container(k))? }, .Stick => if s.wins[1] is .Some(k) { s.t.sticky_toggle(mut s.a, k)? },
+        .Fill => if s.wins[0] is .Some(k) { s.t.fullscreen_toggle(mut s.a, .Container(k), false)? },
+        .Open => { let k = s.t.create_view(1, "x", "x")?; if s.t.focused_workspace() is .Some(w) { let _ = s.t.add_tiling(w, k, 9)? }; s.t.set_focus(mut s.a, seat, .Container(k))?; s.wins[0] = .Some(k) },
+        .Close => if s.wins[0] is .Some(k) { s.t.destroy_container(mut s.a, k)?; s.wins[0] = .None },
+    }; s.t.arrange_root(mut s.a) }
+priv fn out_close(mut s: OutSut) { std.hot.box_into_inner<bloodward.tree.Barrier>(s.barrier).close(mut s.t) }
+/// Publishes the step, and says whether the screen then shows the whole tree.
+priv fn out_publish(mut s: OutSut) -> bool { let h = s.barrier; std.hot.with_box_mut<bloodward.tree.Barrier, bool>(h) { mut b => b.commit_dirty(mut s.t, 0, true); b.expire(mut s.t, std.u64.MAX); b.deadline() is .None && sim_behind(s.t, b) is .None } }
+priv fn out_ws(s: OutSut, k: Option<std.SlotMap.Key<bloodward.tree.Workspace>>) -> u8 { if k is .Some(x) && s.t.workspaces_map.get_view(x) is .Some(w) { if w.name == "1" { 0 } else { 1 } } else { GONE } }
+impl verify.Sut<OutState, OutAct> for OutSut {
+    fn reset(mut s: Self) { let n: Option<OutSut> = try out_sut(); if move n is .Some(x) { out_close(mut s); s = move x } }
+    fn apply(mut s: Self, a: OutAct) fails { verify.Refused } { let ok: Option<()> = try out_step(mut s, a); if ok is .None || !out_publish(mut s) || s.t.check_invariants() is .Some(_) || s.t.workspaces_map.len() > 2 { fail verify.Refused {} } }
+    fn observe(s: Self) -> OutState {
+        let (outs, r) = (s.outs.clone(), OutState { plug: [.Absent, .Absent], at: [GONE, GONE], on: [GONE, GONE], shows: [GONE, GONE, GONE], h: [], sticky: false, full: false }); outs.push(.Some(s.t.fallback_output))
+        for i in 0..3 { if outs[i] is .Some(k) && s.t.outputs_map.get_view(k) is .Some(o) { if i < 2 { r.plug[i] = if o.enabled { .On } else { .Off } }; r.shows[i] = out_ws(s, o.active_workspace); for w in o.workspaces { r.at[out_ws(s, .Some(w)).to_u64()] = i.to_u8() } } }
+        for i in 0..2 { if s.wins[i] is .Some(k) && s.t.containers_map.get_view(k) is .Some(c) { r.on[i] = out_ws(s, c.pending.workspace); r.sticky = c.is_sticky; r.full = r.full || c.pending.fullscreen_mode != .None } }
+        if s.t.seats_map.get_view(s.t.default_seat) is .Some(seat) { r.h = seat.focus_stack.map { n => match n { .Workspace(k) => out_ws(s, .Some(k)), .Container(k) => if s.wins[0] == .Some(k) { 2u8 } else { 3 }, _ => GONE } } }; r
+    }
+}
+test "tree_outputs proved and conforms" {
+    let sp = verify.spec<OutModel, OutState, OutAct>(OutModel {}); let space = prove_graph<OutModel, OutState, OutAct>(sp, "tree_outputs"); let hit: Vec<str> = []
+    for i in 0..space.states_len() { if space.get_cloned(i) is .Some(s) { for (name, yes) in [("waiting", s.at[0] == 2 && s.at[1] == 2), ("away", s.at[0] == 1), ("left behind", s.sticky && s.at[0] == s.at[1] && s.shows[s.at[0].to_u64()] != s.on[1]), ("only sticky", s.at[1] == 2 && s.sticky && s.on[1] == 1 && s.on[0] != 1), ("unplugged", !s.plug.contains(.Off) && !s.any_on())] { if yes && !hit.contains(name) { hit.push(name.clone()) } } } }
+    assert hit.len() == 5; let sut = out_sut()?; sp.conform(space, mut sut, name: "tree_outputs_sut"); out_close(mut sut); let breaks: Vec<verify.BreakVerdict> = []
+    for bug in OUT_MUTANTS { breaks.push(mutant_caught<OutModel, OutState, OutAct>("$bug", verify.spec<OutModel, OutState, OutAct>(OutModel { bug }), "outputs", "$bug")) }; verify.assert_all_break(breaks)
+}

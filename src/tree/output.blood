@@ -1,0 +1,331 @@
+// Outputs: their boxes, switching them on and off, and where their workspaces go meanwhile.
+// A workspace is never lost. Without any output it waits on `Tree.fallback_output`.
+// ref: sway/tree/output.c, sway/config/output.c (88869399)
+namespace bloodward.tree
+
+// ---- finding
+
+/// The first output with this name or identifier that is on; `*` takes any. With `disabled`, the
+/// newest one that is on or off.
+/// ref: sway/desktop/output.c:output_by_name_or_id, all_output_by_name_or_id
+pub fn Tree.output_find_by_name(t: Tree, name: str, disabled: bool = false) -> Option<std.SlotMap.Key<Output>> {
+    if !disabled { return output_named(t, name) }
+    for i in 0..t.all_outputs.len() {
+        let k = t.all_outputs[t.all_outputs.len() - 1 - i]
+        if t.outputs_map.get_view(k) is .Some(o) && o.answers_to(name) { return .Some(k) }
+    }
+    .None
+}
+/// The closest output on that side of the middle of `from`.
+/// ref: sway/tree/output.c:output_get_in_direction
+pub fn Tree.output_find_by_direction(t: Tree, from: std.SlotMap.Key<Output>, d: Direction) -> Option<std.SlotMap.Key<Output>> { output_beside(t, from, d) }
+
+/// The split that a new workspace starts with: the configured one, or along the longer side.
+/// ref: sway/tree/output.c:output_get_default_layout
+pub fn Tree.output_get_default_layout(t: Tree, k: std.SlotMap.Key<Output>) -> Layout { default_split(t, .Some(k)) }
+
+/// The one check on what a caller passes: a real output that is still there. What can follow is
+/// checked by tests/verify/tree_outputs_tests.blood, not here.
+priv fn attached(t: Tree, k: std.SlotMap.Key<Output>) -> view Output fails { TreeError } {
+    let .Some(o) = t.outputs_map.get_view(k) else { fail TreeError.NotFound {} }
+    if o.lifecycle != .Attached { fail TreeError.InvalidTarget {} }
+    o
+}
+
+// ---- boxes
+
+/// Gives an output its box in the layout and lays it out again. `reserved` is what panels keep
+/// free of windows on each side. An output that is off needs its box before `output_enable`. Call
+/// `arrange_root` once all outputs are in place.
+/// ref: sway/config/output.c:output_update_position, sway/desktop/layer_shell.c:arrange_layers
+pub fn Tree.output_layout(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Output>, rect: Rect, reserved: SideGaps) fails { TreeError } {
+    let o = attached(t, k)?
+    let area = Rect {
+        x: rect.x + reserved.left, y: rect.y + reserved.top
+        width: std.num.max(0, rect.width - reserved.left - reserved.right), height: std.num.max(0, rect.height - reserved.top - reserved.bottom)
+    }
+    if o.rect == rect && o.usable_area == area { return }
+    upd_req<Output>(mut t.outputs_map, k) { mut o => o.rect = rect; o.usable_area = area }?
+    t.mark_dirty(.Output(k))
+    t.rect = layout_box(t)
+    arrange_all(mut t, mut a, [.Some(.Output(k))])
+}
+
+// ---- on and off
+
+/// Switches an output on. Workspaces that want it more than where they are come back to it, and
+/// so do all that had no output. If none does, it gets a new one. Arrange the root after this.
+/// ref: sway/tree/output.c:output_enable
+pub fn Tree.output_enable(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Output>) fails { TreeError } {
+    if attached(t, k)?.enabled { fail TreeError.InvalidTarget {} }
+    upd_req<Output>(mut t.outputs_map, k) { mut o => o.enabled = true }?
+    t.outputs.push(k)
+    t.mark_dirty(.Output(k))
+    t.rect = layout_box(t) // it limits the size of floating windows
+    restore_workspaces(mut t, a, k)?
+    if workspaces_on(t, k).is_empty() {
+        // Once the workspace exists, a seat without a focus would seem to have been on it already.
+        let idle = t.seats_map.keys_view().to_vec().filter({ s => last_focus(t, s, .Root) is .None }).map { s => (s, focused_last(t, s)) }
+        let ws = t.open_workspace(.Some(k), t.next_name(k))?
+        // Sway has not measured the output yet, so without a configured split this is never vertical.
+        // See oracle/sway-ipc/fixtures/output_toggle_reenable.tree.json.
+        if t.policy.default_orientation == .None { edit_ws(mut t, ws) { mut w => w.layout = .Horiz } }
+        for (s, was) in idle { refocus_from(mut t, mut a, s, was, .Workspace(ws))? }
+        t.changes.push(.WorkspaceInit(ws)) // Sway announces it again
+    }
+    sync_active(mut t)
+}
+/// ref: sway/tree/output.c:restore_workspaces
+priv fn restore_workspaces(mut t: Tree, a: Arranger, k: std.SlotMap.Key<Output>) fails { TreeError } {
+    for other in t.outputs.clone() {
+        if other == k { continue }
+        for ws in workspaces_on(t, other) { if wanted_output(t, ws) == .Some(k) { bring(mut t, ws, k)? } }
+        if workspaces_on(t, other).is_empty() { let ws = t.open_workspace(.Some(other), t.next_name(other))?; t.changes.push(.WorkspaceInit(ws)) } // twice here too
+    }
+    for ws in workspaces_on(t, t.fallback_output) {
+        bring(mut t, ws, k)?
+        // Sway keeps one that fits. But an output that is off has no size there, so none ever does.
+        for f in floating_on(t, ws) { resize_and_center(mut t, f, a.titlebar_height) }
+    }
+    sort_workspaces(mut t, k)
+}
+priv fn bring(mut t: Tree, ws: std.SlotMap.Key<Workspace>, to: std.SlotMap.Key<Output>) fails { TreeError } {
+    t.detach_workspace(ws)?
+    add_to_output(mut t, ws, to)?
+    t.changes.push(.WorkspaceMove(ws))
+}
+
+/// Switches an output off. Its workspaces go to the others, and so does the focus. Arrange the
+/// root after this.
+/// ref: sway/tree/output.c:output_disable
+pub fn Tree.output_disable(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Output>) fails { TreeError } {
+    if !attached(t, k)?.enabled { fail TreeError.InvalidTarget {} }
+    switch_off(mut t, mut a, k)?
+}
+priv fn switch_off(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Output>) fails { TreeError } {
+    let _ = vec_remove_item<std.SlotMap.Key<Output>>(mut t.outputs, k)
+    upd_req<Output>(mut t.outputs_map, k) { mut o => o.enabled = false }?
+    t.mark_dirty(.Output(k))
+    output_evacuate(mut t, mut a, k)?
+    sync_active(mut t)
+}
+/// Moves each workspace to the output it wants most, or else the first. Empty ones go away.
+/// ref: sway/tree/output.c:output_evacuate
+priv fn output_evacuate(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Output>) fails { TreeError } {
+    while t.outputs_map.get_view(k) is .Some(o) && o.workspaces.get_cloned(0) is .Some(ws) {
+        t.detach_workspace(ws)?
+        let to = wanted_output(t, ws) ?? t.outputs.get_cloned(0) ?? t.fallback_output
+        let shown = shown_by(t, to)
+        if is_empty(t, ws) {
+            if shown is .Some(s) { evacuate_sticky(mut t, ws, s)? }
+            if floating_on(t, ws).is_empty() { drop_workspace(mut t, mut a, ws)?; continue }
+        }
+        add_priority(mut t, ws, to)
+        add_to_output(mut t, ws, to)?
+        sort_workspaces(mut t, to)
+        t.changes.push(.WorkspaceMove(ws))
+        if shown is .Some(s) { t.consider_destroy(mut a, s)? }
+    }
+}
+/// ref: sway/tree/output.c:evacuate_sticky
+priv fn evacuate_sticky(mut t: Tree, from: std.SlotMap.Key<Workspace>, to: std.SlotMap.Key<Workspace>) fails { TreeError } {
+    for f in floating_on(t, from) {
+        t.add_floating(to, f)?
+        place_in_middle(mut t, f)
+        t.changes.push(.WindowMove(f))
+    }
+    t.detect_urgent(to)
+}
+
+/// Takes an output that was unplugged out of the tree. The barrier drops it once nothing shows it.
+/// ref: sway/desktop/output.c:begin_destroy, sway/tree/output.c:output_begin_destroy
+pub fn Tree.output_begin_destroy(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Output>) fails { TreeError } {
+    let o = attached(t, k)?
+    let (id, on, pinned) = (o.id, o.enabled, o.txn_refs > 0)
+    if on { switch_off(mut t, mut a, k)? }
+    let _ = vec_remove_item<std.SlotMap.Key<Output>>(mut t.all_outputs, k)
+    let _ = t.id_to_node.remove(id)
+    t.seat_remove_all(.Output(k))
+    t.mark_dirty(.Output(k))
+    if pinned { upd_req<Output>(mut t.outputs_map, k) { mut o => o.lifecycle = .Destroying }? } else { let _ = t.outputs_map.remove(k) }
+}
+
+// ---- workspaces of an output
+
+priv fn workspaces_on(t: Tree, k: std.SlotMap.Key<Output>) -> Vec<std.SlotMap.Key<Workspace>> { if t.outputs_map.get_view(k) is .Some(o) { o.workspaces.clone() } else { [] } }
+priv fn floating_on(t: Tree, k: std.SlotMap.Key<Workspace>) -> Vec<std.SlotMap.Key<Container>> { if t.workspaces_map.get_view(k) is .Some(w) { w.floating.clone() } else { [] } }
+/// Adds a detached workspace. Sort the output and call `sync_active` after this.
+/// ref: sway/tree/output.c:output_add_workspace
+priv fn add_to_output(mut t: Tree, ws: std.SlotMap.Key<Workspace>, k: std.SlotMap.Key<Output>) fails { TreeError } {
+    upd_req<Output>(mut t.outputs_map, k) { mut o => o.workspaces.push(ws) }?
+    edit_ws(mut t, ws) { mut w => w.output = .Some(k) }
+    t.mark_dirty(.Output(k))
+}
+/// The first output in a workspace's list that is on.
+/// ref: sway/tree/workspace.c:workspace_output_get_highest_available
+priv fn wanted_output(t: Tree, k: std.SlotMap.Key<Workspace>) -> Option<std.SlotMap.Key<Output>> {
+    let .Some(w) = t.workspaces_map.get_view(k) else { return .None }
+    for name in w.output_priority { if output_named(t, name) is .Some(o) { return .Some(o) } }
+    .None
+}
+
+// ---- tests
+
+/// `L` and `R` side by side, both switched on like at startup. They have no identifier of their own.
+priv fn plugged(l: Rect, r: Rect) -> (Tree, Arranger, std.SlotMap.Key<Output>, std.SlotMap.Key<Output>) fails { TreeError } {
+    let (t, a) = (Tree.new(), Arranger.new(27))
+    let (lk, rk) = (t.add_output("L", l, false)?, t.add_output("R", r, false)?)
+    for k in [lk, rk] { t.output_enable(mut a, k)? }
+    t.arrange_root(mut a)
+    (move t, move a, lk, rk)
+}
+priv fn side_by_side() -> (Tree, Arranger, std.SlotMap.Key<Output>, std.SlotMap.Key<Output>) fails { TreeError } { plugged(rect(0, 0, 1280, 720), rect(1280, 0, 1280, 720))? }
+priv fn open_sticky(mut t: Tree, mut a: Arranger, name: str) -> std.SlotMap.Key<Container> fails { TreeError, Refused } {
+    let k = open_sized(mut t, mut a, name)?
+    t.floating_enable(mut a, .Container(k))?
+    t.sticky_enable(mut a, k)?
+    k
+}
+priv fn events(t: Tree) -> str {
+    std.text.join(t.changes.map { c => match c {
+        .WorkspaceInit(_) => "init", .WorkspaceEmpty(w) => "empty ${w.name}", .WorkspaceMove(_) => "move", .WorkspaceFocus { .. } => "show", .WindowMove(_) => "window move", .WindowFocus(_) => "focus", _ => "other"
+    } }, ", ")
+}
+
+// ref: oracle/sway-ipc/fixtures/output_disable_*.tree.json
+test "switching an output off moves its workspaces and the focus" {
+    // refocuses_evacuated_sticky_floater
+    let (t, a, l, r) = side_by_side()?
+    assert names(t, l) == "1*" && names(t, r) == "2*" && focused(t) == "#1" && t.check_invariants() is .None
+    let _ = open_view(mut t, mut a, "one")?
+    t.focus_output(mut a, "R")?
+    let two = open_sticky(mut t, mut a, "two")?
+    t.changes.clear()
+    t.output_disable(mut a, r)?
+    assert events(t) == "window move, empty 2, show, focus"
+    t.arrange_root(mut a)
+    assert names(t, l) == "1*" && focused(t) == "two" && boxes(t, two).0 == rect(290, 100, 700, 520) && t.check_invariants() is .None
+
+    // evacuated_focus_leaves_sticky_behind
+    let (t, a, l, r) = side_by_side()?
+    let one = open_sticky(mut t, mut a, "one")?
+    t.focus_output(mut a, "R")?
+    let _ = open_view(mut t, mut a, "two")?
+    t.output_disable(mut a, r)?
+    assert names(t, l) == "1 2*" && focused(t) == "two" && ws_of(t, one) == named(t, "1") && t.check_invariants() is .None
+
+    // empty_active_focuses_evacuated_workspace
+    let (t, a, l, r) = side_by_side()?
+    t.focus_output(mut a, "R")?
+    let _ = open_view(mut t, mut a, "one")?
+    let _ = t.switch_workspace(mut a, .Named("3"), true)?
+    t.changes.clear()
+    t.output_disable(mut a, r)?
+    assert names(t, l) == "2*" && focused(t) == "one" && events(t) == "move, empty 1, empty 3, show, focus" && t.check_invariants() is .None
+
+    // sticky_active_shows_evacuated_workspace
+    let (t, a, l, r) = side_by_side()?
+    t.focus_output(mut a, "R")?
+    let _ = open_view(mut t, mut a, "one")?
+    let _ = t.switch_workspace(mut a, .Named("oracle"), true)?
+    let two = open_sticky(mut t, mut a, "two")?
+    t.output_disable(mut a, r)?
+    assert names(t, l) == "2*" && focused(t) == "two" && ws_of(t, two) == named(t, "2") && t.check_invariants() is .None
+
+    // moved_workspace_focus_order
+    let (t, a, l, r) = side_by_side()?
+    let one = open_view(mut t, mut a, "one")?
+    let _ = t.move_direction(mut a, one, .Right)?
+    t.move_workspace(mut a, ws_of(t, one) ?? t.workspaces_map.keys_view()[0], "right")?
+    t.focus_output(mut a, "right")?
+    assert names(t, l) == "2*" && names(t, r) == "3*" && focused(t) == "#3"
+    t.output_disable(mut a, l)?
+    assert names(t, r) == "2 3*" && focused(t) == "#3" && t.check_invariants() is .None
+}
+
+// Numbers from oracle/sway-ipc/fixtures/output_{disable,combined,switch,reenable}.tree.json.
+test "a floating group survives every output going away" {
+    let (t, a, r, l) = plugged(rect(584, 300, 1270, 1408), rect(200, 300, 384, 512))?
+    let (group, view) = (t.create_group(.Horiz)?, open_view(mut t, mut a, "x")?)
+    let ws = named(t, "1") ?? t.workspaces_map.keys_view()[0]
+    t.add_floating(ws, group)?
+    for name in ["a", "b"] { t.insert_child(group, t.create_view(1, name, name)?, 0)? }
+    edit(mut t, group) { mut c => c.pending.geom = .{ x: 901.5, y: 476.0, width: 635.0, height: 1056.0 } }
+    t.fullscreen_enable(mut a, .Container(view), false)?
+    t.output_disable(mut a, r)?
+    t.arrange_root(mut a)
+    assert boxes(t, group).0 == rect(74, 28, 635, 1056) && boxes(t, view).0 == rect(200, 300, 384, 512)
+    t.output_layout(mut a, l, rect(200, 300, 480, 853), .{})?
+    assert boxes(t, group).0 == rect(74, 28, 635, 1056) // the corner of the output did not move
+    t.output_disable(mut a, l)?
+    t.arrange_root(mut a)
+    assert t.outputs.is_empty() && t.rect == rect(0, 0, 0, 0) && names(t, t.fallback_output) == "1*" && focused(t) == "x" && t.check_invariants() is .None
+    t.output_layout(mut a, r, rect(0, 0, 640, 480), .{})?
+    t.output_enable(mut a, r)?
+    t.arrange_root(mut a)
+    assert boxes(t, group).0 == rect(-157, -273, 635, 480) && boxes(t, view).0 == rect(0, 0, 640, 480)
+    t.output_layout(mut a, l, rect(200, 300, 480, 853), .{})?
+    t.output_enable(mut a, l)?
+    t.output_layout(mut a, r, rect(680, 300, 640, 480), .{})?
+    t.output_disable(mut a, r)?
+    t.arrange_root(mut a)
+    assert boxes(t, group).0 == rect(2, 0, 635, 480)
+    // All of these have the same identifier, so a workspace stays with the first of them.
+    t.output_enable(mut a, r)?
+    assert names(t, l) == "1*" && names(t, r) == "2*" && focused(t) == "x" && t.check_invariants() is .None
+}
+
+test "assigned workspaces come back to their output" {
+    let (t, a, l, r) = side_by_side()?
+    for k in [l, r] { let _ = try_upd<Output>(mut t.outputs_map, k) { mut o => o.identifier = "Acme ${o.name} 1" } }
+    t.policy.workspaces = [.{ name: "10", outputs: ["R"] }, .{ name: "mail", outputs: ["acme r 1"] }]
+    for name in ["mail", "10"] { let _ = t.switch_workspace(mut a, .Named(name.clone()), true)?; let _ = open_view(mut t, mut a, name)? }
+    assert names(t, r) == "10* mail"
+    t.output_disable(mut a, r)?
+    assert names(t, l) == "10* mail" && t.outputs == [l] // 1 was empty
+    assert t.workspaces_map.get_view(named(t, "10") ?? t.workspaces_map.keys_view()[0]) is .Some(w) && w.output_priority == ["R", "Acme L 1"]
+    t.changes.clear()
+    t.output_enable(mut a, r)?
+    // `L` is left bare. It is measured, so its new workspace could be vertical.
+    assert names(t, l) == "1*" && names(t, r) == "10* mail" && focused(t) == "10" && events(t) == "move, move, init, init" && t.check_invariants() is .None
+    // Another monitor in the same port gets what was assigned to the port, not to the monitor.
+    t.output_begin_destroy(mut a, r)?
+    assert names(t, l) == "10* mail" && t.all_outputs == [l] && !t.outputs_map.contains(r)
+    let again = t.add_output("R", rect(1280, 0, 1280, 720), false)?
+    t.output_enable(mut a, again)?
+    assert names(t, again) == "10*" && names(t, l) == "mail*" && t.check_invariants() is .None
+}
+
+test "the last output takes the focus along and the first one gets it" {
+    let (t, a, l, r) = plugged(rect(0, 0, 600, 800), rect(600, 0, 600, 800))?
+    let _ = open_view(mut t, mut a, "x")?
+    t.move_to_scratchpad(mut a, here(t))?
+    for k in [l, r] { t.output_disable(mut a, k)? }
+    assert t.workspaces_map.is_empty() && t.seats_map.get_view(t.default_seat) is .Some(s) && s.workspace is .None && here(t) == .Root && t.check_invariants() is .None // not the hidden window
+    for _ in 0..2 { assert (try t.output_disable(mut a, l)) == .Err(TreeError.InvalidTarget) && (try t.output_enable(mut a, t.fallback_output)) == .Err(TreeError.InvalidTarget) }
+    t.changes.clear()
+    t.output_enable(mut a, r)?
+    assert events(t) == "init, show, init" && t.changes[1] is .WorkspaceFocus { old: .None, .. }
+    assert focused(t) == "#1" && t.focused_workspace() == named(t, "1") && t.check_invariants() is .None
+    assert t.workspaces_map.values_view()[0].layout == .Horiz && t.output_get_default_layout(r) == .Vert // as Sway has it
+}
+
+test "outputs are found by name and side, and panels reserve space" {
+    let (t, a, l, r) = side_by_side()?
+    let one = open_view(mut t, mut a, "one")?
+    assert t.output_find_by_direction(l, .Right) == .Some(r) && t.output_find_by_direction(l, .Left) is .None
+    t.output_layout(mut a, l, rect(0, 0, 1280, 720), .{ top: 30, bottom: 20, left: 10 })?
+    assert boxes(t, one).0 == rect(10, 30, 1270, 670)
+    t.fullscreen_enable(mut a, .Container(one), false)?
+    assert boxes(t, one).0 == rect(0, 0, 1280, 720)
+    t.output_layout(mut a, l, rect(0, 0, 1280, 720), .{ top: 800 })? // more than there is
+    assert t.outputs_map.get_view(l) is .Some(o) && o.usable_area == rect(0, 800, 1280, 0)
+    t.output_layout(mut a, r, rect(1280, 0, 0, 720), .{})?
+    assert t.output_find_by_direction(r, .Left) is .None
+    t.output_layout(mut a, r, rect(1280, 0, 1280, 720), .{})?
+    assert t.output_find_by_direction(r, .Left) == .Some(l)
+    t.output_disable(mut a, r)?
+    assert t.output_find_by_direction(r, .Left) is .None // it keeps its box, but has no place in the layout
+    assert t.output_find_by_name("r") is .None && t.output_find_by_name("r", true) == .Some(r)
+    assert t.output_find_by_name("unknown unknown unknown") == .Some(l) && t.output_find_by_name("*", true) == .Some(r)
+}
