@@ -116,6 +116,7 @@
           ]);
 
         NIX_CFLAGS_LINK = "-Wl,-rpath,${pkgs.lib.makeLibraryPath (runtimeDeps pkgs)}";
+        BLOOD_LIBLLVM = "${pkgs.llvmPackages.libllvm.lib}/lib/libLLVM.so";
 
         shellHook = ''
           echo "bloodward dev shell ($(blood --version 2>/dev/null || echo 'blood'))"
