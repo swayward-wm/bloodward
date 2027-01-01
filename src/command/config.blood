@@ -37,35 +37,39 @@ priv struct WorkspaceConfig {
     inner: i32 = GAP_UNSET
     outer: bloodward.tree.SideGaps = unset_outer()
 }
-priv fn workspace_index(c: SessionConfig, name: str) -> u64 {
-    for i in 0..c.workspaces.len() { if c.workspaces[i].name == name { return i } }
-    c.workspaces.len()
-}
 // ref: sway/commands/workspace.c:cmd_workspace. Settings affect future workspaces, not focus.
 pub fn SessionConfig.workspace_setting(mut c: SessionConfig, a: [str]) -> Option<CommandResult> {
-    let (at, key) = (a.len(), "")
-    for i in 0..a.len() {
-        let word = std.text.ascii_lower_str(a[i])
-        if word == "output" { at = i; key = word; break }
-        if word == "gaps" && at == a.len() { at = i; key = word }
-    }
-    if key.is_empty() { return .None }
-    if at == 0 || at + 1 == a.len() { return .Some(invalid("Expected 'workspace <name> $key <arguments>'")) }
-    let name = join_words(cooked_words(a[0..at]))
-    let i = workspace_index(c, name)
-    if key == "output" {
-        if i == c.workspaces.len() { c.workspaces.push(.{ name }) }
-        for output in cooked_words(a[at + 1..a.len()]) { c.workspaces[i].outputs.push(output.clone()) }
-    } else {
-        let side = std.text.ascii_lower_str(cook(a[at + 1]))
-        if at + 3 != a.len() || !valid_gap_side(side) { return .Some(invalid("Invalid workspace gaps command")) }
-        let .Some(n) = integer(cook(a[at + 2])) else { return .Some(failed("Invalid workspace gaps amount")) }
-        if i == c.workspaces.len() { c.workspaces.push(.{ name }) }
-        change_gaps(mut c.workspaces[i].inner, mut c.workspaces[i].outer, side, "set", n)
-        let w = c.workspaces[i]
-        if w.inner != GAP_UNSET { c.workspaces[i].outer = clamp_outer(w.outer, w.inner, true) }
-    }
-    .Some(done())
+    let words = cooked_words(a)
+    if words.find_index({ w => std.text.eq_ignore_ascii_case(w, "output") }) is .Some(at) { return .Some(c.workspace_outputs(words, at)) }
+    if words.find_index({ w => std.text.eq_ignore_ascii_case(w, "gaps") }) is .Some(at) { return .Some(c.workspace_gaps(words, at)) }
+    .None
+}
+/// `at` is where the keyword is; the words before it are the name.
+priv fn SessionConfig.workspace_outputs(mut c: SessionConfig, words: [str], at: u64) -> CommandResult {
+    if at == 0 { return invalid("Expected 'workspace <name> output <output>'") }
+    if arity_error("workspace", .AtLeast(at + 2), words.len()) is .Some(why) { return invalid(why) }
+    let i = c.workspace_config(join_words(words[0..at]))
+    for output in words[at + 1..words.len()] { c.workspaces[i].outputs.push(output.clone()) }
+    done()
+}
+/// ref: sway/commands/workspace.c:cmd_workspace_gaps
+priv fn SessionConfig.workspace_gaps(mut c: SessionConfig, words: [str], at: u64) -> CommandResult {
+    let usage = "Expected 'workspace <name> gaps $GAPS_USAGE"
+    if at == 0 { return invalid(usage) }
+    if arity_error("workspace", .Exactly(at + 3), words.len()) is .Some(why) { return invalid(why) }
+    let .Some(n) = integer(words[at + 2]) else { return failed(usage) }
+    let .Some(side) = GapSide.parse(words[at + 1]) else { return invalid(usage) }
+    let i = c.workspace_config(join_words(words[0..at]))
+    apply_gap(mut c.workspaces[i].inner, mut c.workspaces[i].outer, side, .Set, n)
+    let w = c.workspaces[i]
+    if w.inner != GAP_UNSET { c.workspaces[i].outer = clamp_outer(w.outer, w.inner, true) }
+    done()
+}
+/// ref: sway/commands/workspace.c:workspace_config_find_or_create
+priv fn SessionConfig.workspace_config(mut c: SessionConfig, name: str) -> u64 {
+    let i = c.workspaces.find_index({ w => w.name == name }) ?? c.workspaces.len()
+    if i == c.workspaces.len() { c.workspaces.push(.{ name: name.clone() }) }
+    i
 }
 // Bar settings are retained for later bar IPC/process support.
 pub struct SessionConfig {
@@ -89,7 +93,7 @@ pub struct SessionConfig {
     pub hide_lone_tab: bool = false
     pub title_padding: (i32, i32) = default_padding()
     pub title_border: i32 = 1
-    pub options: Vec<(str, str)> = []
+    pub options: Options = .{}
     pub inputs: Vec<DeviceConfig> = []
     pub seats: Vec<DeviceConfig> = []
     pub rules: Vec<WindowRule> = []
@@ -184,84 +188,91 @@ priv fn Load.file(mut l: Load, path: str, depth: u64) needs { bloodward.wayland.
     l.parse(text, canonical, depth)
 }
 
-// ref: sway/config.c:read_config, detect_brace; a block prefix is just raw words.
+/// A block that is open, with the words that it adds. Those of every open block go before a line inside, as in Sway.
+/// ref: sway/config.c:read_config, sway/commands.c:config_command
+@derive(Eq) priv enum Block { Bar, Words(str) }
+/// What one line does to the blocks that are open.
+@derive(Eq) priv enum BlockStep { Open(Block), Close, Stray, Run(str) }
+priv fn block_step(open: [Block], line: str) -> BlockStep {
+    let words = raw_words(line)
+    let last = words.len() - 1
+    if words[last] == "}" { return if open.is_empty() { .Stray } else { .Close } }
+    if words[last] == "{" && (last > 0 || !open.is_empty()) {
+        let own = join_words(words[0..last])
+        // A brace on its own repeats the block around it.
+        let bar = if last == 0 { open.last() == .Some(.Bar) } else { open.is_empty() && std.text.eq_ignore_ascii_case(own, "bar") }
+        return .Open(if bar { .Bar } else { .Words(own) })
+    }
+    let run = std.text.Builder.new()
+    for i in 0..open.len() { match open[i] { .Bar => if i == 0 { run.push_str("bar ") }, .Words("") => (), .Words(own) => { run.push_str(own); run.push_str(" ") } } }
+    run.push_str(line)
+    .Run(run.finish())
+}
+
 priv fn Load.parse(mut l: Load, text: str, path: str, depth: u64) needs { bloodward.wayland.xkb.Xkb, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let (stack, at, current_bar) = (Vec.new<str>(), 0u64, Option<u64>.None)
+    let (open, at, bar) = (Vec.new<Block>(), 0u64, Option<u64>.None)
     while at < text.len() {
         let start = at
-        let line = logical_line(text, mut at)
-        let line = trim_space(line)
+        let line = trim_space(logical_line(text, mut at))
         if line.is_empty() || line.starts_with("#") { continue }
-        let prefix = trim_space(join_words(stack))
-        let raw = if prefix.is_empty() { line.clone() } else { "$prefix $line" }
-        let words = raw_words(raw)
-        let last = words[words.len() - 1].clone()
-        let opening = words.len() > 1 && last == "{"
-        if last == "}" {
-            if stack.is_empty() { std.sys.Stdio.eprintln("$path:$start: unmatched }") }
-            else { stack.truncate(stack.len() - 1); if std.text.ascii_lower_str(prefix) == "bar" { current_bar = .None } }
-            continue
+        // A brace may also be alone on the next line that is not blank.
+        if !line.ends_with("{") && !line.ends_with("}") {
+            let following = next_brace(text, at)
+            if following > at { line.push(" {"); at = following }
         }
-        let following = if line.ends_with("{") || line.ends_with("}") { at } else { next_brace(text, at) }
-        if opening || following > at {
-            let block = raw_words(line)
-            let own = join_words(block[0..block.len() - if opening { 1 } else { 0 }])
-            if prefix.is_empty() && std.text.ascii_lower_str(own) == "bar" { current_bar = .None }
-            stack.push(own)
-            at = following
-            continue
+        // `bar` lines outside of a block belong to the last bar; a block starts anew.
+        match block_step(open, line) {
+            .Open(block) => { if block is .Bar { bar = .None }; open.push(block) },
+            .Close => if open.try_pop() is .Some(.Bar) { bar = .None },
+            .Stray => std.sys.Stdio.eprintln("$path:$start: unmatched }"),
+            .Run(command) => if l.command(command, path, depth, mut bar).error is .Some(why) { std.sys.Stdio.eprintln("$path:$start: $why") },
         }
-        let first: Option<str> = if words[0].starts_with("$") { expand(words[0], l.config.symbols) } else { .Some(words[0].clone()) }
-        let .Some(first) = first else {
-            std.sys.Stdio.eprintln("$path:$start: config expansion exceeds limit"); continue
-        }
-        let command = "$first${raw[words[0].len()..raw.len()]}"
-        let argv = raw_words(command)
-        if argv.is_empty() { continue }
-        let name = std.text.ascii_lower_str(argv[0])
-        protect_symbol_name(mut argv, name)
-        let .Some(expanded) = expand(join_words(argv), l.config.symbols) else {
-            std.sys.Stdio.eprintln("$path:$start: config expansion exceeds limit"); continue
-        }
-        let args = raw_words(expanded)
-        if args.is_empty() { continue }
-        let tail = args[1..args.len()]
-        // Includes recurse into Load and therefore keep their own block context.
-        let result = dispatch_registered(.ConfigRead, name, tail, { route, args =>
-            .Some(match route.owner {
-                .Settings => l.config.configure_setting(route.name, cooked_words(args), mut current_bar, true),
-                .Bindings => {
-                    let mode = "default"
-                    if name == "mode" && args.len() == (if args[0] == "--pango_markup" { 2 } else { 1 }) {
-                        l.config.deferred.push(command.clone()); done()
-                    } else { l.config.binding_command(name, args, mut mode) }
-                },
-                .Session => match name {
-                    "include" => {
-                        let dir = (try std.path.parent(path)).unwrap_or("/")
-                        if l.include(dir, join_words(args), depth + 1) { done() } else { invalid("Invalid include") }
-                    },
-                    "set" => l.config.set_symbol(args),
-                    "exec" | "exec_always" => {
-                        if args.is_empty() || (args.len() == 1 && args[0] == "--no-startup-id") { invalid("Expected a command to execute") }
-                        else {
-                            l.config.deferred.push(command.clone())
-                            if name == "exec_always" { l.config.reload_exec.push(expanded.clone()) }
-                            done()
-                        }
-                    },
-                    _ => l.config.window_rule(name, args, .None),
-                },
-                .Tree => {
-                    if name == "workspace" && l.config.workspace_setting(args) is .Some(r) { r }
-                    else { l.config.deferred.push(command.clone()); done() }
-                },
-                .Noop => done(),
-            })
-        })
-        if result.error is .Some(error) { std.sys.Stdio.eprintln("$path:$start: $error") }
     }
-    if !stack.is_empty() { std.sys.Stdio.eprintln("$path: unclosed config block") }
+    if !open.is_empty() { std.sys.Stdio.eprintln("$path: unclosed config block") }
+}
+/// Replaces variables in one command, then runs it or puts it off until the session is up.
+priv fn Load.command(mut l: Load, raw: str, path: str, depth: u64, mut bar: Option<u64>) -> CommandResult needs { bloodward.wayland.xkb.Xkb, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let head = raw_words(raw)[0]
+    let first = head.clone()
+    if head.starts_with("$") {
+        let .Some(text) = expand(head, l.config.symbols) else { return failed("config expansion exceeds limit") }
+        first = text
+    }
+    let command = "$first${raw[head.len()..raw.len()]}"
+    let argv = raw_words(command)
+    if argv.is_empty() { return done() }
+    let name = std.text.ascii_lower_str(argv[0])
+    protect_symbol_name(mut argv, name)
+    let .Some(expanded) = expand(join_words(argv), l.config.symbols) else { return failed("config expansion exceeds limit") }
+    let args = raw_words(expanded)
+    if args.is_empty() { return done() }
+    dispatch_registered(.ConfigRead, name, args[1..args.len()], { route, args =>
+        .Some(match route.owner {
+            .Settings => l.config.configure_setting(route.name, cooked_words(args), mut bar, true),
+            .Bindings => if switches_mode(route.name, args) { l.defer_command(command) } else { let mode = "default"; l.config.binding_command(route.name, args, mut mode) },
+            .Session => l.session_command(route.name, args, command, expanded, path, depth),
+            .Tree => if route.name == "workspace" && l.config.workspace_setting(args) is .Some(r) { r } else { l.defer_command(command) },
+            .Noop => done(),
+        })
+    })
+}
+priv fn switches_mode(name: str, args: [str]) -> bool { name == "mode" && args.len() == (if args[0] == "--pango_markup" { 2 } else { 1 }) }
+priv fn Load.defer_command(mut l: Load, command: str) -> CommandResult { l.config.deferred.push(command.clone()); done() }
+priv fn Load.session_command(mut l: Load, name: str, args: [str], command: str, expanded: str, path: str, depth: u64) -> CommandResult needs { bloodward.wayland.xkb.Xkb, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    match name {
+        "include" => {
+            // The file that this reads has its own blocks.
+            let dir = (try std.path.parent(path)).unwrap_or("/")
+            if l.include(dir, join_words(args), depth + 1) { done() } else { invalid("Invalid include") }
+        },
+        "set" => l.config.set_symbol(args),
+        "exec" | "exec_always" => {
+            if args.is_empty() || (args.len() == 1 && args[0] == "--no-startup-id") { return invalid("Expected a command to execute") }
+            if name == "exec_always" { l.config.reload_exec.push(expanded.clone()) }
+            l.defer_command(command)
+        },
+        _ => l.config.window_rule(name, args, .None),
+    }
 }
 priv fn next_brace(text: str, at: u64) -> u64 {
     let i = at
@@ -458,4 +469,54 @@ priv fn glob_matches(pat: str, name: str) -> bool {
     }
     while i < pat.len() && pat.byte(i) == '*' { i = i + 1 }
     i == pat.len()
+}
+
+test "config blocks prefix their lines, nest and close" {
+    let open = Vec.new<Block>()
+    let lines: Vec<(str, BlockStep)> = [
+        ("}", .Stray), ("BAR {", .Open(.Bar)), ("position top", .Run("bar position top")), ("colors {", .Open(.Words("colors")))
+        ("statusline #ffffff", .Run("bar colors statusline #ffffff")), ("}", .Close), ("mode hide", .Run("bar mode hide")), ("}", .Close), ("{", .Run("{"))
+        ("input  type:pointer {", .Open(.Words("input type:pointer"))), ("tap {", .Open(.Words("tap"))), ("{", .Open(.Words(""))), ("on", .Run("input type:pointer tap on")), ("}", .Close), ("}", .Close), ("tap yes }", .Close)
+        ("bar {", .Open(.Bar)), ("{", .Open(.Bar)), ("bar {", .Open(.Words("bar"))), ("id x", .Run("bar bar id x")), ("}", .Close), ("}", .Close), ("}", .Close), ("set $$a {b}", .Run("set $$a {b}"))
+    ]
+    for (line, want) in lines {
+        let step = block_step(open, line)
+        assert step == want
+        match step { .Open(b) => open.push(b.clone()), .Close => { let _ = open.try_pop() }, .Stray | .Run(_) => () }
+    }
+    assert open.is_empty()
+}
+
+test "config blocks nest deeply without each keeping the words around it" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host } { provide { std.sys.MemFs() } {
+        // Whole prefixes would take 1 GB here.
+        let text = std.text.Builder.new()
+        for line in ["abcd {\n", "}\n"] { for _i in 0..20000 { text.push_str(line) } }
+        text.push_str("mouse_warping none\n")
+        std.sys.Fs.write("/config", std.bytes.of_str(text.finish()))?
+        assert SessionConfig.load("/config")?.options.mouse_warping is .None
+    } }
+}
+
+test "command workspace settings report Sway's usage" {
+    let c = SessionConfig {}
+    for (args, want) in [
+        // ref: sway/commands/workspace.c (88869399)
+        ("1 output", "Invalid workspace command (expected at least 3 arguments, got 2)"), ("output HEADLESS-2", "Expected 'workspace <name> output <output>'")
+        ("1 gaps inner", "Invalid workspace command (expected 4 arguments, got 3)"), ("gaps inner 5", "Expected 'workspace <name> gaps inner|outer|horizontal|vertical|top|right|bottom|left <px>'")
+        ("1 gaps bogus 5", "Expected 'workspace <name> gaps inner|outer|horizontal|vertical|top|right|bottom|left <px>'")
+    ] {
+        assert c.workspace_setting(raw_words(args)) is .Some(r) && r.parse_error == .Some(true) && r.error == .Some(want.clone())
+    }
+    assert c.workspaces.is_empty() && c.workspace_setting(["1"]) is .None
+}
+
+test "config bar lines join the open bar, and a block ends it" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host } { provide { std.sys.MemFs() } {
+        let text = "bar position top\nbar mode hide\nbar\n\n{\nposition top\ncolors\n{\nstatusline #ffffff\n}\nmode dock\n}\nbar mode invisible\nmouse_warping {\nnone\n}\n"
+        std.sys.Fs.write("/config", std.bytes.of_str(text))?
+        let c = SessionConfig.load("/config")?
+        assert c.bars.map({ b => "${b.id} ${setting_value(b.settings, "position", "")} ${setting_value(b.settings, "mode", "")}" }) == ["bar-0 top hide", "bar-1 top dock", "bar-2 bottom invisible"]
+        assert c.options.mouse_warping is .None
+    } }
 }

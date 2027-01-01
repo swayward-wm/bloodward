@@ -1,0 +1,120 @@
+// Config lifecycle (Spec 04 §1): load, override at run time, reload, and keep everything when the new config cannot be read.
+// A `Sut` may not call xkb or Pango, which `Session.run` needs. So the test first takes the real session through every
+// action from every state that it gets to, and conform then replays those answers against the model.
+namespace bloodward.verify_tests
+/// What the config path leads to. `Partial` has lines that Sway reports and skips. The last two do not load at all.
+@derive(Copy, Eq, Hash, Show) priv enum Disk { Full, Partial, Garbled, Missing }
+/// The file that GET_CONFIG returns, `focus_wrapping` as the tree has it, the binding mode, and the bindings of all modes: those
+/// of the file, one more, or one less.
+@derive(Copy, Eq, Hash, Show) priv enum Wrap { Yes, Force, Other }
+@derive(Copy, Eq, Hash, Show) priv enum ModeNow { Default, Resize, Other }
+@derive(Copy, Eq, Hash, Show) priv enum Keys { Loaded, Added, Removed, Other }
+@derive(Copy, Eq, Hash) priv enum Outcome { Ran, Refused, Reloaded, RolledBack, Unexpected }
+@derive(Copy, Eq, Hash) priv enum ReloadAct { Point(Disk), Warp(bloodward.command.MouseWarping), Wrap(Wrap), Enter(ModeNow), Bind, Unbind(Option<Disk>), Misspell, Reload }
+/// Each breaks the invariant of the same name, in the model and in the session.
+@derive(Copy, Eq, Show) priv enum ReloadMutant { None, KeepsOverride, KeepsMode, KeepsBindings, RejectsPartial, ClobbersOnFailure, LosesBindings, AppliesMisspelled }
+const RELOAD_MUTANTS: [ReloadMutant; 7] = [.KeepsOverride, .KeepsMode, .KeepsBindings, .RejectsPartial, .ClobbersOnFailure, .LosesBindings, .AppliesMisspelled]
+@derive(Copy, Eq, Hash) priv struct LiveConfig { source: Option<Disk>, warp: bloodward.command.MouseWarping, wrap: Wrap, mode: ModeNow = .Default, keys: Keys = .Loaded }
+/// `before` is what was live before a command that failed, for the invariants to compare with.
+@derive(Copy, Eq, Hash) priv struct ReloadState { disk: Disk = .Full, live: LiveConfig = .{ source: .Some(.Full), warp: .None, wrap: .Force }, outcome: Outcome = .Ran, before: Option<LiveConfig> = .None }
+/// What a fresh load gives: the valid lines over the defaults.
+priv fn Disk.loads(d: Disk) -> Option<LiveConfig> { match d {
+    .Full => .Some(.{ source: .Some(.Full), warp: .None, wrap: .Force }), .Partial => .Some(.{ source: .Some(.Partial), warp: .Container, wrap: .Yes }), .Garbled | .Missing => .None
+} }
+priv fn Disk.text(d: Disk) -> str { match d {
+    .Full => "mode Resize bindsym a nop a\nfocus_wrapping force\nmouse_warping none\n", .Garbled => "mouse_warping output\n\0", .Missing => ""
+    .Partial => "zap\nmouse_warping container\nmouse_warping sideways\n}\nmode Resize {\nbindsym b nop b\nbindsym\n}\n"
+} }
+priv fn ReloadAct.command(a: ReloadAct) -> str { match a {
+    .Point(d) => "nop $d", .Misspell => "mouse_warping sideways", .Reload => "reload", .Bind => "mode default bindsym c nop c", .Unbind(from) => "mode Resize unbindsym ${file_key(from)}"
+    .Warp(w) => "mouse_warping ${match w { .None => "none", .Output => "output", .Container => "container" }}"
+    .Wrap(w) => "focus_wrapping ${if w is .Force { "force" } else { "yes" }}", .Enter(m) => "mode ${if m is .Resize { "Resize" } else { "default" }}"
+} }
+/// The key that the file binds in the mode `Resize`.
+priv fn file_key(source: Option<Disk>) -> str { match source { .Some(.Full) => "a", .Some(.Partial) => "b", _ => "?" } }
+/// Each mode, then its bindings as spelled and as parsed.
+priv fn Keys.shows(k: Keys, key: str) -> Vec<str> { let sym = key.byte(0); match k {
+    .Loaded => ["default", "Resize", "bindsym $key nop $key", "bindsym[$sym]: nop $key"], .Removed => ["default", "Resize"]
+    .Added => ["default", "bindsym c nop c", "bindsym[99]: nop c", "Resize", "bindsym $key nop $key", "bindsym[$sym]: nop $key"], .Other => []
+} }
+@derive(Copy) priv struct ReloadModel { bug: ReloadMutant = .None }
+impl verify.Named<ReloadAct> for ReloadModel { fn action_name(_m: Self, a: ReloadAct) -> str { a.command() } }
+impl verify.Model<ReloadState, ReloadAct> for ReloadModel {
+    fn init(_m: Self, mut out: Vec<ReloadState>) { out.push(.{}) }
+    fn actions(_m: Self, s: ReloadState, mut out: Vec<ReloadAct>) {
+        for d in [Disk.Full, .Partial, .Garbled, .Missing] { if d != s.disk { out.push(.Point(d)) } }; for w in [bloodward.command.MouseWarping.None, .Output, .Container] { if w != s.live.warp { out.push(.Warp(w)) } }
+        out.push(.Wrap(if s.live.wrap is .Yes { .Force } else { .Yes })); out.push(.Enter(if s.live.mode is .Default { .Resize } else { .Default })); out.push(.Misspell); out.push(.Reload)
+        if s.live.keys is .Loaded { out.push(.Bind); out.push(.Unbind(s.live.source)) }
+    }
+    fn step(m: Self, s: ReloadState, a: ReloadAct) -> Option<ReloadState> {
+        let (live, outcome, disk) = (s.live, Outcome.Ran, s.disk)
+        match a {
+            .Point(to) => disk = to, .Warp(warp) => live.warp = warp, .Wrap(wrap) => live.wrap = wrap, .Enter(mode) => live.mode = mode, .Bind => live.keys = .Added, .Unbind(_) => live.keys = .Removed
+            .Misspell => outcome = .Refused, .Reload => match disk.loads() { .Some(new) if !(m.bug is .RejectsPartial && disk is .Partial) => { live = new; outcome = .Reloaded }, _ => outcome = .RolledBack }
+        }
+        match (m.bug, outcome) {
+            (.KeepsOverride, .Reloaded) => live.warp = s.live.warp, (.KeepsMode, .Reloaded) => live.mode = s.live.mode, (.KeepsBindings, .Reloaded) => live.keys = s.live.keys
+            (.LosesBindings, .RolledBack) => live.keys = .Removed, (.ClobbersOnFailure, .RolledBack) | (.AppliesMisspelled, .Refused) => live.warp = .Output, _ => ()
+        }
+        .Some(.{ disk, live, outcome, before: if outcome is .Ran | .Reloaded { .None } else { .Some(s.live) } })
+    }
+    fn check(_m: Self, s: ReloadState, mut broken: Vec<verify.FailureId>) {
+        let bad: Vec<ReloadMutant> = []
+        if s.outcome is .Reloaded && s.disk.loads() is .Some(new) {
+            if s.live.mode != new.mode { bad.push(.KeepsMode) }; if s.live.keys != new.keys { bad.push(.KeepsBindings) }
+            if s.live.source != new.source || s.live.warp != new.warp || s.live.wrap != new.wrap { bad.push(.KeepsOverride) }
+        }
+        if s.outcome is .RolledBack && s.disk.loads().is_some() { bad.push(.RejectsPartial) }
+        if s.before is .Some(was) && was != s.live { bad.push(if s.outcome is .Refused { .AppliesMisspelled } else if was.keys != s.live.keys { .LosesBindings } else { .ClobbersOnFailure }) }
+        for kind in bad { broken.push(verify.FailureId.invariant("config_reload", .Custom("$kind"))) }
+    }
+}
+priv fn live_config(s: bloodward.command.Session) -> LiveConfig {
+    let (bound, keys, source) = (Vec.new<str>(), Keys.Other, [Disk.Full, .Partial].find({ d => d.text() == s.config_text }).map({ move d => d.clone() }))
+    for m in s.settings.modes { bound.push(m.name.clone()); for text in m.bindings { bound.push(text.clone()) }; for b in m.parsed { let sym = match b.kind { .Keysym(kb) => kb.keys.get_cloned(0) ?? 0u32, _ => 0u32 }; bound.push("${b.kind}[$sym]: ${b.command}") } }
+    for k in [Keys.Loaded, .Added, .Removed] { if bound == k.shows(file_key(source)) { keys = k } }
+    .{ source, warp: s.settings.options.mouse_warping, wrap: match s.tree.policy.focus_wrapping { .Yes => .Yes, .Force => .Force, _ => .Other }, mode: match s.mode { "default" => .Default, "Resize" => .Resize, _ => .Other }, keys }
+}
+/// Whole replies, so that one which fails without saying why is neither.
+const MISSPELLED: str = r#"[{"success":false,"parse_error":false,"error":"Expected 'mouse_warping output|container|none'"}]"#
+const NOT_RELOADED: str = r#"[{"success":false,"parse_error":false,"error":"Error(s) reloading config."}]"#
+/// Runs one action in the real session, with `bug` planted.
+priv fn reload_step(mut s: bloodward.command.Session, disk: Disk, a: ReloadAct, bug: ReloadMutant) -> ReloadState needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
+    let (was, mode, modes, to) = (live_config(s), s.mode.clone(), s.settings.modes.clone(), if a is .Point(d) { d } else { disk }); s.config_path = "/$to"
+    let reply = if bug is .RejectsPartial && a is .Reload && to is .Partial { NOT_RELOADED.clone() } else { s.run(a.command()) }
+    let outcome: Outcome = if reply == r#"[{"success":true}]"# { if a is .Reload { .Reloaded } else { .Ran } }
+        else if a is .Misspell && reply == MISSPELLED { .Refused } else if a is .Reload && reply == NOT_RELOADED { .RolledBack } else { .Unexpected }
+    match (bug, outcome) {
+        (.KeepsOverride, .Reloaded) => s.settings.options.mouse_warping = was.warp, (.KeepsMode, .Reloaded) => s.mode = mode, (.KeepsBindings, .Reloaded) => s.settings.modes = modes
+        (.LosesBindings, .RolledBack) => s.settings.modes = bloodward.command.SessionConfig {}.modes, (.ClobbersOnFailure, .RolledBack) | (.AppliesMisspelled, .Refused) => s.settings.options.mouse_warping = .Output, _ => ()
+    }
+    .{ disk: to, live: live_config(s), outcome, before: if outcome is .Ran | .Reloaded { .None } else { .Some(was) } }
+}
+priv struct ReloadSut { start: ReloadState, at: ReloadState, answers: Map<(ReloadState, ReloadAct), ReloadState> }
+priv fn reload_sut(bug: ReloadMutant) -> ReloadSut needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } fails { std.sys.IoError, std.Malformed, bloodward.tree.TreeError } {
+    for d in [Disk.Full, .Partial, .Garbled] { std.sys.Fs.write("/$d", std.bytes.of_str(d.text()))? }
+    let outputs: Vec<bloodward.wayland.output.Output> = [.{ number: 1, name: "HEADLESS-1", description: "", width: 1280, height: 720, refresh_mhz: 0, scale: 1 }]
+    let s = bloodward.command.Session.open(.Some("/${Disk.Full}"), mut outputs)?
+    let start = ReloadState { live: live_config(s) }; let todo: Vec<(ReloadState, bloodward.command.Session)> = [(start, s)]
+    let (sut, seen) = (ReloadSut { start, at: start, answers: Map.new<(ReloadState, ReloadAct), ReloadState>() }, Set.new<ReloadState>()); seen.insert(start)
+    while todo.try_pop() is .Some((from, session)) {
+        let acts: Vec<ReloadAct> = []; verify.Model.actions(ReloadModel {}, from, mut acts)
+        for a in acts { let next = session.clone(); let to = reload_step(mut next, from.disk, a, bug); sut.answers.insert((from, a), to); if !seen.contains(to) { seen.insert(to); todo.push((to, next)) } }
+    }
+    sut
+}
+impl verify.Sut<ReloadState, ReloadAct> for ReloadSut {
+    fn reset(mut sut: Self) { sut.at = sut.start }
+    fn apply(mut sut: Self, a: ReloadAct) fails { verify.Refused } { let .Some(to) = sut.answers.lookup((sut.at, a)) else { fail verify.Refused {} }; sut.at = to }
+    fn observe(sut: Self) -> ReloadState { sut.at }
+}
+test "config_reload proved and conforms" { provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } { provide { std.sys.MemFs(), std.sys.Stdio.Null } {
+    defer bloodward.ffi.release_fonts()
+    let sp = verify.spec<ReloadModel, ReloadState, ReloadAct>(ReloadModel {}); let space = prove_graph<ReloadModel, ReloadState, ReloadAct>(sp, "config_reload")
+    let sut = reload_sut(.None)?; assert space.states_len() == 722 && sut.answers.len() == 6982; sp.conform(space, mut sut, name: "config_reload_sut"); let breaks: Vec<verify.BreakVerdict> = []
+    for bug in RELOAD_MUTANTS {
+        breaks.push(mutant_caught<ReloadModel, ReloadState, ReloadAct>("$bug", verify.spec<ReloadModel, ReloadState, ReloadAct>(ReloadModel { bug }), "config_reload", "$bug"))
+        let bad = reload_sut(bug)?; sp.try_conform(space, mut bad, name: "config_reload_mutant").assert_violated()
+    }
+    verify.assert_all_break(breaks)
+} } }

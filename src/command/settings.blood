@@ -3,14 +3,166 @@ namespace bloodward.command
 // Headless applies tree geometry and stores render, input and protocol settings
 // for their owners. Device actions and dynamic backend changes need a live backend.
 
-// ref: sway/commands/default_border.c: atoi accepts a signed decimal prefix.
-priv fn border_width(text: str) -> i32 fails { std.Overflow } {
-    let word = trim_space(text)
-    let sign = if word.starts_with("-") || word.starts_with("+") { 1 } else { 0 }
+// ---- settings that are a choice, a flag or a number
+// ref: include/sway/config.h:sway_config. Defaults are from sway/config.c:config_defaults.
+
+@derive(Copy, Eq, Hash) pub enum FocusFollowsMouse { No, Yes, Always }
+@derive(Copy, Eq, Hash) pub enum FocusOnActivation { Smart, Urgent, Focus, None }
+@derive(Copy, Eq, Hash) pub enum MouseWarping { None, Output, Container }
+@derive(Copy, Eq, Hash) pub enum PopupDuringFullscreen { Smart, Ignore, Leave }
+@derive(Copy, Eq, Hash) pub enum TitleAlign { Left, Center, Right }
+/// The modifier that drags a floating window. `Inverse` swaps the buttons that move and resize it.
+@derive(Copy, Eq) pub enum FloatingModifier { None, Normal(Modifier), Inverse(Modifier) }
+@derive(Copy, Eq) pub struct WindowSize { pub width: i32, pub height: i32 }
+/// `0xRRGGBBAA`.
+@derive(Copy, Eq) pub struct Color { pub rgba: u32 }
+@derive(Copy, Eq) pub struct BorderColors { pub border: Color, pub background: Color, pub text: Color, pub indicator: Color, pub child_border: Color }
+pub struct ClientColors {
+    pub focused: BorderColors = border_colors(0x4c7899ff, 0x285577ff, 0xffffffff, 0x2e9ef4ff)
+    pub focused_inactive: BorderColors = border_colors(0x333333ff, 0x5f676aff, 0xffffffff, 0x484e50ff)
+    /// Without one, a focused tab is `focused_inactive`.
+    pub focused_tab_title: Option<BorderColors> = .None
+    pub unfocused: BorderColors = border_colors(0x333333ff, 0x222222ff, 0x888888ff, 0x292d2eff)
+    pub urgent: BorderColors = border_colors(0x2f343aff, 0x900000ff, 0xffffffff, 0x900000ff)
+}
+priv fn border_colors(border: u32, background: u32, text: u32, indicator: u32) -> BorderColors {
+    .{ border: .{ rgba: border }, background: .{ rgba: background }, text: .{ rgba: text }, indicator: .{ rgba: indicator }, child_border: .{ rgba: background } }
+}
+pub struct Options {
+    pub focus_follows_mouse: FocusFollowsMouse = .Yes
+    pub focus_wrapping: bloodward.tree.Wrapping = .Yes
+    pub focus_on_activation: FocusOnActivation = .Urgent
+    pub mouse_warping: MouseWarping = .Output
+    pub popup_during_fullscreen: PopupDuringFullscreen = .Smart
+    pub title_align: TitleAlign = .Left
+    pub floating_modifier: FloatingModifier = .None
+    pub floating_minimum: WindowSize = .{ width: 75, height: 50 }
+    pub floating_maximum: WindowSize = .{ width: 0, height: 0 }
+    pub auto_back_and_forth: bool = false
+    pub show_marks: bool = true
+    pub tiling_drag: bool = true
+    /// In pixels.
+    pub tiling_drag_threshold: i32 = 9
+    pub primary_selection: bool = true
+    /// In milliseconds.
+    pub urgent_timeout: i32 = 500
+    pub colors: ClientColors = .{}
+    pub swaybg_command: str = "swaybg"
+    pub swaynag_command: str = "swaynag"
+}
+
+/// Parses one setting into its field. `a` is not empty. A refused one leaves the old value.
+/// ref: sway/commands/<name>.c, sway/commands/client.c, sway/commands/floating_minmax_size.c
+priv fn Options.set(mut o: Options, name: str, a: [str]) fails { bloodward.tree.Refused } {
+    let word = std.text.ascii_lower_str(a[0])
+    match name {
+        // Sway compares these three with strcmp, and the rest without regard to case.
+        "focus_follows_mouse" => o.focus_follows_mouse = match a[0] {
+            "no" => .No, "yes" => .Yes, "always" => .Always,
+            _ => fail bloodward.tree.Refused.Failure("Expected 'focus_follows_mouse no|yes|always'"),
+        },
+        "focus_on_window_activation" => o.focus_on_activation = match a[0] {
+            "smart" => .Smart, "urgent" => .Urgent, "focus" => .Focus, "none" => .None,
+            _ => fail bloodward.tree.Refused.Invalid("Expected 'focus_on_window_activation smart|urgent|focus|none'"),
+        },
+        "title_align" => o.title_align = match a[0] {
+            "left" => .Left, "center" => .Center, "right" => .Right,
+            _ => fail bloodward.tree.Refused.Invalid("Expected 'title_align left|center|right'"),
+        },
+        "focus_wrapping" => o.focus_wrapping = match word {
+            "force" => .Force, "workspace" => .Workspace, _ => if boolean(word, o.focus_wrapping == .Yes) { .Yes } else { .No },
+        },
+        "force_focus_wrapping" => o.focus_wrapping = if boolean(word, o.focus_wrapping == .Force) { .Force } else { .Yes },
+        "mouse_warping" => o.mouse_warping = match word {
+            "none" => .None, "output" => .Output, "container" => .Container,
+            _ => fail bloodward.tree.Refused.Failure("Expected 'mouse_warping output|container|none'"),
+        },
+        "popup_during_fullscreen" => o.popup_during_fullscreen = match word {
+            "smart" => .Smart, "ignore" => .Ignore, "leave_fullscreen" => .Leave,
+            _ => fail bloodward.tree.Refused.Invalid("Expected 'popup_during_fullscreen smart|ignore|leave_fullscreen'"),
+        },
+        "workspace_auto_back_and_forth" => o.auto_back_and_forth = boolean(word, o.auto_back_and_forth),
+        "show_marks" => o.show_marks = boolean(word, o.show_marks),
+        "tiling_drag" => o.tiling_drag = boolean(word, o.tiling_drag),
+        "primary_selection" => o.primary_selection = boolean(word, true),
+        "floating_minimum_size" => o.floating_minimum = window_size(name, a)?,
+        "floating_maximum_size" => o.floating_maximum = window_size(name, a)?,
+        "floating_modifier" => o.floating_modifier = floating_modifier(word, if a.len() > 1 { std.text.ascii_lower_str(a[1]) } else { "normal" })?,
+        "tiling_drag_threshold" => o.tiling_drag_threshold = match try c_int(a[0]) {
+            .Ok((n, "")) if n >= 0 => n,
+            _ => fail bloodward.tree.Refused.Invalid("Invalid threshold specified"),
+        },
+        "force_display_urgency_hint" => {
+            // Sway refuses only what a long cannot hold, and wraps the rest to an int.
+            let (n, unit) = c_int(a[0]) catch { std.Overflow { .. } => fail bloodward.tree.Refused.Invalid("timeout integer invalid") }
+            if unit == a[0] || (unit != "" && unit != "ms") { fail bloodward.tree.Refused.Invalid("timeout integer invalid") }
+            if a.len() > 1 && a[1] != "ms" { fail bloodward.tree.Refused.Invalid("Expected 'force_display_urgency_hint <timeout> [ms]'") }
+            o.urgent_timeout = std.num.max(n, 0)
+        },
+        "client.focused" => o.colors.focused = client_colors(a, 0x2e9ef4ff)?,
+        "client.focused_inactive" => o.colors.focused_inactive = client_colors(a, 0x484e50ff)?,
+        "client.focused_tab_title" => o.colors.focused_tab_title = .Some(client_colors(a, 0x2e9ef4ff)?),
+        "client.unfocused" => o.colors.unfocused = client_colors(a, 0x292d2eff)?,
+        "client.urgent" => o.colors.urgent = client_colors(a, 0x900000ff)?,
+        "swaybg_command" => o.swaybg_command = join_words(a),
+        "swaynag_command" => o.swaynag_command = join_words(a),
+        _ => fail bloodward.tree.Refused.Failure("Command '$name' is not implemented"),
+    }
+}
+priv fn window_size(name: str, a: [str]) -> WindowSize fails { bloodward.tree.Refused } {
+    match (try c_int(a[0]), a[1], try c_int(a[2])) {
+        (.Ok((width, "")), "x", .Ok((height, ""))) => .{ width, height },
+        _ => fail bloodward.tree.Refused.Invalid("Expected '$name <width> x <height>'"),
+    }
+}
+priv fn floating_modifier(name: str, buttons: str) -> FloatingModifier fails { bloodward.tree.Refused } {
+    if name == "none" { return .None }
+    let .Some(m) = Modifier.parse(name) else { fail bloodward.tree.Refused.Invalid("Invalid modifier") }
+    match buttons {
+        "normal" => .Normal(m), "inverse" => .Inverse(m),
+        _ => fail bloodward.tree.Refused.Invalid("Usage: floating_modifier <mod> [inverse|normal]"),
+    }
+}
+priv fn client_colors(a: [str], indicator: u32) -> BorderColors fails { bloodward.tree.Refused } {
+    let (border, background, text) = (client_color("border", a[0])?, client_color("background", a[1])?, client_color("text", a[2])?)
+    .{
+        border, background, text
+        indicator: if a.len() > 3 { client_color("indicator", a[3])? } else { .{ rgba: indicator } }
+        child_border: if a.len() > 4 { client_color("child_border", a[4])? } else { background }
+    }
+}
+priv fn client_color(part: str, word: str) -> Color fails { bloodward.tree.Refused } {
+    let .Some(hex) = rgba(word) else { fail bloodward.tree.Refused.Invalid("Invalid $part color $word") }
+    .{ rgba: (std.num.parse_u64_radix(hex[1..hex.len()], 16) ?? 0).to_u32() }
+}
+priv fn refusal(why: bloodward.tree.Refused) -> CommandResult { match why { .Failure(text) => failed(text), .Invalid(text) => invalid(text) } }
+/// The settings that session.blood and pointer.blood look up by name, as they spell them.
+/// Goes once those two read the fields.
+priv fn option_value(o: Options, name: str, fallback: str) -> str {
+    match name {
+        "focus_wrapping" => match o.focus_wrapping { .No => "no", .Yes => "yes", .Force => "force", .Workspace => "workspace" },
+        "mouse_warping" => match o.mouse_warping { .None => "none", .Output => "output", .Container => "container" },
+        "workspace_auto_back_and_forth" => if o.auto_back_and_forth { "yes" } else { "no" },
+        "force_display_urgency_hint" => "${o.urgent_timeout}",
+        "floating_minimum_size" => "${o.floating_minimum.width} x ${o.floating_minimum.height}",
+        "floating_maximum_size" => "${o.floating_maximum.width} x ${o.floating_maximum.height}",
+        _ => fallback.clone(),
+    }
+}
+
+// ---- settings that change the tree, outputs, bars and devices
+
+/// The number that a word starts with, and the rest of it: the whole word if there is no number, which then is 0.
+/// As strtol reads it, but one that an i32 cannot hold fails.
+priv fn c_int(word: str) -> (i32, str) fails { std.Overflow } {
+    let start = 0u64
+    while start < word.len() && std.bytes.is_space(word.byte(start)) { start = start + 1 }
+    let sign = if start < word.len() && (word.byte(start) == '-' || word.byte(start) == '+') { start + 1 } else { start }
     let end = sign
-    while end < word.len() && word.byte(end) >= '0' && word.byte(end) <= '9' { end = end + 1 }
-    if end == sign { return 0 }
-    std.num.parse_i32(word[if word.starts_with("+") { 1 } else { 0 }..end]) catch { std.Malformed { .. } => 0, e => fail e }
+    while end < word.len() && std.text.is_ascii_digit(word.byte(end)) { end = end + 1 }
+    if end == sign { return (0, word.clone()) }
+    let n = std.num.parse_i32(word[if word.byte(start) == '+' { sign } else { start }..end]) catch { std.Malformed { .. } => 0, e => fail e }
+    (n, word[end..word.len()].clone())
 }
 pub fn Session.apply_arranger_config(mut s: Session) {
     s.arranger.smart_gaps = s.settings.smart_gaps
@@ -74,8 +226,8 @@ priv fn Session.output_command(mut s: Session, args: [str], at: Target) -> Comma
     if !s.settings.output(cooked, false, s.physical_outputs) { return invalid("Invalid output subcommand") }
     let last = s.settings.outputs.len() - 1
     let rule = s.settings.outputs[last]
-    let unsupported = if option_value(rule.settings, "unplug", "") == "yes" { "unplugging" }
-        else if option_value(rule.settings, "modeline", "") != "" { "custom DRM modelines" }
+    let unsupported = if setting_value(rule.settings, "unplug", "") == "yes" { "unplugging" }
+        else if setting_value(rule.settings, "modeline", "") != "" { "custom DRM modelines" }
         else { "" }
     if !unsupported.is_empty() {
         s.settings.outputs.truncate(last)
@@ -115,19 +267,15 @@ priv fn within_reach(r: bloodward.tree.Rect) -> bloodward.tree.Rect {
     .{ x: std.num.clamp(r.x, -far, far), y: std.num.clamp(r.y, -far, far), width: std.num.min(r.width, large), height: std.num.min(r.height, large) }
 }
 
-priv fn change_gaps(mut inner: i32, mut g: bloodward.tree.SideGaps, side: str, op: str, n: i32) {
-    if GapSide.parse(side) is .Some(at) && GapOp.parse(op) is .Some(how) { apply_gap(mut inner, mut g, at, how, n) }
-}
-priv fn SessionConfig.gaps(mut c: SessionConfig, a: [str]) -> bool {
-    if a.len() != 2 { return false }
-    let .Some(n) = pixel(a[1]) else { return false }
-    let side = std.text.ascii_lower_str(a[0])
-    if !valid_gap_side(side) { return false }
-    change_gaps(mut c.gaps_inner, mut c.gaps_outer, side, "set", n)
+priv const GAPS_USAGE: str = "inner|outer|horizontal|vertical|top|right|bottom|left <px>'"
+/// ref: sway/commands/gaps.c:gaps_set_defaults
+priv fn SessionConfig.gaps(mut c: SessionConfig, a: [str]) -> CommandResult {
+    if a.len() != 2 { return invalid("Expected 'gaps $GAPS_USAGE") }
+    let (.Some(side), .Some(n)) = (GapSide.parse(a[0]), pixel(a[1])) else { return invalid("Expected 'gaps $GAPS_USAGE") }
+    apply_gap(mut c.gaps_inner, mut c.gaps_outer, side, .Set, n)
     c.gaps_outer = clamp_outer(c.gaps_outer, c.gaps_inner)
-    true
+    done()
 }
-priv fn valid_gap_side(side: str) -> bool { GapSide.parse(side) is .Some(_) }
 priv fn clamp_gap(g: i32, min: i32, partial: bool) -> i32 { if partial && g == GAP_UNSET { g } else { std.num.max(g, min) } }
 priv fn clamp_outer(g: bloodward.tree.SideGaps, inner: i32, partial: bool = false) -> bloodward.tree.SideGaps {
     .{ top: clamp_gap(g.top, -inner, partial), bottom: clamp_gap(g.bottom, -inner, partial),
@@ -302,7 +450,7 @@ priv fn SessionConfig.bar_command(mut c: SessionConfig, a: [str], mut current: O
     if c.bar(a, mut current) { done() } else { invalid("Invalid bar command") }
 }
 priv fn toggle_bar(mut bar: BarConfig, key: str) {
-    let old = option_value(bar.settings, key, "")
+    let old = setting_value(bar.settings, key, "")
     let new = if key == "mode" { if old == "dock" { "hide" } else { "dock" } } else { if old == "hide" { "show" } else { "hide" } }
     put_setting(mut bar.settings, key, new)
 }
@@ -384,9 +532,9 @@ priv fn pixel(value: str) -> Option<i32> {
     let s = std.text.ascii_lower_str(value)
     if s.ends_with("px") { integer(s[0..s.len() - 2]) } else { integer(s) }
 }
-priv fn one_of(value: str, options: str) -> bool { std.text.split(options, " ").contains(value) }
-priv fn option_value(options: [(str, str)], key: str, fallback: str) -> str {
-    for (k, v) in options { if k == key { return v.clone() } }
+priv fn one_of<T: std.Show>(value: T, options: str) -> bool { std.text.split(options, " ").contains("$value") }
+priv fn setting_value(settings: [(str, str)], key: str, fallback: str) -> str {
+    for (k, v) in settings { if k == key { return v.clone() } }
     fallback.clone()
 }
 // ref: common/util.c:parse_boolean
@@ -406,10 +554,9 @@ pub fn SessionConfig.configure_setting(mut c: SessionConfig, name: str, a: [str]
     let bad = invalid("Invalid $name command")
     if a.is_empty() { return bad }
     let v = std.text.ascii_lower_str(a[0])
-    let value = join_words(a)
-    let stored = value.clone()
     match name {
         "font" => {
+            let value = join_words(a)
             let pango = value.starts_with("pango:")
             let font = trim_space(value[if pango { 6 } else { 0 }..value.len()])
             if font.is_empty() { return bad }
@@ -420,10 +567,10 @@ pub fn SessionConfig.configure_setting(mut c: SessionConfig, name: str, a: [str]
             let border: bloodward.tree.Border = match v { "normal" => .Normal, "pixel" => .Pixel, "none" => .None, _ => return bad }
             let floating = name == "default_floating_border" || name == "new_float"
             let old = if floating { c.floating_border } else { c.border }
-            let width = if a.len() == 2 { (try border_width(a[1])).ok() ?? old.1 } else { old.1 }
+            let width = if a.len() == 2 { (try c_int(a[1])).ok().map({ move n => n.0 }) ?? old.1 } else { old.1 }
             if floating { c.floating_border = (border, width) } else { c.border = (border, width) }
         },
-        "gaps" => if !c.gaps(a) { return bad },
+        "gaps" => return c.gaps(a),
         "output" => if !c.output(a, reading) { return bad },
         "bar" => return c.bar_command(a, mut bar, reading),
         "input" | "seat" => return c.device_command(name, a, reading),
@@ -451,47 +598,8 @@ pub fn SessionConfig.configure_setting(mut c: SessionConfig, name: str, a: [str]
             if x < c.title_border || y < c.title_border || y > 10000 { return failed("Invalid size specified") }
             c.title_padding = (x, y)
         },
-        "focus_follows_mouse" => if !one_of(v, "yes no always") { return failed("Expected 'focus_follows_mouse yes|no|always'") },
-        "focus_wrapping" => {
-            let old = option_value(c.options, name, "yes")
-            stored = if one_of(v, "force workspace") { v.clone() } else if boolean(v, old == "yes") { "yes" } else { "no" }
-        },
-        "force_focus_wrapping" => { put_setting(mut c.options, "focus_wrapping", if boolean(v) { "force" } else { "yes" }) },
-        "workspace_auto_back_and_forth" | "show_marks" | "tiling_drag" | "primary_selection" => {
-            let default = name != "workspace_auto_back_and_forth"
-            stored = if boolean(v, boolean(option_value(c.options, name, if default { "yes" } else { "no" }))) { "yes" } else { "no" }
-        },
-        "focus_on_window_activation" => if !one_of(v, "smart urgent focus none") { return bad },
-        "mouse_warping" => if !one_of(v, "none output container") { return failed("Expected 'mouse_warping output|container|none'") },
-        "popup_during_fullscreen" => if !one_of(v, "smart ignore leave_fullscreen") { return bad },
-        "title_align" => if !one_of(v, "left center right") { return bad },
-        "floating_minimum_size" | "floating_maximum_size" => if a[1] != "x" || integer(v).is_none() || integer(a[2]).is_none() { return bad },
-        "floating_modifier" => {
-            if v != "none" {
-                if modifier(v).is_none() { return invalid("Invalid modifier") }
-                if a.len() > 1 && !one_of(std.text.ascii_lower_str(a[1]), "normal inverse") { return bad }
-            }
-        },
-        "force_display_urgency_hint" => {
-            if integer(if v.ends_with("ms") { v[0..v.len() - 2].clone() } else { v.clone() }).is_none() { return invalid("timeout integer invalid") }
-            if a.len() > 1 && a[1] != "ms" { return bad }
-        },
-        "tiling_drag_threshold" => if (integer(v) ?? -1) < 0 { return bad },
-        "client.focused" | "client.focused_inactive" | "client.focused_tab_title" | "client.unfocused" | "client.urgent" => {
-            let colors = Vec.new<str>()
-            for word in a { let .Some(color) = rgba(word) else { return invalid("Invalid color '$word'") }; colors.push(color) }
-            if colors.len() == 3 {
-                colors.push(match name { "client.focused_inactive" => "#484e50ff", "client.unfocused" => "#292d2eff", "client.urgent" => "#900000ff", _ => "#2e9ef4ff" })
-            }
-            if colors.len() == 4 { colors.push(colors[1].clone()) }
-            stored = join_words(colors)
-        },
         "xwayland" => if v == "force" || boolean(v) { return failed("Xwayland is unavailable in this build") } else if !valid_boolean(v) { return bad },
-        "swaybg_command" | "swaynag_command" => (),
-        _ => return failed("Command '$name' is not implemented"),
-    }
-    if !one_of(name, "font default_border default_floating_border new_window new_float gaps output smart_gaps smart_borders hide_edge_borders workspace_layout default_orientation titlebar_border_thickness titlebar_padding") {
-        put_setting(mut c.options, name, stored)
+        _ => c.options.set(name, a) catch { why => return refusal(why) },
     }
     done()
 }
@@ -586,4 +694,44 @@ priv fn store_device(mut configs: Vec<DeviceConfig>, selector: str, key: str, va
     if i == configs.len() { configs.push(DeviceConfig { selector: selector.clone() }) }
     if key == "attach" || key == "tool_mode" { configs[i].settings.push((key.clone(), value.clone())) }
     else { put_setting(mut configs[i].settings, key, value) }
+}
+
+test "command settings parse into typed options, and a refused one changes nothing" {
+    let (c, bar) = (SessionConfig {}, Option<u64>.None)
+    let set = [
+        ("focus_follows_mouse", "always"), ("focus_wrapping", "force"), ("force_focus_wrapping", "toggle"), ("focus_on_window_activation", "smart")
+        ("mouse_warping", "Container"), ("popup_during_fullscreen", "leave_fullscreen"), ("title_align", "center"), ("floating_modifier", "Super inverse")
+        ("floating_maximum_size", "-1 x 300"), ("tiling_drag_threshold", "4"), ("force_display_urgency_hint", "20 ms"), ("show_marks", "toggle")
+        ("workspace_auto_back_and_forth", "toggle"), ("client.unfocused", "#010203 04050607 ffffff"), ("client.focused_tab_title", "000000 111111 222222 333333 444444"), ("swaybg_command", "a b")
+    ]
+    for (name, args) in set { assert c.configure_setting(name, raw_words(args), mut bar, false).success }
+    let o = c.options
+    assert o.focus_follows_mouse is .Always && o.focus_wrapping is .Yes && o.focus_on_activation is .Smart && o.mouse_warping is .Container
+    assert o.popup_during_fullscreen is .Leave && o.title_align is .Center && o.floating_modifier == .Inverse(.Mod4) && o.floating_maximum == .{ width: -1, height: 300 }
+    assert o.tiling_drag_threshold == 4 && o.urgent_timeout == 20 && !o.show_marks && o.auto_back_and_forth && o.swaybg_command == "a b"
+    assert o.colors.unfocused == border_colors(0x010203ff, 0x04050607, 0xffffffff, 0x292d2eff)
+    assert o.colors.focused_tab_title is .Some(tab) && tab.indicator.rgba == 0x333333ff && tab.child_border.rgba == 0x444444ff
+    // ref: sway/commands/*.c (88869399), word for word; `!` marks a parse error.
+    let refused = [
+        ("focus_follows_mouse", "YES", "Expected 'focus_follows_mouse no|yes|always'"), ("focus_on_window_activation", "x", "!Expected 'focus_on_window_activation smart|urgent|focus|none'")
+        ("mouse_warping", "x", "Expected 'mouse_warping output|container|none'"), ("popup_during_fullscreen", "x", "!Expected 'popup_during_fullscreen smart|ignore|leave_fullscreen'")
+        ("title_align", "x", "!Expected 'title_align left|center|right'"), ("floating_modifier", "Hyper", "!Invalid modifier"), ("floating_modifier", "Mod1 up", "!Usage: floating_modifier <mod> [inverse|normal]")
+        ("floating_minimum_size", "1 by 2", "!Expected 'floating_minimum_size <width> x <height>'"), ("tiling_drag_threshold", "5px", "!Invalid threshold specified")
+        ("tiling_drag_threshold", "2147483648", "!Invalid threshold specified"), ("tiling_drag_threshold", "9999999999999999999999999", "!Invalid threshold specified"), ("tiling_drag_threshold", "-1", "!Invalid threshold specified")
+        ("force_display_urgency_hint", "2147483648", "!timeout integer invalid"), ("force_display_urgency_hint", "9999999999999999999999999ms", "!timeout integer invalid")
+        ("floating_maximum_size", "2147483648 x 5", "!Expected 'floating_maximum_size <width> x <height>'"), ("floating_maximum_size", "5 x -2147483649", "!Expected 'floating_maximum_size <width> x <height>'")
+        ("force_display_urgency_hint", "ms", "!timeout integer invalid"), ("force_display_urgency_hint", "5 s", "!Expected 'force_display_urgency_hint <timeout> [ms]'")
+        ("client.focused", "#000000 #fff #000000", "!Invalid background color #fff"), ("gaps", "bogus 1", "!Expected 'gaps inner|outer|horizontal|vertical|top|right|bottom|left <px>'")
+    ]
+    for (name, args, want) in refused {
+        let r = c.configure_setting(name, raw_words(args), mut bar, false)
+        assert "${if r.parse_error == .Some(true) { "!" } else { "" }}${r.error ?? ""}" == want
+    }
+    assert c.options.tiling_drag_threshold == 4 && c.options.urgent_timeout == 20 && c.options.floating_maximum == .{ width: -1, height: 300 }
+    // What an i32 can hold is kept as it is.
+    for (name, args) in [("tiling_drag_threshold", "2147483647"), ("force_display_urgency_hint", "2147483647ms"), ("floating_maximum_size", "2147483647 x -2147483648")] {
+        assert c.configure_setting(name, raw_words(args), mut bar, false).success
+    }
+    assert c.options.tiling_drag_threshold == std.i32.MAX && c.options.urgent_timeout == std.i32.MAX && c.options.floating_maximum == .{ width: std.i32.MAX, height: std.i32.MIN }
+    assert c.options.mouse_warping is .Container && c.options.colors.focused == ClientColors {}.focused && c.gaps_outer == .{}
 }
