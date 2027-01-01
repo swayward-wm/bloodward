@@ -23,11 +23,16 @@ pub struct Arranger {
     pub smart_borders: SmartBorders = .Off
     pub smart_gaps: SmartGaps = .Off
     /// Sway's `workspace->current_gaps`. A workspace without an entry was never arranged.
-    gaps: Map<std.SlotMap.Key<Workspace>, SideGaps> = Map.new<std.SlotMap.Key<Workspace>, SideGaps>()
+    pub gaps: Map<std.SlotMap.Key<Workspace>, SideGaps> = Map.new<std.SlotMap.Key<Workspace>, SideGaps>()
     /// Fullscreen containers and the box each was stretched to. `saved_geom` has the box before that.
-    filled: Map<std.SlotMap.Key<Container>, Rect> = Map.new<std.SlotMap.Key<Container>, Rect>()
+    pub filled: Map<std.SlotMap.Key<Container>, Rect> = Map.new<std.SlotMap.Key<Container>, Rect>()
 }
 pub fn Arranger.new(titlebar_height: i32) -> Arranger { Arranger { titlebar_height } }
+/// Call when a node is destroyed: `arrange_root` also prunes, but most changes never reach it.
+pub fn Arranger.forget(mut a: Arranger, n: NodeRef) {
+    if n is .Workspace(k) { let _ = a.gaps.remove(k) }
+    if n is .Container(k) { let _ = a.filled.remove(k) }
+}
 
 /// Sway truncates toward zero when a double becomes a `wlr_box` field.
 priv fn to_box(g: FRect) -> Rect { .{ x: g.x.to_i32(), y: g.y.to_i32(), width: g.width.to_i32(), height: g.height.to_i32() } }

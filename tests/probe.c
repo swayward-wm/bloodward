@@ -17,13 +17,24 @@ static struct wl_compositor *comp;
 static struct wl_shm *shm;
 static struct xdg_wm_base *wm;
 static int formats, done, late;
+static struct wl_output *first_output; /* HEADLESS-1, which is not the focused one */
+static struct xdg_toplevel *top[2];
+static unsigned states[2]; /* bit N is xdg_toplevel state N */
 
-/* One dispatcher for every object: wl_registry, wl_shm, wl_callback and wl_output. */
+/* One dispatcher for every object. */
 static int on_event(const void *impl, void *proxy, uint32_t op, const struct wl_message *m, union wl_argument *a) {
-	(void)impl, (void)proxy;
+	(void)impl;
 	if (!strcmp(m->name, "format")) formats++, late += done;
 	else if (!strcmp(m->name, "done")) done |= op == 0; /* wl_output.done is 2 */
-	else if (!strcmp(m->name, "name")) puts(a[0].s);
+	else if (!strcmp(m->name, "name")) {
+		puts(a[0].s);
+		if (!strcmp(a[0].s, "HEADLESS-1")) first_output = proxy;
+	} else if (!strcmp(m->name, "configure") && !strcmp(m->signature, "u")) xdg_surface_ack_configure(proxy, a[0].u);
+	else if (!strcmp(m->name, "configure")) {
+		unsigned *n = &states[proxy == (void *)top[1]];
+		*n = 0;
+		for (size_t i = 0; i < a[2].a->size / 4; i++) *n |= 1u << ((uint32_t *)a[2].a->data)[i];
+	}
 	if (strcmp(m->name, "global")) return 0;
 	const char *i = a[1].s;
 	if (!strcmp(i, "wl_compositor")) comp = wl_registry_bind(reg, a[0].u, &wl_compositor_interface, 4);
@@ -43,6 +54,33 @@ static void expect_error(int fd, void *object, uint32_t code) {
 	CHECK(m[0] == 1 && (m[1] & 0xffff) == 0 && m[2] == id && m[3] == code);
 	while ((n = recv(fd, rest, sizeof(rest), 0)) > 0) {}
 	CHECK(n == 0); /* EOF: the server hung up on a silent client */
+}
+
+/* Maps two windows, then makes each fullscreen: one where it is, one on another output. */
+static void fullscreen(struct wl_display *d) {
+	const unsigned active = 1u << XDG_TOPLEVEL_STATE_ACTIVATED, full = 1u << XDG_TOPLEVEL_STATE_FULLSCREEN;
+#define UNTIL(a, b) while ((states[0] & (active | full)) != (a) || (states[1] & (active | full)) != (b)) CHECK(wl_display_dispatch(d) >= 0)
+	int mem = memfd_create("probe", MFD_CLOEXEC);
+	CHECK(first_output && mem >= 0 && ftruncate(mem, 1024) == 0);
+	struct wl_shm_pool *p = wl_shm_create_pool(shm, mem, 1024);
+	LISTEN(wm);
+	for (int i = 0; i < 2; i++) {
+		struct wl_surface *s = wl_compositor_create_surface(comp);
+		struct xdg_surface *x = xdg_wm_base_get_xdg_surface(wm, s);
+		LISTEN(x);
+		LISTEN(top[i] = xdg_surface_get_toplevel(x));
+		wl_surface_commit(s);
+		CHECK(wl_display_roundtrip(d) >= 0 && wl_display_roundtrip(d) >= 0);
+		wl_surface_attach(s, wl_shm_pool_create_buffer(p, 0, 16, 16, 64, WL_SHM_FORMAT_ARGB8888), 0, 0);
+		wl_surface_commit(s);
+		UNTIL(i ? 0 : active, i ? active : 0);
+	}
+	xdg_toplevel_set_fullscreen(top[0], NULL);
+	UNTIL(active | full, 0); /* it takes the focus from the window it hides */
+	xdg_toplevel_unset_fullscreen(top[0]);
+	UNTIL(active, 0);
+	xdg_toplevel_set_fullscreen(top[1], first_output);
+	UNTIL(active, full); /* it leaves for an output without the focus */
 }
 
 int main(int argc, char **argv) {
@@ -70,6 +108,10 @@ int main(int argc, char **argv) {
 		return system("for _ in $(seq 100); do grep -q 'ev kind=5 ' \"$BW_LOG\" && exit; sleep 0.02; done; exit 1") != 0;
 	}
 	CHECK(comp && wm);
+	if (!strcmp(m, "fullscreen")) {
+		fullscreen(d);
+		return 0;
+	}
 	struct wl_surface *s = wl_compositor_create_surface(comp);
 	struct xdg_surface *x = xdg_wm_base_get_xdg_surface(wm, s);
 	struct xdg_toplevel *t = xdg_surface_get_toplevel(x);

@@ -4,17 +4,18 @@ const FD_WAYLAND: u64 = 1
 const FD_SIGNAL: u64 = 2
 const FD_IPC: u64 = 3
 const SLOT_FRAME: u64 = 0
+const SLOT_TRANSACTION: u64 = 1
 const FRAME_NS: u64 = 16_000_000
 const SA_NOCLDWAIT: i32 = 2
 
 /// Handles queued events, and whatever handling and flushing them queues, until none are
 /// left. The poller must never wait with events queued: a flush that hits a dead socket
 /// destroys its client and removes the fd that would have woken us.
-priv fn drain(q: u64, mut s: wayland.State, move spare: ffi.Batch) -> ffi.Batch needs { wl.Shim, std.os.Libc, std.sys.Stdio } {
+priv fn drain(q: u64, mut s: wayland.State, mut session: command.Session, mut barrier: tree.Barrier, move spare: ffi.Batch) -> ffi.Batch needs { wl.Shim, wayland.Peer, std.os.Libc, std.sys.Stdio, std.sys.Clock } {
     let batch = ffi.queue_swap(q, move spare)
     while true {
         if batch.events.is_empty() {
-            protocols.xdg_shell.flush_configures(mut s)
+            publish(mut s, mut session, mut barrier)
             wl.Shim.flush()
             batch = ffi.queue_swap(q, move batch)
             if batch.events.is_empty() { break }
@@ -25,7 +26,18 @@ priv fn drain(q: u64, mut s: wayland.State, move spare: ffi.Batch) -> ffi.Batch 
     batch
 }
 
-priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayland.State, mut ipc_server: ipc.Server, mut session: command.Session) needs { wl.Shim, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+/// Lays windows out after a batch of changes, and sends each the configure it needs.
+priv fn publish(mut s: wayland.State, mut session: command.Session, mut barrier: tree.Barrier) needs { wl.Shim, wayland.Peer, std.sys.Stdio, std.sys.Clock } {
+    protocols.xdg_shell.reap(mut s)
+    session.sync(mut s.shell, mut barrier, std.sys.Clock.now())
+    protocols.xdg_shell.set_states(mut s.shell) { view => session.view_state(view) }
+    for c in std.mem.take(mut barrier.configures) {
+        if protocols.xdg_shell.resize(mut s, c.view_id, c.content.width.to_i32(), c.content.height.to_i32()) is .Some(serial) { barrier.configured(c, serial) }
+    }
+    protocols.xdg_shell.flush_configures(mut s)
+}
+
+priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayland.State, mut ipc_server: ipc.Server, mut session: command.Session) needs { wl.Shim, wayland.Peer, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poller)?
     std.sys.Poll.register(mut poller, wayland_fd, .{ raw: FD_WAYLAND }, std.sys.Interest.of(.Readable))?
@@ -35,9 +47,12 @@ priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayl
     let timers = std.sys.TimerHeap.new()
     let ready: Vec<std.sys.PollEvent> = []
     let batch = ffi.Batch.new()
+    let barrier = tree.Barrier.new()
+    defer tree.Barrier.close(move barrier, mut session.tree)
     let more = ipc_server.turn(mut session, mut poller, FD_IPC, ready)?
     while session.running {
-        batch = drain(q, mut s, move batch)
+        batch = drain(q, mut s, mut session, mut barrier, move batch)
+        timers.set(SLOT_TRANSACTION, barrier.deadline())
         if timers.due_of(SLOT_FRAME) is .None && wayland.compositor.wants_frame(s) {
             timers.set(SLOT_FRAME, .Some(std.sys.Clock.now() + FRAME_NS))
         }
@@ -47,6 +62,7 @@ priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayl
             if ev.token.raw == FD_SIGNAL { session.running = false }
         }
         if timers.take_fired(SLOT_FRAME) { wayland.compositor.tick(mut s, (std.sys.Clock.now() / 1_000_000 & 0xffff_ffff).to_u32()) }
+        if timers.take_fired(SLOT_TRANSACTION) { barrier.expire(mut session.tree, std.sys.Clock.now()) }
         more = ipc_server.turn(mut session, mut poller, FD_IPC, ready)?
     }
 }
@@ -63,7 +79,7 @@ priv fn auto_reap(on: bool) needs { std.sys.ProcSys, std.sys.Stdio } {
     }
 }
 
-priv fn boot(listen: bool, config: Option<str>) -> u8 needs { wl.Shim, wayland.xkb.Xkb, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.ProcSys } fails { std.sys.IoError, std.Malformed, tree.TreeError } {
+priv fn boot(listen: bool, config: Option<str>) -> u8 needs { wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.ProcSys } fails { std.sys.IoError, std.Malformed, tree.TreeError } {
     // Opened first, so closed last: a signal at any point while the socket exists ends in bw_close.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
@@ -75,6 +91,8 @@ priv fn boot(listen: bool, config: Option<str>) -> u8 needs { wl.Shim, wayland.x
     let s = wayland.State.new(std.sys.Env.var("BLOODWARD_TRACE") is .Some(_))
     wayland.start(mut s, std.sys.Env.var("WLR_HEADLESS_OUTPUTS"))
     let session = command.Session.open(config, mut s.outputs.list)?
+    defer ffi.release_fonts()
+    session.measure()
     if !listen { return 0 }
     auto_reap(true)
     defer auto_reap(false)
@@ -92,7 +110,7 @@ priv fn boot(listen: bool, config: Option<str>) -> u8 needs { wl.Shim, wayland.x
 }
 
 /// Answers the options that print something and quit, or starts the compositor.
-priv fn start(args: command.Args) -> u8 needs { wl.Shim, wayland.xkb.Xkb, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.ProcSys } fails { std.sys.IoError, std.Malformed, tree.TreeError } {
+priv fn start(args: command.Args) -> u8 needs { wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.ProcSys } fails { std.sys.IoError, std.Malformed, tree.TreeError } {
     if args.version { std.sys.Stdio.write_out("bloodward version ${command.VERSION}\n")?; return 0 }
     if args.get_socketpath {
         // ref: sway/main.c:main
@@ -104,7 +122,7 @@ priv fn start(args: command.Args) -> u8 needs { wl.Shim, wayland.xkb.Xkb, std.os
 }
 
 pub fn main() -> u8 {
-    provide { wl.Shim, wayland.xkb.Xkb, std.os.Libc, std.sys.Host, std.sys.ProcSys } {
+    provide { wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Host, std.sys.ProcSys } {
         try { start(cli.parse<command.Args>(std.os.args())?)? } catch {
             cli.Usage { message, code, .. } => {
                 if code != 0 { std.sys.Stdio.eprintln(message); return code }
@@ -117,4 +135,4 @@ pub fn main() -> u8 {
     }
 }
 
-test "bootstrap" { provide { wl.Shim, wayland.xkb.Xkb, std.os.Libc, std.sys.Host, std.sys.ProcSys } { assert boot(false, .None)? == 0 } }
+test "bootstrap" { provide { wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Host, std.sys.ProcSys } { assert boot(false, .None)? == 0 } }

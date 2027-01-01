@@ -52,13 +52,13 @@ export XDG_RUNTIME_DIR="$tmp" WAYLAND_DISPLAY=wayland-1 WLR_HEADLESS_OUTPUTS=3 B
 BLOODWARD_TRACE=1 ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 "$bw" >"$BW_LOG" 2>&1 & server=$!
 await test -S "$tmp/wayland-1"
 # Run shut-rd first so it cannot mistake a previous client's EV_CLIENT_GONE for its own.
-for mode in shut-rd order malformed bad-request; do
+for mode in shut-rd order malformed bad-request fullscreen; do
     timeout 10 "$tmp/probe" "$mode" >"$tmp/client" 2>&1 || fail "probe $mode failed"
 done
 out=$(timeout 10 "$tmp/probe" outputs) || fail 'probe outputs failed'
 [ "$out" = "$(printf '%s\n' HEADLESS-3 HEADLESS-2 HEADLESS-1)" ] || fail "wrong output order: $out"
-echo 'all five probes passed (including unconfigured_buffer then EOF)'
-gone=5
+echo 'all six probes passed (including unconfigured_buffer then EOF)'
+gone=6
 await gone_count_is "$gone"
 before=$(fd_count)
 if command -v foot >/dev/null 2>&1; then
@@ -66,7 +66,7 @@ if command -v foot >/dev/null 2>&1; then
     await mapped 1
     stop TERM "$client"
     wait "$client" || :
-    client= gone=6
+    client= gone=7
     echo 'foot mapped'
 else
     fail 'foot not installed'

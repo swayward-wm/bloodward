@@ -24,6 +24,17 @@ pub fn State.new(trace: bool) -> State {
     }
 }
 
+pub extern service Peer { fn credentials(client: u64, mut pid: i32, mut uid: u32, mut gid: u32) = "wl_client_get_credentials" }
+
+/// The process behind `client`, or 0 once `target`, an object of that client, is gone: the
+/// client pointer may then dangle.
+/// ref: sway/tree/view.c:view_populate_pid
+pub fn pid_of(client: u64, target: u64) -> i32 needs { bloodward.wl.Shim, Peer } {
+    let (pid, uid, gid) = (0i32, 0u32, 0u32)
+    if bloodward.wl.Shim.version(target) != 0 { Peer.credentials(client, mut pid, mut uid, mut gid) }
+    pid
+}
+
 /// Publishes the protocol tables, then each global in the order of docs/specs/01 §7.1.
 pub fn start(mut s: State, outputs: Option<str>) needs { bloodward.wl.Shim, xkb.Xkb, std.os.Libc } {
     bloodward.wl.register()

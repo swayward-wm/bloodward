@@ -14,8 +14,18 @@ pub struct Output {
 pub struct State {
     /// In the order they were announced.
     list: Vec<Output>
+    /// Which output each wl_output object stands for, by number.
+    bound: Map<u64, u64>
 }
-pub fn State.new() -> State { State { list: [] } }
+pub fn State.new() -> State { State { list: [], bound: Map.new<u64, u64>() } }
+
+/// The name of the output behind a client's wl_output.
+/// ref: wlroots/types/output/output.c:wlr_output_from_resource
+pub fn name_of(s: State, raw: u64) -> Option<str> {
+    let .Some(number) = s.bound.lookup(raw) else { return .None }
+    for o in s.list { if o.number == number { return .Some(o.name.clone()) } }
+    .None
+}
 
 pub fn advertise(mut s: bloodward.wayland.State, move o: Output) needs { bloodward.wl.Shim } {
     let _ = bloodward.wl.Shim.global(bloodward.wl.WL_OUTPUT, 4, o.number)
@@ -26,6 +36,7 @@ pub fn advertise(mut s: bloodward.wayland.State, move o: Output) needs { bloodwa
 pub fn bind(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlOutput, token: u64) needs { bloodward.wl.Shim } {
     for o in s.outputs.list {
         if o.number != token { continue }
+        s.outputs.bound.insert(me.raw, token)
         me.send_geometry(0, 0, 0, 0, bloodward.wl.WL_OUTPUT_SUBPIXEL_UNKNOWN.to_i32(), "Unknown", "Unknown", bloodward.wl.WL_OUTPUT_TRANSFORM_NORMAL.to_i32())
         me.send_mode(bloodward.wl.WL_OUTPUT_MODE_CURRENT, o.width, o.height, o.refresh_mhz)
         me.send_scale(o.scale)
@@ -38,4 +49,4 @@ pub fn bind(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlOutp
 pub fn on_output(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlOutput, move req: bloodward.wl.WlOutputRequest) needs { bloodward.wl.Shim } {
     match req { .Release => bloodward.wl.Shim.destroy(me.raw) }
 }
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } { let _ = s.outputs.bound.remove(raw) }

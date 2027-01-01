@@ -205,7 +205,7 @@ priv fn output(mut w: std.json.Writer, s: bloodward.command.Session, k: std.Slot
     w.field_bool("allow_tearing", false)
     w.field_bool("hdr", false)
     if listing {
-        w.field_bool("focused", workspace_output(t, focused_workspace(t)) == .Some(k))
+        w.field_bool("focused", workspace_output(t, t.focused_workspace()) == .Some(k))
         w.field_str("subpixel_hinting", "unknown")
     }
     w.end_object()
@@ -243,14 +243,6 @@ priv fn number_of(name: str) -> i64 {
     if num > std.i32.MAX.to_i64() { -1 } else { num }
 }
 
-/// ref: sway/input/seat.c:seat_get_focused_workspace
-priv fn focused_workspace(t: bloodward.tree.Tree) -> Option<std.SlotMap.Key<bloodward.tree.Workspace>> {
-    match t.seat_focus(t.default_seat) {
-        .Some(.Workspace(k)) => .Some(k),
-        .Some(.Container(k)) => if t.containers_map.get_view(k) is .Some(c) { c.pending.workspace } else { .None },
-        _ => .None,
-    }
-}
 /// ref: sway/tree/workspace.c:workspace_is_visible
 priv fn is_active(t: bloodward.tree.Tree, k: std.SlotMap.Key<bloodward.tree.Workspace>) -> bool {
     workspace_output(t, .Some(k)) is .Some(ok) && t.outputs_map.get_view(ok) is .Some(o) && o.active_workspace == .Some(k)
@@ -285,7 +277,7 @@ priv fn workspace(mut w: std.json.Writer, s: bloodward.command.Session, k: std.S
     // Sway has none until a window has been here, and keeps an empty one after.
     if ws.tiling.is_empty() && ws.floating.is_empty() { w.field_null("representation") } else { w.field_str("representation", representation(t, ws.layout, ws.tiling)) }
     if listing {
-        w.field_bool("focused", focused_workspace(t) == .Some(k))
+        w.field_bool("focused", t.focused_workspace() == .Some(k))
         w.field_bool("visible", is_active(t, k))
     }
     w.end_object()
@@ -393,7 +385,7 @@ priv fn container(mut w: std.json.Writer, s: bloodward.command.Session, k: std.S
     let t = s.tree
     let .Some(c) = t.containers_map.get_view(k) else { return }
     let (view, floating, g, at) = (c.view_id is .Some(_), is_floating(t, k), c.pending.geom, placement(t, k, c))
-    let deco = deco_rect(t, k, c, at, s.titlebar_height)
+    let deco = deco_rect(t, k, c, at, s.arranger.titlebar_height)
     let strip = deco.height * (if at is .Some(p) && p.layout == .Stacked { p.siblings.len().to_i32() } else { 1 })
     let rect = box_of(g)
     rect.y = rect.y + strip
@@ -425,10 +417,9 @@ priv fn window_rect(c: bloodward.tree.Container, titlebar: bool) -> bloodward.tr
     }
 }
 
-/// The tree does not record the client's pid yet, so it reads 0. The nulls and constants
-/// belong to protocols that are not advertised.
+/// The nulls and constants belong to protocols that are not advertised.
 priv fn put_view(mut w: std.json.Writer, c: bloodward.tree.Container, visible: bool) {
-    w.field_u64("pid", 0)
+    w.field_i64("pid", c.pid.to_i64())
     w.field_str("app_id", c.app_id)
     w.field_null("foreign_toplevel_identifier")
     w.field_bool("visible", visible)

@@ -93,11 +93,11 @@ test "title_geometry" {
 
         let outs: Vec<bloodward.wayland.output.Output> = [.{ number: 1, name: "HEADLESS-1", description: "", width: 1270, height: 1408, refresh_mhz: 0, scale: 1 }]
         let s = bloodward.command.Session.open(.None, mut outs)?
-        let (arranger, ws) = (bloodward.tree.Arranger.new(h), s.tree.workspaces_map.keys_view()[0])
-        s.titlebar_height = h
+        let ws = s.tree.workspaces_map.keys_view()[0]
+        s.arranger.titlebar_height = h
         let view = s.tree.create_view(1, "fixture-1", "fixture-1")?
         s.tree.insert_tiling(ws, view, 0)?
-        s.tree.arrange_root(mut arranger)
+        s.tree.arrange_root(mut s.arranger)
         let barrier = bloodward.tree.Barrier.new()
         barrier.commit_dirty(mut s.tree, 0, true)
         let want = barrier.configures[0]

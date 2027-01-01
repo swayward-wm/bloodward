@@ -55,7 +55,7 @@ pub struct ContainerState {
     pub border_top: bool = true, pub border_bottom: bool = true, pub border_left: bool = true, pub border_right: bool = true,
 }
 pub struct Container {
-    pub id: u64, pub view_id: Option<u64> = .None, pub title: str = "", pub app_id: str = "",
+    pub id: u64, pub view_id: Option<u64> = .None, pub title: str = "", pub app_id: str = "", pub pid: i32 = 0,
     pub pending: ContainerState = ContainerState {}, pub current: ContainerState = ContainerState {},
     pub prev_split_layout: Layout = .None, pub is_sticky: bool = false, pub scratchpad: bool = false,
     pub saved_geom: FRect = FRect {}, pub width_fraction: f64 = 0.0, pub height_fraction: f64 = 0.0,
@@ -151,6 +151,17 @@ pub fn Tree.detach_workspace(mut t: Tree, ws_k: std.SlotMap.Key<Workspace>) fail
     }
     let _ = try_upd<Workspace>(mut t.workspaces_map, ws_k) { mut w => w.output = .None }
     t.mark_dirty(.Workspace(ws_k)); t.mark_dirty(.Output(out_k))
+}
+
+/// Takes an empty workspace out of the tree. The barrier drops it once nothing shows it.
+/// ref: sway/tree/workspace.c:workspace_begin_destroy
+pub fn Tree.begin_destroy_workspace(mut t: Tree, k: std.SlotMap.Key<Workspace>) fails { TreeError } {
+    let .Some(w) = t.workspaces_map.get_view(k) else { fail TreeError.NotFound {} }
+    if w.destroying || w.tiling.len() > 0u64 || w.floating.len() > 0u64 { fail TreeError.InvalidTarget {} }
+    let (id, pinned) = (w.id, w.txn_refs > 0u32)
+    t.detach_workspace(k)?
+    let _ = t.id_to_node.remove(id); t.seat_remove_all(.Workspace(k))
+    if pinned { upd_req<Workspace>(mut t.workspaces_map, k) { mut x => x.destroying = true }? } else { let _ = t.workspaces_map.remove(k) }
 }
 
 // ref: sway/tree/container.c:container_create
@@ -472,7 +483,29 @@ pub fn Tree.seat_set_focus(mut t: Tree, seat_k: std.SlotMap.Key<Seat>, target: N
     }
     upd_req<Seat>(mut t.seats_map, seat_k) { mut s => let i = chain.len(); while i > 0u64 { i = i - 1u64; vec_move_front<NodeRef>(mut s.focus_stack, chain[i]) } }?
 }
+/// Moves one node to the front, without its parents.
+/// ref: sway/input/seat.c:seat_set_raw_focus
+pub fn Tree.seat_set_raw_focus(mut t: Tree, seat_k: std.SlotMap.Key<Seat>, n: NodeRef) fails { TreeError } {
+    if !t.is_live_node(n) { fail TreeError.NotFound {} }
+    upd_req<Seat>(mut t.seats_map, seat_k) { mut s => vec_move_front<NodeRef>(mut s.focus_stack, n) }?
+}
 pub fn Tree.seat_focus(t: Tree, seat_k: std.SlotMap.Key<Seat>) -> Option<NodeRef> { match t.seats_map.get_view(seat_k) { .Some(s) => if s.focus_stack.len() > 0u64 { .Some(s.focus_stack[0]) } else { .None }, .None => .None } }
+/// ref: sway/input/seat.c:seat_get_focused_workspace
+pub fn Tree.focused_workspace(t: Tree) -> Option<std.SlotMap.Key<Workspace>> {
+    match t.seat_focus(t.default_seat) {
+        .Some(.Workspace(k)) => .Some(k),
+        .Some(.Container(k)) => if t.containers_map.get_view(k) is .Some(c) { c.pending.workspace } else { .None },
+        _ => .None,
+    }
+}
+/// The container in `ws` focused last, or `ws` itself.
+/// ref: sway/input/seat.c:seat_get_focus_inactive
+pub fn Tree.focus_inactive(t: Tree, ws: std.SlotMap.Key<Workspace>) -> NodeRef {
+    if t.seats_map.get_view(t.default_seat) is .Some(s) {
+        for n in s.focus_stack { if n is .Container(k) && t.containers_map.get_view(k) is .Some(c) && c.pending.workspace == .Some(ws) { return n } }
+    }
+    .Workspace(ws)
+}
 // ref: sway/ipc-json.c:ipc_json_describe_node_recursive
 pub fn Tree.direct_child_focus(t: Tree, seat_k: std.SlotMap.Key<Seat>, parent: NodeRef) -> Vec<u64> {
     let out: Vec<u64> = []; let .Some(s) = t.seats_map.get_view(seat_k) else { return out }
