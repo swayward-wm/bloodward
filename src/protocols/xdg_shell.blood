@@ -48,8 +48,8 @@ struct Surface {
     role: u64 = 0
     popup: Option<bloodward.protocols.xdg_popup.Popup> = .None
     parent: u64 = 0 // toplevel role handle, not an xdg_surface handle
-    title: str = ""
-    app_id: str = ""
+    title: Option<str> = .None // a client may also set an empty one
+    app_id: Option<str> = .None
     min_size: (i32, i32) = zero_size()
     max_size: (i32, i32) = zero_size()
     pending_geometry: Option<bloodward.protocols.xdg_popup.Rect> = .None
@@ -200,8 +200,8 @@ pub fn on_toplevel(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl
             if f is .Some(e) { report(mut s, client, e, c"toplevel parent cycle") }
             else { s.shell.surfaces[i].parent = p }
         }
-        .SetTitle { title } => { s.shell.surfaces[i].title = title.clone(); s.shell.tell(i, .Title(title.clone())) }
-        .SetAppId { app_id } => { s.shell.surfaces[i].app_id = app_id.clone(); s.shell.tell(i, .AppId(app_id.clone())) }
+        .SetTitle { title } => { s.shell.surfaces[i].title = .Some(title.clone()); s.shell.tell(i, .Title(title.clone())) }
+        .SetAppId { app_id } => { s.shell.surfaces[i].app_id = .Some(app_id.clone()); s.shell.tell(i, .AppId(app_id.clone())) }
         .SetMinSize { width, height } => { s.shell.surfaces[i].min_size = (width, height) }
         .SetMaxSize { width, height } => { s.shell.surfaces[i].max_size = (width, height) }
         .SetFullscreen { .. } | .UnsetFullscreen | .SetMaximized | .UnsetMaximized => {
@@ -254,7 +254,7 @@ fn reset(mut x: Surface) {
     x.state = .AwaitingInitialCommit
     x.serials.clear()
     x.pending_ack = .None; x.acked = .None
-    x.parent = 0; x.title = ""; x.app_id = ""; x.flags = ToplevelFlags {}; x.fullscreen_output = .None; x.size = (0, 0)
+    x.parent = 0; x.title = .None; x.app_id = .None; x.flags = ToplevelFlags {}; x.fullscreen_output = .None; x.size = (0, 0)
     x.geometry = .None; x.pending_geometry = .None; x.min_size = (0, 0); x.max_size = (0, 0)
 }
 
@@ -354,7 +354,7 @@ pub fn on_commit(mut s: bloodward.wayland.State, client: u64, surface: u64, has_
         },
         .Map => {
             let x = s.shell.surfaces[i]
-            s.shell.tell(i, .Map { client, title: x.title.clone(), app_id: x.app_id.clone(), fullscreen: x.flags.fullscreen, output: x.fullscreen_output.clone() })
+            s.shell.tell(i, .Map { client, title: x.title.clone() ?? "", app_id: x.app_id.clone() ?? "", fullscreen: x.flags.fullscreen, output: x.fullscreen_output.clone() })
         },
         .MappedCommit => if s.shell.surfaces[i].acked is .Some(serial) { s.shell.tell(i, .Commit(serial)) },
         .Unchanged => {},

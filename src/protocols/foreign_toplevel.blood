@@ -1,0 +1,291 @@
+namespace bloodward.protocols.foreign_toplevel
+
+// Mapped windows, as taskbars and docks see them. Once per batch the event loop calls `sync`,
+// which compares the shell with what clients were last told, and takes `requests` for the tree.
+
+@derive(Copy, Eq)
+pub enum Focus { Inactive, Activated }
+
+/// Sway neither maximizes nor minimizes, so `sync` only ever reports the other two.
+@derive(Copy, Eq)
+pub enum Presentation { Normal, Maximized, Minimized, Fullscreen }
+
+/// What a client wants done to a window. Sway ignores maximize, minimize and the rectangle.
+/// ref: sway/tree/view.c:view_map
+pub enum Action {
+    Activate // on seat0, the only seat
+    Close
+    /// `output` names the output that the client asked for.
+    SetFullscreen { output: Option<str> }
+    UnsetFullscreen
+    SetMaximized
+    UnsetMaximized
+    SetMinimized
+    UnsetMinimized
+    /// Where the client draws the window's entry, on its own `surface`. Empty means nowhere.
+    SetRectangle { surface: u64, x: i32, y: i32, width: i32, height: i32 }
+}
+/// `view` is the window's xdg_surface, as in `xdg_shell.Update`.
+pub struct Request { pub view: u64, pub action: Action }
+
+@derive(Copy)
+struct Manager { raw: u64, client: u64 }
+
+/// Outlives its manager. All of a client's handles belong together, whichever manager made them.
+@derive(Copy)
+struct Handle { raw: u64, client: u64 }
+
+/// What clients know about a window. A title or app_id that was never set is not the same as an empty one.
+@derive(Eq)
+struct Facts {
+    title: Option<str> = .None
+    app_id: Option<str> = .None
+    outputs: Vec<u64> = [] // by `output.Output.number`
+    focus: Focus = .Inactive
+    presentation: Presentation = .Normal
+    parent: Option<u64> = .None // a view
+}
+struct Window { view: u64, facts: Facts, handles: Vec<Handle> = [] }
+
+pub struct State {
+    managers: Vec<Manager> = []
+    windows: Vec<Window> = [] // in the order they mapped
+    pub requests: Vec<Request> = []
+}
+pub fn State.new() -> State { State {} }
+
+pub fn advertise() needs { bloodward.wl.Shim } { let _ = bloodward.wl.Shim.global(bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1, 3, 0) }
+
+/// Every handle exists before any is described, so that a child can name its parent. The client's
+/// older handles hear everything again, because they too can name the new ones.
+/// ref: wlroots/types/wlr_foreign_toplevel_management_v1.c:foreign_toplevel_manager_bind
+pub fn bind(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.ZwlrForeignToplevelManagerV1) needs { bloodward.wl.Shim } {
+    let m = Manager { raw: me.raw, client }
+    s.toplevels.managers.push(m)
+    for w in mut s.toplevels.windows { introduce(mut w, m) }
+    for w in s.toplevels.windows {
+        let news = notices(.None, w.facts)
+        for h in w.handles { if h.client == client { tell(s, h, news) } }
+    }
+}
+
+fn introduce(mut w: Window, m: Manager) needs { bloodward.wl.Shim } {
+    let raw = bloodward.wl.Shim.create(m.raw, bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1)
+    if raw == 0 { return } // the client hung up after it asked
+    w.handles.push(Handle { raw, client: m.client })
+    bloodward.wl.ZwlrForeignToplevelManagerV1 { raw: m.raw }.send_toplevel(.{ raw })
+}
+
+/// One event about a window, before it is put in terms of a client's own objects.
+@derive(Eq)
+enum Notice { Title(str), AppId(str), Leave(u64), Enter(u64), States(Focus, Presentation), Parent(Option<u64>) }
+
+/// What to say about a window that was `old`, or is new.
+fn notices(old: Option<Facts>, now: Facts) -> Vec<Notice> {
+    let (was, out) = (old.clone() ?? Facts {}, Vec.new<Notice>())
+    if was.title != now.title && now.title is .Some(text) { out.push(.Title(text.clone())) }
+    if was.app_id != now.app_id && now.app_id is .Some(text) { out.push(.AppId(text.clone())) }
+    for o in was.outputs { if !now.outputs.contains(o) { out.push(.Leave(o)) } }
+    for o in now.outputs { if !was.outputs.contains(o) { out.push(.Enter(o)) } }
+    if old is .None || was.focus != now.focus || was.presentation != now.presentation { out.push(.States(now.focus, now.presentation)) }
+    if old is .None || was.parent != now.parent { out.push(.Parent(now.parent)) }
+    out
+}
+
+/// ref: wlroots/types/wlr_foreign_toplevel_management_v1.c:toplevel_send_details_to_toplevel_resource
+fn tell(s: bloodward.wayland.State, h: Handle, news: [Notice]) needs { bloodward.wl.Shim } {
+    let me = bloodward.wl.ZwlrForeignToplevelHandleV1 { raw: h.raw }
+    for n in news {
+        match n {
+            .Title(text) => me.send_title(text),
+            .AppId(text) => me.send_app_id(text),
+            // The shim drops an event that names another client's wl_output.
+            .Leave(number) => for o in bound_to(s, number) { me.send_output_leave(o) },
+            .Enter(number) => for o in bound_to(s, number) { me.send_output_enter(o) },
+            .States(focus, shown) => me.send_state(wire_states(focus, shown, bloodward.wl.Shim.version(h.raw)).view_of()),
+            .Parent(.None) => me.send_parent(.None),
+            .Parent(.Some(view)) => for p in handles_of(s.toplevels, view, h.client) { me.send_parent(.Some(p)) },
+        }
+    }
+    me.send_done()
+}
+/// The client's own handles of a window, newest first.
+/// ref: wlroots/types/wlr_foreign_toplevel_management_v1.c:toplevel_resource_send_parent
+fn handles_of(s: State, view: u64, client: u64) -> Vec<bloodward.wl.ZwlrForeignToplevelHandleV1> {
+    let out: Vec<bloodward.wl.ZwlrForeignToplevelHandleV1> = []
+    for w in s.windows { if w.view == view { for h in w.handles { if h.client == client { out.push(.{ raw: h.raw }) } } } }
+    out.reverse()
+    out
+}
+fn bound_to(s: bloodward.wayland.State, number: u64) -> Vec<bloodward.wl.WlOutput> {
+    let out: Vec<bloodward.wl.WlOutput> = []
+    for raw in s.outputs.bound.keys_view() { if s.outputs.bound.lookup(raw) == .Some(number) { out.push(.{ raw }) } }
+    out
+}
+
+fn wire_states(focus: Focus, shown: Presentation, version: i32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match shown {
+        .Maximized => out.push_u32_le(bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MAXIMIZED),
+        .Minimized => out.push_u32_le(bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MINIMIZED),
+        .Fullscreen if version >= 2 => out.push_u32_le(bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_FULLSCREEN),
+        .Normal | .Fullscreen => {},
+    }
+    if focus is .Activated { out.push_u32_le(bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED) }
+    out
+}
+
+/// Tells clients what changed since the last call. `outputs` answers the numbers of the outputs
+/// that show a view.
+/// Call after `xdg_shell.set_states`, which settles the focus and fullscreen state.
+/// ref: sway/tree/view.c:handle_outputs_update
+pub fn sync(mut s: bloodward.wayland.State, outputs: u64 -> Vec<u64>) needs { bloodward.wl.Shim } {
+    let next: Vec<Window> = []
+    for x in s.shell.surfaces {
+        if !(x.state is .Mapped(_)) || x.popup is .Some(_) { continue }
+        let parent = s.shell.surfaces.find_index { p => x.parent != 0 && p.role == x.parent }
+        next.push(Window { view: x.raw, facts: Facts {
+            title: x.title.clone(), app_id: x.app_id.clone(), outputs: outputs(x.raw)
+            focus: if x.flags.active { .Activated } else { .Inactive }
+            presentation: if x.flags.fullscreen { .Fullscreen } else { .Normal }
+            parent: if parent is .Some(i) { .Some(s.shell.surfaces[i].raw) } else { .None }
+        } })
+    }
+    for w in s.toplevels.windows {
+        if next.any({ n => n.view == w.view }) { continue }
+        for h in w.handles { bloodward.wl.ZwlrForeignToplevelHandleV1 { raw: h.raw }.send_closed() }
+    }
+    s.toplevels.windows.retain { w => next.any({ n => n.view == w.view }) }
+    let known = s.toplevels.windows.len()
+    for n in next {
+        if s.toplevels.windows.any({ w => w.view == n.view }) { continue }
+        let w = Window { view: n.view, facts: Facts {} }
+        for m in s.toplevels.managers { introduce(mut w, m) }
+        s.toplevels.windows.push(move w)
+    }
+    for i in 0..s.toplevels.windows.len() {
+        let w = s.toplevels.windows[i]
+        let .Some(j) = next.find_index { n => n.view == w.view } else { continue }
+        let news = notices(if i < known { .Some(w.facts.clone()) } else { .None }, next[j].facts)
+        if news.is_empty() { continue }
+        for h in w.handles { tell(s, h, news) }
+        s.toplevels.windows[i].facts = next[j].facts.clone()
+    }
+}
+
+/// A client may bind an output after it has heard of the windows there.
+/// ref: wlroots/types/wlr_foreign_toplevel_management_v1.c:toplevel_handle_output_bind
+pub fn output_bound(s: bloodward.wayland.State, client: u64, output: bloodward.wl.WlOutput) needs { bloodward.wl.Shim } {
+    let .Some(number) = s.outputs.bound.lookup(output.raw) else { return }
+    for w in s.toplevels.windows {
+        for h in w.handles {
+            if h.client != client || !w.facts.outputs.contains(number) { continue }
+            let me = bloodward.wl.ZwlrForeignToplevelHandleV1 { raw: h.raw }
+            me.send_output_enter(output)
+            me.send_done()
+        }
+    }
+}
+
+pub fn on_manager(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.ZwlrForeignToplevelManagerV1, move req: bloodward.wl.ZwlrForeignToplevelManagerV1Request) needs { bloodward.wl.Shim } {
+    match req { .Stop => { me.send_finished(); bloodward.wl.Shim.destroy(me.raw) } }
+}
+
+/// The handle of a closed window only answers `destroy`.
+pub fn on_handle(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.ZwlrForeignToplevelHandleV1, move req: bloodward.wl.ZwlrForeignToplevelHandleV1Request) needs { bloodward.wl.Shim } {
+    let .Some(i) = s.toplevels.windows.find_index { w => w.handles.any({ h => h.raw == me.raw }) } else {
+        if req is .Destroy { bloodward.wl.Shim.destroy(me.raw) }
+        return
+    }
+    let action: Action = match req {
+        .Destroy => { bloodward.wl.Shim.destroy(me.raw); return },
+        .SetRectangle { width, height, .. } if width < 0 || height < 0 => {
+            bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_ERROR_INVALID_RECTANGLE, c"negative rectangle size")
+            return
+        },
+        .Activate { .. } => .Activate,
+        .Close => .Close,
+        .SetFullscreen { output } => .SetFullscreen { output: if output is .Some(o) { bloodward.wayland.output.name_of(s.outputs, o.raw) } else { .None } },
+        .UnsetFullscreen => .UnsetFullscreen,
+        .SetMaximized => .SetMaximized,
+        .UnsetMaximized => .UnsetMaximized,
+        .SetMinimized => .SetMinimized,
+        .UnsetMinimized => .UnsetMinimized,
+        .SetRectangle { surface, x, y, width, height } => .SetRectangle { surface: surface.raw, x, y, width, height },
+    }
+    s.toplevels.requests.push(Request { view: s.toplevels.windows[i].view, action })
+}
+
+/// Also how a client that disconnects lets go of everything it had.
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
+    if iface == bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1 { s.toplevels.managers.retain { m => m.raw != raw }; return }
+    for w in mut s.toplevels.windows { w.handles.retain { h => h.raw != raw } }
+}
+
+test "a foreign toplevel hears everything once, then only changes" {
+    let a = Facts { title: .Some("t"), app_id: .Some("a"), outputs: [1, 2], focus: .Activated }
+    assert notices(.None, Facts {}) == [.States(.Inactive, .Normal), .Parent(.None)]
+    assert notices(.None, a) == [.Title("t"), .AppId("a"), .Enter(1), .Enter(2), .States(.Activated, .Normal), .Parent(.None)]
+    assert notices(.Some(a.clone()), a).is_empty()
+    let b = Facts { title: .Some(""), app_id: .Some("a"), outputs: [2, 3], presentation: .Fullscreen, parent: .Some(7) }
+    assert notices(.Some(a), b) == [.Title(""), .Leave(1), .Enter(3), .States(.Inactive, .Fullscreen), .Parent(.Some(7))]
+}
+test "foreign toplevel states fit the version" {
+    assert wire_states(.Activated, .Fullscreen, 2) == [3u8, 0, 0, 0, 2, 0, 0, 0] && wire_states(.Activated, .Fullscreen, 1) == [2u8, 0, 0, 0]
+    assert wire_states(.Inactive, .Maximized, 1) == [0u8, 0, 0, 0] && wire_states(.Inactive, .Minimized, 1) == [1u8, 0, 0, 0]
+}
+test "foreign toplevel requests reach open windows only" {
+    provide { bloodward.wl.Shim } {
+        let s = bloodward.wayland.State.new(false)
+        s.toplevels.managers = [Manager { raw: 1, client: 9 }]
+        s.toplevels.windows = [Window { view: 5, facts: Facts {}, handles: [Handle { raw: 2, client: 9 }, Handle { raw: 3, client: 9 }] }]
+        on_handle(mut s, 9, .{ raw: 2 }, .SetRectangle { surface: .{ raw: 4 }, x: 0, y: 0, width: -1, height: 1 })
+        on_handle(mut s, 9, .{ raw: 8 }, .Close)
+        assert s.toplevels.requests.is_empty()
+        on_handle(mut s, 9, .{ raw: 3 }, .SetFullscreen { output: .None })
+        assert s.toplevels.requests.len() == 1 && s.toplevels.requests[0].view == 5 && s.toplevels.requests[0].action is .SetFullscreen { output: .None }
+        gone(mut s, bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1, 1)
+        gone(mut s, bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1, 2)
+        assert s.toplevels.managers.is_empty() && s.toplevels.windows[0].handles.len() == 1
+        sync(mut s) { _ => [] } // the shell has no such window
+        on_handle(mut s, 9, .{ raw: 3 }, .Close)
+        assert s.toplevels.windows.is_empty() && s.toplevels.requests.len() == 1
+    }
+}
+test "a foreign toplevel names its parent by any handle of the same client" {
+    provide { bloodward.wl.Shim } {
+        let s = bloodward.wayland.State.new(false)
+        // Manager 1 made the child's handle and stopped. Manager 2 of the same client made the parent's.
+        s.toplevels.managers = [Manager { raw: 1, client: 9 }, Manager { raw: 2, client: 9 }, Manager { raw: 3, client: 8 }]
+        let child = Handle { raw: 4, client: 9 }
+        s.toplevels.windows = [
+            Window { view: 5, facts: Facts {}, handles: [child] }
+            Window { view: 6, facts: Facts {}, handles: [Handle { raw: 7, client: 9 }, Handle { raw: 8, client: 8 }] }
+        ]
+        gone(mut s, bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1, 1)
+        assert handles_of(s.toplevels, 6, child.client) == [.{ raw: 7 }] && handles_of(s.toplevels, 6, 8) == [.{ raw: 8 }]
+        s.toplevels.windows[1].handles.push(Handle { raw: 9, client: 9 })
+        assert handles_of(s.toplevels, 6, child.client) == [.{ raw: 9 }, .{ raw: 7 }]
+    }
+}
+test "foreign toplevel text that is set but empty reaches old and new clients" {
+    provide { bloodward.wl.Shim } {
+        let s = bloodward.wayland.State.new(false)
+        s.shell.surfaces.push(.{ raw: 5, wl: 6, base: 7, role: 8, state: .Mapped(.Idle) })
+        sync(mut s) { _ => [] }
+        let unset = s.toplevels.windows[0].facts.clone()
+        assert notices(.None, unset) == [.States(.Inactive, .Normal), .Parent(.None)]
+        bloodward.protocols.xdg_shell.on_toplevel(mut s, 9, .{ raw: 8 }, .SetTitle { title: "" })
+        bloodward.protocols.xdg_shell.on_toplevel(mut s, 9, .{ raw: 8 }, .SetAppId { app_id: "" })
+        sync(mut s) { _ => [] }
+        let empty = s.toplevels.windows[0].facts.clone()
+        assert notices(.Some(unset), empty) == [.Title(""), .AppId("")]
+        assert notices(.None, empty) == [.Title(""), .AppId(""), .States(.Inactive, .Normal), .Parent(.None)]
+    }
+}
+test "foreign toplevel outputs are told apart by number" {
+    let s = bloodward.wayland.State.new(false)
+    for (raw, number) in [(1u64, 7u64), (2, 8), (3, 7)] { s.outputs.bound.insert(raw, number) }
+    let sevens = bound_to(s, 7)
+    assert sevens.len() == 2 && sevens.contains(.{ raw: 1 }) && sevens.contains(.{ raw: 3 }) && bound_to(s, 9).is_empty()
+}

@@ -13,6 +13,7 @@ pub struct State {
     pub outputs: output.State
     pub shell: bloodward.protocols.xdg_shell.State
     pub popups: bloodward.protocols.xdg_popup.State
+    pub toplevels: bloodward.protocols.foreign_toplevel.State
 }
 
 pub fn State.new(trace: bool) -> State {
@@ -21,6 +22,7 @@ pub fn State.new(trace: bool) -> State {
         surfaces: compositor.State.new(), subsurfaces: subcompositor.State.new(), shm: shm.State.new()
         data: data_device.State.new(), seat: seat.State.new(), outputs: output.State.new()
         shell: bloodward.protocols.xdg_shell.State.new(), popups: bloodward.protocols.xdg_popup.State.new()
+        toplevels: bloodward.protocols.foreign_toplevel.State.new()
     }
 }
 
@@ -44,6 +46,7 @@ pub fn start(mut s: State, outputs: Option<str>) needs { bloodward.wl.Shim, xkb.
     data_device.advertise()
     seat.advertise(mut s)
     bloodward.protocols.xdg_shell.advertise()
+    bloodward.protocols.foreign_toplevel.advertise()
     bloodward.backend.headless.advertise(mut s, outputs)
 }
 
@@ -86,8 +89,12 @@ priv fn bind(mut s: State, e: bloodward.ffi.Event, token: u64) needs { bloodward
     match e.iface {
         bloodward.wl.WL_SHM => shm.bind(mut s, c, .{ raw: h }),
         bloodward.wl.WL_SEAT => seat.bind(mut s, c, .{ raw: h }),
-        bloodward.wl.WL_OUTPUT => output.bind(mut s, c, .{ raw: h }, token),
+        bloodward.wl.WL_OUTPUT => {
+            output.bind(mut s, c, .{ raw: h }, token)
+            bloodward.protocols.foreign_toplevel.output_bound(s, c, .{ raw: h })
+        },
         bloodward.wl.XDG_WM_BASE => bloodward.protocols.xdg_shell.bind(mut s, c, .{ raw: h }),
+        bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1 => bloodward.protocols.foreign_toplevel.bind(mut s, c, .{ raw: h }),
         _ => {} // wl_compositor, wl_subcompositor and wl_data_device_manager have no events
     }
 }
@@ -117,6 +124,8 @@ priv fn request(mut s: State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs {
         bloodward.wl.XDG_TOPLEVEL => bloodward.protocols.xdg_shell.on_toplevel(mut s, c, .{ raw: h }, bloodward.wl.XdgToplevel.decode(op, a, b)?),
         bloodward.wl.XDG_POSITIONER => bloodward.protocols.xdg_popup.on_positioner(mut s, c, .{ raw: h }, bloodward.wl.XdgPositioner.decode(op, a, b)?),
         bloodward.wl.XDG_POPUP => bloodward.protocols.xdg_popup.on_popup(mut s, c, .{ raw: h }, bloodward.wl.XdgPopup.decode(op, a, b)?),
+        bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1 => bloodward.protocols.foreign_toplevel.on_manager(mut s, c, .{ raw: h }, bloodward.wl.ZwlrForeignToplevelManagerV1.decode(op, a, b)?),
+        bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1 => bloodward.protocols.foreign_toplevel.on_handle(mut s, c, .{ raw: h }, bloodward.wl.ZwlrForeignToplevelHandleV1.decode(op, a, b)?),
         _ => bloodward.wl.close_fds(e.iface, e.op, a), // never advertised
     }
 }
@@ -131,6 +140,7 @@ priv fn gone(mut s: State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
         bloodward.wl.WL_OUTPUT => output.gone(mut s, iface, raw),
         bloodward.wl.XDG_WM_BASE | bloodward.wl.XDG_SURFACE | bloodward.wl.XDG_TOPLEVEL => bloodward.protocols.xdg_shell.gone(mut s, iface, raw),
         bloodward.wl.XDG_POSITIONER | bloodward.wl.XDG_POPUP => bloodward.protocols.xdg_popup.gone(mut s, iface, raw),
+        bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1 | bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1 => bloodward.protocols.foreign_toplevel.gone(mut s, iface, raw),
         _ => {}
     }
 }

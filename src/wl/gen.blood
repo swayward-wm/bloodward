@@ -29,10 +29,12 @@ pub const XDG_POSITIONER: u32 = 24
 pub const XDG_SURFACE: u32 = 25
 pub const XDG_TOPLEVEL: u32 = 26
 pub const XDG_POPUP: u32 = 27
+pub const ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1: u32 = 28
+pub const ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1: u32 = 29
 
 /// Publishes every wl_interface to the shim. Call once, before any global.
 pub fn register() needs { Shim } {
-    let _ = Shim.proto(28)
+    let _ = Shim.proto(30)
     Shim.iface(0, c"wl_display", 1, 2, 2)
     Shim.msg(0, 0, c"sync", c"n", [2])
     Shim.msg(0, 1, c"get_registry", c"n", [1])
@@ -240,6 +242,29 @@ pub fn register() needs { Shim } {
     Shim.msg(27, 3, c"configure", c"iiii", [-1, -1, -1, -1])
     Shim.msg(27, 4, c"popup_done", c"", [])
     Shim.msg(27, 5, c"repositioned", c"3u", [-1])
+    Shim.iface(28, c"zwlr_foreign_toplevel_manager_v1", 3, 1, 2)
+    Shim.msg(28, 0, c"stop", c"", [])
+    Shim.msg(28, 1, c"toplevel", c"n", [29])
+    Shim.msg(28, 2, c"finished", c"", [])
+    Shim.iface(29, c"zwlr_foreign_toplevel_handle_v1", 3, 10, 8)
+    Shim.msg(29, 0, c"set_maximized", c"", [])
+    Shim.msg(29, 1, c"unset_maximized", c"", [])
+    Shim.msg(29, 2, c"set_minimized", c"", [])
+    Shim.msg(29, 3, c"unset_minimized", c"", [])
+    Shim.msg(29, 4, c"activate", c"o", [14])
+    Shim.msg(29, 5, c"close", c"", [])
+    Shim.msg(29, 6, c"set_rectangle", c"oiiii", [13, -1, -1, -1, -1])
+    Shim.msg(29, 7, c"destroy", c"", [])
+    Shim.msg(29, 8, c"set_fullscreen", c"2?o", [18])
+    Shim.msg(29, 9, c"unset_fullscreen", c"2", [])
+    Shim.msg(29, 10, c"title", c"s", [-1])
+    Shim.msg(29, 11, c"app_id", c"s", [-1])
+    Shim.msg(29, 12, c"output_enter", c"o", [18])
+    Shim.msg(29, 13, c"output_leave", c"o", [18])
+    Shim.msg(29, 14, c"state", c"a", [-1])
+    Shim.msg(29, 15, c"done", c"", [])
+    Shim.msg(29, 16, c"closed", c"", [])
+    Shim.msg(29, 17, c"parent", c"3?o", [29])
 }
 
 /// Closes the fds of a request nobody will decode.
@@ -1481,4 +1506,110 @@ pub fn XdgPopup.send_popup_done(me: XdgPopup) needs { Shim } {
 pub fn XdgPopup.send_repositioned(me: XdgPopup, token: u32) needs { Shim } {
     let args: [u64; 1] = [token.to_u64()]
     let _ = Shim.post(me.raw, 2, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwlrForeignToplevelManagerV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ZwlrForeignToplevelManagerV1Request {
+    Stop
+}
+
+pub fn ZwlrForeignToplevelManagerV1.decode(op: u32, a: [u64], b: [u8]) -> ZwlrForeignToplevelManagerV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwlrForeignToplevelManagerV1Request.Stop,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwlrForeignToplevelManagerV1.send_toplevel(me: ZwlrForeignToplevelManagerV1, toplevel: ZwlrForeignToplevelHandleV1) needs { Shim } {
+    let args: [u64; 1] = [toplevel.raw]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ZwlrForeignToplevelManagerV1.send_finished(me: ZwlrForeignToplevelManagerV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwlrForeignToplevelHandleV1 { pub raw: u64 }
+pub const ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MAXIMIZED: u32 = 0
+pub const ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MINIMIZED: u32 = 1
+pub const ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED: u32 = 2
+pub const ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_FULLSCREEN: u32 = 3
+pub const ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_ERROR_INVALID_RECTANGLE: u32 = 0
+
+@derive(Copy)
+pub enum ZwlrForeignToplevelHandleV1Request {
+    SetMaximized
+    UnsetMaximized
+    SetMinimized
+    UnsetMinimized
+    Activate { seat: WlSeat }
+    Close
+    SetRectangle { surface: WlSurface, x: i32, y: i32, width: i32, height: i32 }
+    Destroy
+    SetFullscreen { output: Option<WlOutput> }
+    UnsetFullscreen
+}
+
+pub fn ZwlrForeignToplevelHandleV1.decode(op: u32, a: [u64], b: [u8]) -> ZwlrForeignToplevelHandleV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwlrForeignToplevelHandleV1Request.SetMaximized,
+        1 => ZwlrForeignToplevelHandleV1Request.UnsetMaximized,
+        2 => ZwlrForeignToplevelHandleV1Request.SetMinimized,
+        3 => ZwlrForeignToplevelHandleV1Request.UnsetMinimized,
+        4 => ZwlrForeignToplevelHandleV1Request.Activate { seat: WlSeat { raw: a[0] } },
+        5 => ZwlrForeignToplevelHandleV1Request.Close,
+        6 => ZwlrForeignToplevelHandleV1Request.SetRectangle { surface: WlSurface { raw: a[0] }, x: a[1].to_i32(), y: a[2].to_i32(), width: a[3].to_i32(), height: a[4].to_i32() },
+        7 => ZwlrForeignToplevelHandleV1Request.Destroy,
+        8 => ZwlrForeignToplevelHandleV1Request.SetFullscreen { output: if a[0] == 0 { .None } else { .Some(WlOutput { raw: a[0] }) } },
+        9 => ZwlrForeignToplevelHandleV1Request.UnsetFullscreen,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwlrForeignToplevelHandleV1.send_title(me: ZwlrForeignToplevelHandleV1, title: str) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_text(mut b, title)]
+    let _ = Shim.post(me.raw, 0, args, b.view_of())
+}
+
+pub fn ZwlrForeignToplevelHandleV1.send_app_id(me: ZwlrForeignToplevelHandleV1, app_id: str) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_text(mut b, app_id)]
+    let _ = Shim.post(me.raw, 1, args, b.view_of())
+}
+
+pub fn ZwlrForeignToplevelHandleV1.send_output_enter(me: ZwlrForeignToplevelHandleV1, output: WlOutput) needs { Shim } {
+    let args: [u64; 1] = [output.raw]
+    let _ = Shim.post(me.raw, 2, args, [])
+}
+
+pub fn ZwlrForeignToplevelHandleV1.send_output_leave(me: ZwlrForeignToplevelHandleV1, output: WlOutput) needs { Shim } {
+    let args: [u64; 1] = [output.raw]
+    let _ = Shim.post(me.raw, 3, args, [])
+}
+
+pub fn ZwlrForeignToplevelHandleV1.send_state(me: ZwlrForeignToplevelHandleV1, state: [u8]) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_blob(mut b, state)]
+    let _ = Shim.post(me.raw, 4, args, b.view_of())
+}
+
+pub fn ZwlrForeignToplevelHandleV1.send_done(me: ZwlrForeignToplevelHandleV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 5, args, [])
+}
+
+pub fn ZwlrForeignToplevelHandleV1.send_closed(me: ZwlrForeignToplevelHandleV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 6, args, [])
+}
+
+pub fn ZwlrForeignToplevelHandleV1.send_parent(me: ZwlrForeignToplevelHandleV1, parent: Option<ZwlrForeignToplevelHandleV1>) needs { Shim } {
+    let args: [u64; 1] = [if parent is .Some(v) { v.raw } else { 0 }]
+    let _ = Shim.post(me.raw, 7, args, [])
 }
