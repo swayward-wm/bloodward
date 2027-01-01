@@ -1,0 +1,110 @@
+// Font metrics, which set the height of title bars. Nothing here draws.
+namespace bloodward.ffi
+
+@repr(transparent) @derive(Copy) pub struct FontDescription { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct FontMap { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct PangoContext { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct FontMetrics { priv raw: u64 }
+
+pub extern service Pango {
+    fn describe(text: std.ffi.CStr) -> FontDescription = "pango_font_description_from_string"
+    fn family(d: FontDescription) -> Option<std.ffi.CStr> = "pango_font_description_get_family"
+    fn size(d: FontDescription) -> i32 = "pango_font_description_get_size"
+    fn free_description(d: FontDescription) = "pango_font_description_free"
+    /// Borrowed: Pango keeps the map for the life of the thread.
+    fn font_map() -> FontMap = "pango_cairo_font_map_get_default"
+    fn set_font_map(m: Option<FontMap>) = "pango_cairo_font_map_set_default"
+    fn create_context(m: FontMap) -> PangoContext = "pango_font_map_create_context"
+    fn round_positions(c: PangoContext, on: i32) = "pango_context_set_round_glyph_positions"
+    fn metrics(c: PangoContext, d: FontDescription, language: Option<std.ffi.Ptr<u8>>) -> FontMetrics = "pango_context_get_metrics"
+    fn ascent(m: FontMetrics) -> i32 = "pango_font_metrics_get_ascent"
+    fn descent(m: FontMetrics) -> i32 = "pango_font_metrics_get_descent"
+    fn unref_metrics(m: FontMetrics) = "pango_font_metrics_unref"
+    fn unref_context(c: PangoContext) = "g_object_unref"
+    fn drop_font_config() = "FcFini"
+}
+
+/// ref: sway/config.c:config_defaults
+pub const DEFAULT_FONT: str = "monospace 10"
+pub const TITLEBAR_V_PADDING: i32 = 4
+const PANGO_SCALE: i32 = 1024
+
+@derive(Copy, Eq, Show) pub enum FontError { InvalidFamily, InvalidSize }
+
+/// A font's height and baseline in whole logical pixels.
+@derive(Copy, Eq, Show) pub struct TextMetrics { pub height: i32, pub baseline: i32 }
+
+/// Height of a title bar. The border thickness is inside the padding, not added to it.
+/// ref: sway/tree/container.c:container_titlebar_height
+pub fn TextMetrics.titlebar_height(m: TextMetrics, v_padding: i32) -> i32 { m.height + v_padding * 2 }
+
+/// Measures the font a `font` command names, or says why Sway would refuse it.
+/// ref: sway/commands/font.c:cmd_font
+pub fn measure_font(font: str) -> TextMetrics needs { Pango } fails { FontError } {
+    let name = if font.starts_with("pango:") { font[6..font.len()] } else { font }
+    let desc = provide { std.mem.Arena } {
+        let text = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => fail FontError.InvalidFamily {} }
+        Pango.describe(text)
+    }
+    defer Pango.free_description(desc)
+    if Pango.family(desc) is .None { fail FontError.InvalidFamily {} }
+    if Pango.size(desc) <= 0 { fail FontError.InvalidSize {} }
+    text_metrics(desc)
+}
+
+/// Ascent and descent lose their fractions separately, so their sum can be a pixel short.
+/// ref: common/pango.c:get_text_metrics
+priv fn text_metrics(desc: FontDescription) -> TextMetrics needs { Pango } {
+    let context = Pango.create_context(Pango.font_map())
+    defer Pango.unref_context(context)
+    Pango.round_positions(context, 0)
+    let m = Pango.metrics(context, desc, .None)
+    defer Pango.unref_metrics(m)
+    let baseline = Pango.ascent(m) / PANGO_SCALE
+    TextMetrics { height: baseline + Pango.descent(m) / PANGO_SCALE, baseline }
+}
+
+/// Frees what Pango and Fontconfig cache between calls. Call once, after the last
+/// `measure_font`; without it LeakSanitizer fails an otherwise clean exit.
+/// ref: sway/main.c:main
+pub fn release_fonts() needs { Pango } {
+    Pango.set_font_map(.None)
+    Pango.drop_font_config()
+}
+
+priv fn json(x: i32, y: i32, width: i32, height: i32) -> str { "{\"x\":$x,\"y\":$y,\"width\":$width,\"height\":$height}" }
+/// The leaf of oracle/sway-ipc/fixtures/one_window.tree.json, for a title bar of height `h`.
+priv fn one_window(h: i32) -> str {
+    "\"border\":\"normal\",\"current_border_width\":2,\"rect\":${json(0, h, 1270, 1408 - h)},\"deco_rect\":${json(0, 0, 1270, h)},\"window_rect\":${json(2, 0, 1266, 1406 - h)}"
+}
+
+/// The height depends on the installed fonts. The fixture's 27 holds under the oracle's
+/// FONTCONFIG_FILE, which its dev shell sets and ours does not.
+test "title_geometry" {
+    provide { Pango, std.sys.Host } {
+        defer release_fonts()
+        let m = measure_font("pango:$DEFAULT_FONT")?
+        assert m == measure_font(DEFAULT_FONT)? && m.baseline > 0 && m.height > m.baseline
+        assert m == measure_font("monospace 10")? // Sway's default, whatever the fonts are
+        let h = m.titlebar_height(TITLEBAR_V_PADDING)
+        if std.sys.Env.var_non_empty("BLOODWARD_ORACLE_FONT") is .Some(_) { assert h == 27 }
+        assert measure_font("monospace 20")?.height > m.height
+        assert (try measure_font("monospace")) == .Err(FontError.InvalidSize) && (try measure_font("10")) == .Err(FontError.InvalidFamily)
+
+        let outs: Vec<bloodward.wayland.output.Output> = [.{ number: 1, name: "HEADLESS-1", description: "", width: 1270, height: 1408, refresh_mhz: 0, scale: 1 }]
+        let s = bloodward.command.Session.open(.None, mut outs)?
+        let (arranger, ws) = (bloodward.tree.Arranger.new(h), s.tree.workspaces_map.keys_view()[0])
+        s.titlebar_height = h
+        let view = s.tree.create_view(1, "fixture-1", "fixture-1")?
+        s.tree.insert_tiling(ws, view, 0)?
+        s.tree.arrange_root(mut arranger)
+        let barrier = bloodward.tree.Barrier.new()
+        barrier.commit_dirty(mut s.tree, 0, true)
+        let want = barrier.configures[0]
+        assert want.view_id == 1 && want.content.width == 1266.0 && want.content.height == (1406 - h).to_f64()
+        barrier.configured(want, 9)
+        assert !barrier.committed(mut s.tree, view, 8, 1) && barrier.committed(mut s.tree, view, 9, 1)
+        assert (bloodward.ipc.query(s, bloodward.ipc.GET_TREE, "") ?? "").contains(one_window(h))
+        bloodward.tree.Barrier.close(move barrier, mut s.tree)
+    }
+}

@@ -1,0 +1,326 @@
+// The barrier between `pending` and `current`. Edits collect in the next transaction while
+// clients answer the one in flight. It is applied whole, when the last visible client has
+// committed its new size or after 200 ms, and then the next one starts.
+//
+// The event loop drives it: `commit_dirty` after a batch of changes, `configured` for each
+// entry it sends from `configures`, `committed` on a surface commit, and `expire` when
+// `deadline` passes. Nothing here blocks, reads a clock or talks to a client.
+// ref: sway/desktop/transaction.c (88869399)
+namespace bloodward.tree
+
+/// ref: sway/server.c:server_init (txn_timeout_ms)
+pub const TXN_TIMEOUT_NS: u64 = 200_000_000
+
+/// ref: include/sway/output.h:sway_output_state
+pub struct OutputState { pub workspaces: Vec<std.SlotMap.Key<Workspace>> = [], pub active_workspace: Option<std.SlotMap.Key<Workspace>> = .None }
+
+/// A client must be told its new box. The sender also sends it frame callbacks, so that it
+/// can draw while its old buffer is on screen.
+@derive(Copy) pub struct Configure { pub epoch: u64, pub container: std.SlotMap.Key<Container>, pub view_id: u64, pub content: FRect }
+
+priv enum Snapshot { Root, Output(OutputState), Workspace(WorkspaceState), Container(ContainerState) }
+
+/// One node's frozen state.
+/// ref: sway/desktop/transaction.c:sway_transaction_instruction
+struct Instruction {
+    node: NodeRef
+    state: Snapshot
+    /// Sway's `focused_inactive_child`.
+    active: Option<std.SlotMap.Key<Container>> = .None
+    /// The node was already being destroyed when this was taken.
+    tombstone: bool = false
+    server_request: bool = false
+}
+
+/// A visible client that has to commit before the flight can land. `serial` is known once the
+/// configure is out.
+@derive(Copy) struct Waiter { container: std.SlotMap.Key<Container>, serial: Option<u32> = .None }
+
+/// The one transaction in flight, frozen. It pins every node it names until `release` consumes it.
+linear struct PendingTxnToken { epoch: u64, deadline: u64, instructions: Vec<Instruction> }
+
+pub linear struct Barrier {
+    flight: Option<PendingTxnToken> = .None
+    waiters: Vec<Waiter> = []
+    next: Vec<Instruction> = []
+    epoch: u64 = 0
+    /// The last transaction applied. The scene is stale when this changes.
+    pub applied: u64 = 0
+    pub configures: Vec<Configure> = []
+    /// Published state that the tree has no field for.
+    pub outputs: Map<std.SlotMap.Key<Output>, OutputState> = Map.new<std.SlotMap.Key<Output>, OutputState>()
+    pub active_children: Map<NodeRef, std.SlotMap.Key<Container>> = Map.new<NodeRef, std.SlotMap.Key<Container>>()
+    /// Nodes on screen. Each is pinned until the transaction that removes it is applied, so a
+    /// destroyed window keeps its last frame for as long as its old neighbours do.
+    shown: Set<NodeRef> = Set.new<NodeRef>()
+    /// The default seat's focus order at the last `commit_dirty`.
+    focus: Vec<NodeRef> = []
+}
+
+pub fn Barrier.new() -> Barrier { Barrier {} }
+
+/// When to call `expire`, on the clock that `now` comes from.
+pub fn Barrier.deadline(b: Barrier) -> Option<u64> { if b.flight is .Some(f) { .Some(f.deadline) } else { .None } }
+
+/// Freezes every dirty node into the next transaction, and starts it if none is in flight.
+/// `server_request` is false when the client itself changed its size and needs no configure.
+/// ref: sway/desktop/transaction.c:_transaction_commit_dirty, transaction_add_node
+pub fn Barrier.commit_dirty(mut b: Barrier, mut t: Tree, now: u64, server_request: bool) {
+    b.mark_refocused(mut t)
+    for n in std.mem.replace(mut t.dirty_nodes, []) {
+        let .Some(taken) = snapshot(mut t, n) else { continue } // destroyed before anyone saw it
+        // A destroyed window will not answer. Sway lets the transaction time out instead.
+        if taken.tombstone { b.waiters.retain { w => NodeRef.Container(w.container) != n } }
+        let old = b.next.find_index { i => i.node == n }
+        taken.server_request = server_request || (if old is .Some(i) { b.next[i].server_request } else { false })
+        if old is .Some(i) { b.next[i] = move taken } else { pin(mut t, n); b.next.push(move taken) }
+    }
+    b.progress(mut t, now)
+}
+
+/// Marks the nodes that a new focus order changes: those that gain or lose the focus, and
+/// those that show another child. Sway's seat marks them itself, as focus moves.
+/// ref: sway/input/seat.c:seat_set_workspace_focus, seat_send_unfocus
+priv fn Barrier.mark_refocused(mut b: Barrier, mut t: Tree) {
+    let .Some(seat) = t.seats_map.get_view(t.default_seat) else { return }
+    if seat.focus_stack == b.focus { return }
+    let new = seat.focus_stack.clone()
+    let old = std.mem.replace(mut b.focus, new.clone())
+    let (was, now) = (first_children(t, old), first_children(t, new))
+    for i in 0..new.len() {
+        let n = new[i]
+        if was.lookup(n) != now.lookup(n) || (i == 0) != (old.len() > 0 && old[0] == n) { t.mark_dirty(n) }
+    }
+}
+/// `active_child` of every parent at once, for the focus order `stack`.
+priv fn first_children(t: Tree, stack: Vec<NodeRef>) -> Map<NodeRef, std.SlotMap.Key<Container>> {
+    let out = Map.new<NodeRef, std.SlotMap.Key<Container>>()
+    for n in stack { if n is .Container(k) && tiled_owner(t, k) is .Some(p) && !out.contains(p) { out.insert(p, k) } }
+    out
+}
+
+/// Records the serial that a configure went out with. One from an older transaction is ignored.
+pub fn Barrier.configured(mut b: Barrier, c: Configure, serial: u32) {
+    if c.epoch != b.epoch { return }
+    for w in mut b.waiters { if w.container == c.container { w.serial = .Some(serial) } }
+}
+
+/// Call for every commit of a mapped surface, with the configure serial that it consumed;
+/// an ack alone proves nothing. Returns whether the barrier was waiting for this commit. If
+/// not, the user will never see that buffer, so the client needs a frame callback.
+/// ref: sway/desktop/transaction.c:transaction_notify_view_ready_by_serial
+pub fn Barrier.committed(mut b: Barrier, mut t: Tree, k: std.SlotMap.Key<Container>, serial: u32, now: u64) -> bool {
+    let .Some(i) = b.waiters.find_index { w => w.container == k && w.serial == .Some(serial) } else { return false }
+    let _ = b.waiters.try_remove(i)
+    b.progress(mut t, now)
+    true
+}
+
+/// Gives up on clients that have not answered by the deadline.
+/// ref: sway/desktop/transaction.c:handle_timeout
+pub fn Barrier.expire(mut b: Barrier, mut t: Tree, now: u64) {
+    if b.deadline() is .Some(due) && now >= due { b.waiters.clear() }
+    b.progress(mut t, now)
+}
+
+/// Drops all transactions unapplied, for shutdown.
+pub fn Barrier.close(move b: Barrier, mut t: Tree) {
+    let Barrier { flight, next, shown, .. } = move b
+    if move flight is .Some(f) { release(move f, mut t) }
+    for i in next { unpin(mut t, i.node) }
+    for n in shown.items() { unpin(mut t, n) }
+}
+
+/// ref: sway/desktop/transaction.c:transaction_progress, transaction_commit_pending
+priv fn Barrier.progress(mut b: Barrier, mut t: Tree, now: u64) {
+    while b.waiters.is_empty() {
+        if move std.mem.replace(mut b.flight, .None) is .Some(f) { b.apply(move f, mut t) }
+        if b.next.is_empty() { return }
+        // The slot is empty by now, but one that holds a linear value cannot just be assigned.
+        let empty = std.mem.replace(mut b.flight, .Some(b.promote(t, now)))
+        if move empty is .Some(f) { release(move f, mut t) }
+    }
+}
+
+/// Freezes the next transaction and asks for the configures it needs.
+/// ref: sway/desktop/transaction.c:transaction_commit
+priv fn Barrier.promote(mut b: Barrier, t: Tree, now: u64) -> PendingTxnToken {
+    b.epoch = b.epoch + 1
+    let list = std.mem.replace(mut b.next, [])
+    for i in list {
+        let .Container(k) = i.node else { continue }
+        let .Container(to) = i.state else { continue }
+        let .Some(c) = t.containers_map.get_view(k) else { continue }
+        let .Some(view_id) = c.view_id else { continue }
+        let (from, new) = (c.current.content, to.content)
+        // ref: sway/desktop/transaction.c:should_configure. Clients do not learn their position.
+        if c.destroying || !i.server_request || (from.width == new.width && from.height == new.height) { continue }
+        b.configures.push(Configure { epoch: b.epoch, container: k, view_id, content: new })
+        if is_visible(t, k) { b.waiters.push(Waiter { container: k }) }
+    }
+    PendingTxnToken { epoch: b.epoch, deadline: now + TXN_TIMEOUT_NS, instructions: move list }
+}
+
+/// ref: sway/desktop/transaction.c:transaction_apply
+priv fn Barrier.apply(mut b: Barrier, move f: PendingTxnToken, mut t: Tree) {
+    b.applied = f.epoch
+    for i in mut f.instructions {
+        let n = i.node
+        if i.active is .Some(k) { b.active_children.insert(n, k) } else { let _ = b.active_children.remove(n) }
+        match (n, std.mem.replace(mut i.state, .Root)) {
+            (.Output(k), .Output(s)) => b.outputs.insert(k, move s),
+            (.Workspace(k), .Workspace(s)) => { let _ = try_upd<Workspace>(mut t.workspaces_map, k) { mut w => w.current = s.clone() } },
+            (.Container(k), .Container(s)) => { let _ = try_upd<Container>(mut t.containers_map, k) { mut c => c.current = s.clone() } },
+            _ => (),
+        }
+        if !i.tombstone { if b.shown.insert(n) { pin(mut t, n) } }
+        else {
+            if n is .Output(k) { let _ = b.outputs.remove(k) }
+            let _ = b.active_children.remove(n)
+            if b.shown.remove(n) { unpin(mut t, n) }
+        }
+    }
+    release(move f, mut t)
+}
+
+/// ref: sway/desktop/transaction.c:transaction_destroy
+priv fn release(move f: PendingTxnToken, mut t: Tree) {
+    let PendingTxnToken { instructions, .. } = move f
+    for i in instructions { unpin(mut t, i.node) }
+}
+
+/// Copies what the scene needs to draw `n`, and marks it clean. `.None` if it no longer exists.
+/// ref: sway/desktop/transaction.c:copy_output_state, copy_workspace_state, copy_container_state
+priv fn snapshot(mut t: Tree, n: NodeRef) -> Option<Instruction> {
+    let focused = t.seat_focus(t.default_seat) == .Some(n)
+    match n {
+        .Root => .Some(Instruction { node: n, state: .Root }),
+        .Output(k) => {
+            let _ = try_upd<Output>(mut t.outputs_map, k) { mut o => o.dirty = false }
+            let .Some(o) = t.outputs_map.get_view(k) else { return .None }
+            .Some(Instruction { node: n, state: .Output(OutputState { workspaces: o.workspaces.clone(), active_workspace: o.active_workspace }), tombstone: o.destroying })
+        },
+        .Workspace(k) => {
+            let _ = try_upd<Workspace>(mut t.workspaces_map, k) { mut w => w.dirty = false }
+            let .Some(w) = t.workspaces_map.get_view(k) else { return .None }
+            .Some(Instruction {
+                node: n, active: active_child(t, n), tombstone: w.destroying
+                state: .Workspace(WorkspaceState {
+                    fullscreen: w.fullscreen, rect: w.rect, layout: w.layout, focused, output: w.output
+                    floating: w.floating.clone(), tiling: w.tiling.clone()
+                })
+            })
+        },
+        .Container(k) => {
+            let _ = try_upd<Container>(mut t.containers_map, k) { mut c => c.dirty = false }
+            let .Some(c) = t.containers_map.get_view(k) else { return .None }
+            let state = ContainerState { focused, ..c.pending.clone() }
+            .Some(Instruction { node: n, state: .Container(move state), active: active_child(t, n), tombstone: c.destroying })
+        },
+    }
+}
+
+priv fn pin(mut t: Tree, n: NodeRef) {
+    match n {
+        .Root => (),
+        .Output(k) => { let _ = try_upd<Output>(mut t.outputs_map, k) { mut o => o.txn_refs = o.txn_refs + 1 } },
+        .Workspace(k) => { let _ = try_upd<Workspace>(mut t.workspaces_map, k) { mut w => w.txn_refs = w.txn_refs + 1 } },
+        .Container(k) => { let _ = try t.pin_container(k) },
+    }
+}
+/// Undoes one `pin`. The last one to let go of a destroyed node removes it.
+priv fn unpin(mut t: Tree, n: NodeRef) {
+    let reap = false
+    match n {
+        .Root => (),
+        .Output(k) => {
+            let _ = try_upd<Output>(mut t.outputs_map, k) { mut o => o.txn_refs = o.txn_refs - 1; reap = o.destroying && o.txn_refs == 0 }
+            if reap { let _ = t.outputs_map.remove(k) }
+        },
+        .Workspace(k) => {
+            let _ = try_upd<Workspace>(mut t.workspaces_map, k) { mut w => w.txn_refs = w.txn_refs - 1; reap = w.destroying && w.txn_refs == 0 }
+            if reap { let _ = t.workspaces_map.remove(k) }
+        },
+        .Container(k) => { let _ = try t.unpin_container(k) },
+    }
+}
+
+/// Whether the user would see this window. Transient windows over a fullscreen parent are not
+/// known to the tree yet.
+/// ref: sway/tree/view.c:view_is_visible
+priv fn is_visible(t: Tree, k: std.SlotMap.Key<Container>) -> bool {
+    let .Some(view) = t.containers_map.get_view(k) else { return false }
+    if view.destroying { return false }
+    let (at, sticky, fullscreen, global) = (Option.Some(k), false, false, false)
+    while at is .Some(ck) {
+        let .Some(c) = t.containers_map.get_view(ck) else { return false }
+        let floating = t.container_is_floating(ck)
+        sticky = floating && c.is_sticky // the outermost container decides
+        fullscreen = fullscreen || c.pending.fullscreen_mode != .None
+        global = global || c.pending.fullscreen_mode == .Global
+        let layout = parent_layout(t, ck)
+        if (layout == .Tabbed || layout == .Stacked) && tiled_owner(t, ck) is .Some(p) && active_child(t, p) != .Some(ck) { return false }
+        at = c.pending.parent
+    }
+    let .Some(wk) = view.pending.workspace else { return global }
+    let .Some(w) = t.workspaces_map.get_view(wk) else { return false }
+    let on_top = w.output is .Some(ok) && t.outputs_map.get_view(ok) is .Some(o) && o.active_workspace == .Some(wk)
+    (sticky || on_top) && (fullscreen || (t.fullscreen_global is .None && w.fullscreen is .None))
+}
+
+test "barrier publishes the whole tree and lets go of it" {
+    let (t, a, ws) = fixture_tree()?
+    upd_req<Workspace>(mut t.workspaces_map, ws) { mut w => w.layout = .Tabbed }?
+    let (one, two) = (fixture_view(mut t, ws, .Normal, 2)?, fixture_view(mut t, ws, .Normal, 2)?)
+    t.seat_set_focus(t.default_seat, .Container(two))?
+    t.arrange_root(mut a)
+    assert is_visible(t, two) && !is_visible(t, one)
+    t.set_fullscreen(one, .Workspace)?
+    assert !is_visible(t, two) && !is_visible(t, one) // a hidden tab stays hidden
+    t.set_fullscreen(one, .None)?
+
+    let (b, out) = (Barrier.new(), t.outputs[0])
+    b.commit_dirty(mut t, 5, true)
+    assert b.configures.len() == 2 && b.waiters.len() == 1 && b.waiters[0].container == two
+    assert b.deadline() == .Some(5 + TXN_TIMEOUT_NS) && b.applied == 0 && t.dirty_nodes.is_empty()
+    b.expire(mut t, 5 + TXN_TIMEOUT_NS)
+    assert b.applied == 1 && b.deadline() is .None && b.active_children.lookup(.Workspace(ws)) == .Some(two)
+    assert b.outputs.get_view(out) is .Some(o) && o.active_workspace == .Some(ws)
+    assert t.workspaces_map.get_view(ws) is .Some(w) && w.current.tiling == [one, two] && w.current.rect == w.rect
+    assert t.containers_map.get_view(two) is .Some(c) && c.current.focused && c.current.content.width == 1266.0
+
+    // A size the client chose is published without asking it again.
+    let _ = try_upd<Container>(mut t.containers_map, two) { mut c => c.pending.content.width = 300.0 }
+    t.mark_dirty(.Container(two))
+    b.configures.clear()
+    b.commit_dirty(mut t, 9, false)
+    assert b.configures.is_empty() && t.containers_map.get_view(two) is .Some(c) && c.current.content.width == 300.0
+
+    let gone = try t.begin_destroy_container(two)
+    assert gone.is_ok() && t.containers_map.contains(two)
+    b.close(mut t)
+    assert !t.containers_map.contains(two) && t.containers_map.get_view(one) is .Some(c) && c.txn_refs == 0
+}
+test "barrier publishes a change of focus alone" {
+    let (t, a, ws) = fixture_tree()?
+    let (one, group) = (fixture_view(mut t, ws, .Normal, 2)?, t.create_group(.Tabbed)?)
+    let (x, y) = (fixture_view(mut t, ws, .Normal, 2)?, fixture_view(mut t, ws, .Normal, 2)?)
+    t.insert_tiling(ws, group, 1)?; t.insert_child(group, x, 0)?; t.insert_child(group, y, 1)?
+    t.seat_set_focus(t.default_seat, .Container(x))?
+    t.arrange_root(mut a)
+    let b = Barrier.new()
+    b.commit_dirty(mut t, 0, true)
+    // Focus moves while the first transaction, which has the old tab, is in flight.
+    let _ = try t.seat_set_focus(t.default_seat, .Container(y))
+    b.commit_dirty(mut t, 1, true)
+    for due in [TXN_TIMEOUT_NS, 2 * TXN_TIMEOUT_NS] { b.expire(mut t, due) }
+    assert b.deadline() is .None && b.active_children.lookup(.Container(group)) == .Some(y)
+    b.configures.clear()
+    // Tab x is passed over on the way to `one`, so neither end of the change is in the group.
+    for k in [x, one] { let _ = try t.seat_set_focus(t.default_seat, .Container(k)) }
+    for now in [2u64, 3] { b.commit_dirty(mut t, now, true) } // the second has nothing to publish
+    assert b.applied == 3 && b.configures.is_empty() && b.deadline() is .None
+    assert b.active_children.lookup(.Container(group)) == .Some(x) && b.active_children.lookup(.Workspace(ws)) == .Some(one)
+    assert t.containers_map.get_view(one) is .Some(c) && c.current.focused && t.containers_map.get_view(y) is .Some(d) && !d.current.focused
+    b.close(mut t)
+}
