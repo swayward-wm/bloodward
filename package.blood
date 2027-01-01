@@ -1,0 +1,13 @@
+Package {
+    name: "bloodward"
+    toolchain: "0.0.30"
+    entry: "bloodward.main"
+    ffi: Ffi {
+        symbols: ["bw_*", "xkb_*", "free", "memfd_create"]
+        linux: Link {
+            c_sources: ["src/ffi/shim.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["wayland-server", "xkbcommon"]
+        }
+    }
+}

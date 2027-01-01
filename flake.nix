@@ -104,6 +104,7 @@
             python3
             foot
             gdb
+            strace
           ]);
 
         buildInputs =
@@ -113,6 +114,8 @@
             xwayland
             freetype
           ]);
+
+        NIX_CFLAGS_LINK = "-Wl,-rpath,${pkgs.lib.makeLibraryPath (runtimeDeps pkgs)}";
 
         shellHook = ''
           echo "bloodward dev shell ($(blood --version 2>/dev/null || echo 'blood'))"

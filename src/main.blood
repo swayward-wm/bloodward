@@ -1,0 +1,12 @@
+namespace bloodward
+extern service Shim {
+    fn open(queue: u64) -> i32 = "bw_open"
+    fn close() = "bw_close"
+}
+fn boot() -> u8 needs { Shim } {
+    if Shim.open(0) < 0 { return 1 }
+    Shim.close()
+    0
+}
+pub fn main() -> u8 { provide { Shim } { boot() } }
+test "bootstrap" { provide { Shim } { assert boot() == 0 } }
