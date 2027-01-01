@@ -30,6 +30,7 @@ pub struct Session {
     /// Windows that `kill` has to ask to close.
     closing: Vec<u64> = []
     urgencies: Vec<Urgency> = []
+    pending_reloads: Vec<SessionConfig> = []
     pointer: Pointer = .{}
     /// Until `measure` sets the title bar height, it is Sway's padding around a 17 px font.
     pub arranger: bloodward.tree.Arranger = bloodward.tree.Arranger.new(25)
@@ -45,6 +46,8 @@ pub struct Session {
 /// A window that stops being urgent at `due`, because it has had the focus for a while.
 /// ref: sway/input/seat.c:seat_set_workspace_focus, view_set_urgent
 @derive(Copy) struct Urgency { window: std.SlotMap.Key<bloodward.tree.Container>, due: u64 }
+
+@derive(Copy) pub enum ReloadTiming { Immediate, Idle }
 
 /// Reads the config before the first client binds an output or queries IPC.
 pub fn Session.open(config: Option<str>, mut outputs: Vec<bloodward.wayland.output.Output>) -> Session needs { bloodward.wayland.xkb.Xkb, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, bloodward.tree.TreeError } {
@@ -106,6 +109,7 @@ pub fn Session.measure(mut s: Session) needs { bloodward.wayland.xkb.Xkb, bloodw
         if (try bloodward.ffi.measure_font(font)) is .Ok(m) { s.arranger.titlebar_height = m.titlebar_height(s.settings.title_padding.1); break }
         std.sys.Stdio.eprintln("bloodward: invalid font '$font'")
     }
+    s.tree.ipc_events.update_decoration(s.arranger)
     s.tree.arrange_root(mut s.arranger)
 }
 
@@ -164,7 +168,7 @@ priv fn Session.take_changes(mut s: Session, now: u64) {
             .UrgencyExpires { window, timeout } => if s.tree.is_live_container(window) { s.urgencies.push(.{ window, due: now + timeout.to_u64() * 1_000_000 }) },
             // Someone else settled it, or it is urgent anew.
             .WindowUrgent(k) => s.urgencies.retain { u => u.window != k },
-            // p2-ipc-events announces these; nobody listens yet.
+            // IPC already captured these at the mutation boundary.
             .WorkspaceInit(_) | .WorkspaceEmpty(_) | .WorkspaceFocus { .. } | .WorkspaceMove(_) | .WorkspaceRename(_) | .WorkspaceUrgent(_) |
                 .WindowFocus(_) | .WindowMove(_) | .WindowFloating(_) | .WindowFullscreen(_) | .WindowMark(_) | .WindowTitle(_) => (),
         }
@@ -177,8 +181,10 @@ fn Session.follow(mut s: Session, u: bloodward.protocols.xdg_shell.Update, pid: 
     match u.change {
         .Unmap => { let _ = s.views.remove(u.view); s.unmap(k)? },
         .Title(text) => {
+            let .Some(c) = s.tree.containers_map.get_view(k) else { return }
+            if c.title == text { return }
             s.tree.containers_map.update(k) { mut c => c.title = text.clone() } catch { std.NotFound {} => fail bloodward.tree.TreeError.NotFound {} }
-            s.tree.changes.push(.WindowTitle(k))
+            s.tree.note_change(move .WindowTitle(k))
             s.apply_view_rules(k)
         },
         .AppId(text) => {
@@ -234,6 +240,8 @@ fn Session.map(mut s: Session, view: u64, pid: i32, size: (i32, i32), title: str
         if n.pending.parent is .Some(p) { s.tree.insert_child(p, k, at)? } else { s.tree.insert_tiling(ws, k, at)? }
         k
     } else { s.tree.add_tiling(ws, k, std.u64.MAX)? }
+    bloodward.ipc.capture_event(mut s.tree, .Window { change: .New, container: k })
+    if !title.is_empty() { s.tree.note_change(move .WindowTitle(k)) }
     if fullscreen { s.tree.fullscreen_enable(mut s.arranger, .Container(k), false)? }
     // The group that it joined gets its boxes even behind a fullscreen window, as in Sway.
     else if s.tree.containers_map.get_view(root) is .Some(c) && c.pending.parent is .Some(p) { s.tree.arrange_container(mut s.arranger, p) }
@@ -313,10 +321,32 @@ fn Session.apply_view_rules(mut s: Session, k: std.SlotMap.Key<bloodward.tree.Co
         }
     }
 }
-priv fn Session.reload(mut s: Session) -> CommandResult needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
+priv fn Session.reload(mut s: Session, timing: ReloadTiming) -> CommandResult needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
     if s.config_path.is_empty() { return failed("Error(s) reloading config.") }
     let loaded: Option<SessionConfig> = try SessionConfig.load(s.config_path)
     let .Some(settings) = loaded else { return failed("Error(s) reloading config.") }
+    // ref: sway/commands/reload.c:cmd_reload. The IPC reply precedes idle reload events.
+    if timing is .Idle { s.pending_reloads.push(move settings); return done() }
+    let result = s.apply_reload(move settings)
+    bloodward.ipc.capture_event(mut s.tree, .Output)
+    result
+}
+
+pub fn Session.has_pending_reload(s: Session) -> bool { !s.pending_reloads.is_empty() }
+
+pub fn Session.finish_ipc_turn(mut s: Session) needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Stdio, bloodward.ffi.Pango } {
+    let pending = std.mem.take(mut s.pending_reloads)
+    if !s.running || pending.is_empty() { return }
+    Vec.drain_with(move pending) { move settings =>
+        let r = s.apply_reload(move settings)
+        if r.error is .Some(error) { std.sys.Stdio.eprintln("bloodward: reload: $error") }
+    }
+    // The idle reloads from one command frame share a single output notification.
+    bloodward.ipc.capture_event(mut s.tree, .Output)
+}
+
+priv fn Session.apply_reload(mut s: Session, move settings: SessionConfig) -> CommandResult needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Stdio, bloodward.ffi.Pango } {
+    let previous_bars = s.settings.bars.map { bar => bar.id.clone() }
     // ref: sway/config.c:load_config. An active session uses the valid lines.
     s.config_text = std.mem.take(mut settings.raw)
     let always = std.mem.take(mut settings.reload_exec)
@@ -330,6 +360,10 @@ priv fn Session.reload(mut s: Session) -> CommandResult needs { bloodward.waylan
     s.apply_arranger_config()
     s.measure()
     let result = s.apply_outputs()
+    bloodward.ipc.capture_event(mut s.tree, .Workspace { change: .Reload })
+    if s.tree.ipc_events.interested.contains(.BarConfigUpdate) {
+        for bar in s.settings.bars { if previous_bars.contains(bar.id) { s.announce_bar(bar) } }
+    }
     for line in always {
         let words = raw_words(line)
         let _ = s.exec(words[0], words[1..words.len()])
@@ -378,14 +412,15 @@ priv fn invalid(why: str) -> CommandResult { CommandResult.invalid(why) }
 priv fn failed(why: str) -> CommandResult { CommandResult.failure(why) }
 
 /// Runs an IPC command list. A parse error stops the list, not earlier mutations.
-pub fn Session.run(mut s: Session, input: str) -> str needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
-    std.json.encode(s.run_commands(input, .Live))
+pub fn Session.run(mut s: Session, input: str, reload: ReloadTiming = .Immediate) -> str needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
+    std.json.encode(s.run_commands(input, .Live, .None, reload))
 }
 priv fn Session.focused_con_id(s: Session) -> Option<u64> {
     if s.tree.seat_focus(s.tree.default_seat) is .Some(.Container(k)) && s.tree.containers_map.get_view(k) is .Some(c) { return .Some(c.id) }
     .None
 }
-priv fn Session.run_commands(mut s: Session, input: str, ctx: CommandContext, target: Option<Target> = .None) -> Vec<CommandResult> needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
+priv fn Session.run_commands(mut s: Session, input: str, ctx: CommandContext, target: Option<Target> = .None, reload: ReloadTiming = .Immediate) -> Vec<CommandResult> needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
+    let outputs_before = s.settings.outputs.len()
     let text = std.text.replace_ascii_byte(input, '\n', ';')
     let (results, at) = (Vec.new<CommandResult>(), 0u64)
     let selected: Option<Vec<std.SlotMap.Key<bloodward.tree.Container>>> = .None
@@ -408,20 +443,22 @@ priv fn Session.run_commands(mut s: Session, input: str, ctx: CommandContext, ta
                 for k in keys {
                     if !(s.tree.containers_map.get_view(k) is .Some(c) && !c.destroying) { continue }
                     matched = true
-                    let next = s.run_words(ctx, words, .{ node: .Container(k), origin: .Chosen })
+                    let next = s.run_words(ctx, words, .{ node: .Container(k), origin: .Chosen }, reload)
                     if !next.success { r = next; if r.parse_error == .Some(true) { break } }
                 }
                 if !matched { r = failed("No matching node.") }
-            } else { r = s.run_words(ctx, words, target ?? .{ node: s.tree.seat_focus(s.tree.default_seat) ?? .Root, origin: .Focused }) }
+            } else { r = s.run_words(ctx, words, target ?? .{ node: s.tree.seat_focus(s.tree.default_seat) ?? .Root, origin: .Focused }, reload) }
             let stop = r.parse_error == .Some(true)
             results.push(move r)
             if stop { break }
         }
         if end == text.len() || text.byte(end) == ';' { selected = .None }
     }
+    // ref: sway/ipc-server.c:ipc_client_handle_command. A command list forces one modeset.
+    if outputs_before != s.settings.outputs.len() { bloodward.ipc.capture_event(mut s.tree, .Output) }
     results
 }
-priv fn Session.run_words(mut s: Session, ctx: CommandContext, words: [str], at: Target) -> CommandResult needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
+priv fn Session.run_words(mut s: Session, ctx: CommandContext, words: [str], at: Target, reload: ReloadTiming) -> CommandResult needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
     let (args, limit) = (Vec.new<str>(), MAX_CONFIG_BYTES)
     let symbol_name = symbol_name_index(words, std.text.ascii_lower_str(words[0]))
     for i in 1..words.len() {
@@ -434,21 +471,53 @@ priv fn Session.run_words(mut s: Session, ctx: CommandContext, words: [str], at:
             .Session => .Some(match route.name {
                 "exit" => { s.running = false; done() },
                 "exec" | "exec_always" => s.exec(words[0], args),
-                "reload" => s.reload(),
+                "reload" => s.reload(reload),
                 "set" => s.settings.set_symbol(args),
                 _ => s.settings.window_rule(route.name, args, s.focused_con_id()),
             }),
-            .Settings => { let r = s.setting_command(route.name, cooked_words(args), at); s.apply_policy(); .Some(r) },
+            .Settings => .Some(s.run_setting(route.name, cooked_words(args), at)),
             .Bindings => {
                 let r = s.settings.binding_command(route.name, args, mut s.mode)
                 s.sync_modes()
                 s.apply_policy()
+                if r.success && route.name == "mode" {
+                    let prefix = if args[0] == "--pango_markup" { 1u64 } else { 0u64 }
+                    if args.len() == prefix + 1 && mode_index(s.settings, s.mode) is .Some(i) {
+                        bloodward.ipc.capture_event(mut s.tree, .Mode { name: s.mode.clone(), pango_markup: s.settings.modes[i].pango })
+                    }
+                }
                 .Some(r)
             },
             .Tree => if TreeVerb.parse(route.name) is .Some(verb) { .Some(s.tree_command(verb, args, at)) } else { .None },
             .Noop => .None,
         }
     })
+}
+
+priv fn Session.run_setting(mut s: Session, name: str, args: [str], at: Target) -> CommandResult needs { bloodward.ffi.Pango } {
+    let watch_bar = name == "bar" && s.tree.ipc_events.interested.contains(.BarConfigUpdate)
+    let id: Option<str> = if watch_bar { explicit_bar_id(args) } else { .None }
+    let before: Option<Vec<BarConfig>> = if watch_bar && id.is_none() { .Some(s.settings.bars.clone()) } else { .None }
+    let result = s.setting_command(name, args, at)
+    s.apply_policy()
+    s.tree.ipc_events.update_decoration(s.arranger)
+    if id is .Some(selected) && result.success {
+        // ref: sway/commands/bar.c:cmd_bar, sway/commands/bar/gaps.c:bar_cmd_gaps
+        for bar in s.settings.bars {
+            if bar.id != selected { continue }
+            if std.text.ascii_lower_str(args[1]) == "gaps" { s.announce_bar(bar) }
+            s.announce_bar(bar)
+            break
+        }
+    } else if before is .Some(bars) {
+        for bar in s.settings.bars {
+            if !bars.any({ old => old.id == bar.id && old.settings == bar.settings }) { s.announce_bar(bar) }
+        }
+    }
+    result
+}
+priv fn Session.announce_bar(mut s: Session, bar: BarConfig) {
+    bloodward.ipc.capture_event(mut s.tree, .BarConfigUpdate { bar: bar.clone(), font: s.settings.font.clone(), pango_markup: s.settings.pango_markup })
 }
 
 /// Starts `sh -c TAIL` in its own session, without waiting for it.

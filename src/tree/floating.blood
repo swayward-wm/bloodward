@@ -61,7 +61,7 @@ priv fn set_floating(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>
         tile_beside_focus(mut t, k, ws)?
         edit(mut t, k) { mut c => if csd { c.pending.border = c.saved_border }; c.width_fraction = 0.0; c.height_fraction = 0.0 }
     }
-    t.changes.push(.WindowFloating(k))
+    t.note_change(move .WindowFloating(k))
 }
 /// Puts a detached container after the tiled window that the workspace focused last, or last in
 /// the group it focused. `split none` and the like need its size before the next layout.

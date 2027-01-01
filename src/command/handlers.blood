@@ -182,14 +182,13 @@ pub fn Session.workspace_at(s: Session, n: bloodward.tree.NodeRef) -> Option<std
 }
 /// A container or a workspace's containers, and all that they hold.
 priv fn contents(t: bloodward.tree.Tree, n: bloodward.tree.NodeRef) -> Vec<std.SlotMap.Key<bloodward.tree.Container>> {
-    let (keys, stack, roots) = (Vec.new<std.SlotMap.Key<bloodward.tree.Container>>(), Vec.new<std.SlotMap.Key<bloodward.tree.Container>>(), Vec.new<std.SlotMap.Key<bloodward.tree.Container>>())
+    let roots = Vec.new<std.SlotMap.Key<bloodward.tree.Container>>()
     match n {
         .Container(k) => roots.push(k),
         .Workspace(k) => if t.workspaces_map.get_view(k) is .Some(w) { roots = w.tiling.clone(); for f in w.floating { roots.push(f) } },
         .Output(_) | .Root => (),
     }
-    for k in roots { criteria_branch(t, k, mut keys, mut stack) }
-    keys
+    t.container_branches(roots)
 }
 
 /// `enable`, `disable` and `toggle`. As in i3, any other word means off.

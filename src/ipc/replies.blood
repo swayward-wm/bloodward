@@ -154,6 +154,10 @@ priv fn bar_outputs(options: [(str, str)], key: str) -> Vec<str> {
 }
 priv fn describe_bar(c: bloodward.command.SessionConfig, bar: bloodward.command.BarConfig) -> str {
     let w = std.json.Writer.new()
+    write_bar(mut w, c.font, c.pango_markup, bar)
+    w.finish()
+}
+priv fn write_bar(mut w: std.json.Writer, default_font: str, default_markup: bool, bar: bloodward.command.BarConfig) {
     let o = bar.settings
     w.begin_object()
     w.field_str("id", bar.id)
@@ -162,7 +166,7 @@ priv fn describe_bar(c: bloodward.command.SessionConfig, bar: bloodward.command.
     put_nullable(mut w, "status_command", if status == .Some("-") { .None } else { status })
     let raw_font = setting(o, "font")
     let pango_prefix = raw_font is .Some(font) && font.starts_with("pango:")
-    let font = raw_font ?? c.font
+    let font = raw_font ?? default_font
     w.field_str("font", if pango_prefix { font[6..font.len()] } else { font })
     bar_gaps(mut w, setting(o, "gaps") ?? "0")
     if setting(o, "separator_symbol") is .Some(v) { w.field_str("separator_symbol", v) }
@@ -176,7 +180,7 @@ priv fn describe_bar(c: bloodward.command.SessionConfig, bar: bloodward.command.
     w.field_bool("binding_mode_indicator", option_bool(setting(o, "binding_mode_indicator") ?? "yes", true))
     w.field_bool("verbose", option_bool(setting(o, "verbose") ?? "no", false))
     // ref: sway/commands/bar/font.c:bar_cmd_font. Explicit markup overrides the font default.
-    let markup = if raw_font.is_some() { pango_prefix } else { c.pango_markup }
+    let markup = if raw_font.is_some() { pango_prefix } else { default_markup }
     w.field_bool("pango_markup", if setting(o, "pango_markup") is .Some(v) { option_bool(v, markup) } else { markup })
     bar_colors(mut w, o)
     let bindings = bar_bindings(o, false)
@@ -194,7 +198,6 @@ priv fn describe_bar(c: bloodward.command.SessionConfig, bar: bloodward.command.
     if setting(o, "icon_theme") is .Some(v) { w.field_str("icon_theme", v) }
     w.field_i64("tray_padding", pixels(setting(o, "tray_padding") ?? "2"))
     w.end_object()
-    w.finish()
 }
 
 /// What every node has, starting from i3's defaults.
@@ -226,7 +229,7 @@ priv fn put_nullable(mut w: std.json.Writer, name: str, v: Option<str>) {
 }
 
 /// Opens an object and writes the shared fields. The caller adds its own, then closes it.
-priv fn begin(mut w: std.json.Writer, s: bloodward.command.Session, n: Node, nodes: |mut std.json.Writer| -> ()) {
+priv fn begin(mut w: std.json.Writer, t: bloodward.tree.Tree, deco: Decoration, n: Node, nodes: |mut std.json.Writer| -> ()) {
     w.begin_object()
     w.field_u64("id", n.id)
     w.field_str("type", match n.kind {
@@ -248,7 +251,7 @@ priv fn begin(mut w: std.json.Writer, s: bloodward.command.Session, n: Node, nod
     put_nullable(mut w, "name", n.name)
     w.field_null("window")
     w.field_array("nodes") { mut w => nodes(mut w) }
-    w.field_array("floating_nodes") { mut w => for k in n.floating_nodes { container(mut w, s, k) } }
+    w.field_array("floating_nodes") { mut w => for k in n.floating_nodes { container(mut w, t, deco, k) } }
     w.field("focus", n.focus)
     w.field_u64("fullscreen_mode", match n.fullscreen { .None => 0, .Workspace => 1, .Global => 2 })
     w.field_bool("sticky", n.sticky)
@@ -276,7 +279,7 @@ priv fn tree(s: bloodward.command.Session) -> str {
     let w = std.json.Writer.new()
     let t = s.tree
     let root = Node { id: t.root_id, kind: .Root, focused: .Some(is_focused(t, .Root)), rect: t.rect, name: .Some("root"), focus: root_focus(t) }
-    begin(mut w, s, root) { mut w =>
+    begin(mut w, t, Decoration.from_arranger(s.arranger), root) { mut w =>
         scratchpad(mut w, s)
         for k in t.outputs { output(mut w, s, k, false) }
     }
@@ -316,8 +319,8 @@ priv fn scratchpad(mut w: std.json.Writer, s: bloodward.command.Session) {
     focus.reverse()
     let out = Node { id: bloodward.tree.I3_OUTPUT_ID, kind: .Output, rect: t.rect, name: .Some("__i3"), focus: [bloodward.tree.I3_SCRATCH_ID] }
     let ws = Node { id: bloodward.tree.I3_SCRATCH_ID, kind: .Workspace, rect: t.rect, name: .Some("__i3_scratch"), floating_nodes: move hidden, focus: move focus, fullscreen: .Workspace }
-    begin(mut w, s, out) { mut w =>
-        begin(mut w, s, ws) { _ => () }
+    begin(mut w, t, Decoration.from_arranger(s.arranger), out) { mut w =>
+        begin(mut w, t, Decoration.from_arranger(s.arranger), ws) { _ => () }
         w.end_object()
     }
     w.end_object()
@@ -369,7 +372,8 @@ priv fn output(mut w: std.json.Writer, s: bloodward.command.Session, k: std.Slot
         focused: if listing { .None } else { .Some(is_focused(t, .Output(k))) }
         focus: t.direct_child_focus(t.default_seat, .Output(k))
     }
-    begin(mut w, s, node) { mut w => if !listing { for ws in o.workspaces { workspace(mut w, s, ws, false) } } }
+    let deco = Decoration.from_arranger(s.arranger)
+    begin(mut w, t, deco, node) { mut w => if !listing { for ws in o.workspaces { workspace(mut w, t, deco, ws, false) } } }
     put_wlr_output(mut w)
     w.field_bool("non_desktop", false)
     w.field_bool("active", true)
@@ -453,8 +457,7 @@ priv fn representation(t: bloodward.tree.Tree, l: bloodward.tree.Layout, kids: V
 
 /// `listing` is GET_WORKSPACES: no tiled children, and `focused` means the seat is in here.
 /// ref: sway/ipc-server.c:ipc_get_workspaces_callback
-priv fn workspace(mut w: std.json.Writer, s: bloodward.command.Session, k: std.SlotMap.Key<bloodward.tree.Workspace>, listing: bool) {
-    let t = s.tree
+priv fn workspace(mut w: std.json.Writer, t: bloodward.tree.Tree, deco: Decoration, k: std.SlotMap.Key<bloodward.tree.Workspace>, listing: bool) {
     let .Some(ws) = t.workspaces_map.get_view(k) else { return }
     let node = Node {
         id: ws.id, kind: .Workspace, layout: ws.layout, urgent: ws.urgent
@@ -462,7 +465,7 @@ priv fn workspace(mut w: std.json.Writer, s: bloodward.command.Session, k: std.S
         rect: ws.rect, name: .Some(ws.name.clone()), floating_nodes: ws.floating.clone(), fullscreen: .Workspace
         focus: t.direct_child_focus(t.default_seat, .Workspace(k))
     }
-    begin(mut w, s, node) { mut w => if !listing { for c in ws.tiling { container(mut w, s, c) } } }
+    begin(mut w, t, deco, node) { mut w => if !listing { for c in ws.tiling { container(mut w, t, deco, c) } } }
     w.field_i64("num", number_of(ws.name))
     if ws.output is .Some(ok) && t.outputs_map.get_view(ok) is .Some(o) { w.field_str("output", o.name) } else { w.field_null("output") }
     // Floating children don't enter the representation, but a floating-only workspace
@@ -480,7 +483,7 @@ priv fn workspaces(s: bloodward.command.Session) -> str {
     let w = std.json.Writer.new()
     let t = s.tree
     w.array() { mut w =>
-        for ok in t.outputs { if t.outputs_map.get_view(ok) is .Some(o) { for k in o.workspaces { workspace(mut w, s, k, true) } } }
+        for ok in t.outputs { if t.outputs_map.get_view(ok) is .Some(o) { for k in o.workspaces { workspace(mut w, t, Decoration.from_arranger(s.arranger), k, true) } } }
     }
     w.finish()
 }
@@ -514,7 +517,7 @@ priv fn placement(t: bloodward.tree.Tree, k: std.SlotMap.Key<bloodward.tree.Cont
 
 /// The title bar, relative to the parent.
 /// ref: sway/ipc-json.c:get_deco_rect
-priv fn deco_rect(t: bloodward.tree.Tree, k: std.SlotMap.Key<bloodward.tree.Container>, c: bloodward.tree.Container, at: Option<Placement>, a: bloodward.tree.Arranger) -> bloodward.tree.Rect {
+priv fn deco_rect(t: bloodward.tree.Tree, k: std.SlotMap.Key<bloodward.tree.Container>, c: bloodward.tree.Container, at: Option<Placement>, a: Decoration) -> bloodward.tree.Rect {
     let .Some(p) = at else { return .{} }
     let title = a.titlebar_height
     let floating = is_floating(t, k)
@@ -575,11 +578,10 @@ priv fn is_urgent(t: bloodward.tree.Tree, c: bloodward.tree.Container) -> bool {
 }
 
 /// ref: sway/ipc-json.c:ipc_json_describe_node, ipc_json_describe_container
-priv fn container(mut w: std.json.Writer, s: bloodward.command.Session, k: std.SlotMap.Key<bloodward.tree.Container>) {
-    let t = s.tree
+priv fn container(mut w: std.json.Writer, t: bloodward.tree.Tree, decor: Decoration, k: std.SlotMap.Key<bloodward.tree.Container>, title: WindowTitle = .Current) {
     let .Some(c) = t.containers_map.get_view(k) else { return }
     let (view, floating, g, at) = (c.view_id is .Some(_), is_floating(t, k), c.pending.geom, placement(t, k, c))
-    let deco = deco_rect(t, k, c, at, s.arranger)
+    let deco = deco_rect(t, k, c, at, decor)
     let strip = deco.height * (if at is .Some(p) && p.layout == .Stacked { p.siblings.len().to_i32() } else { 1 })
     let rect = box_of(g)
     rect.y = rect.y + strip
@@ -589,13 +591,13 @@ priv fn container(mut w: std.json.Writer, s: bloodward.command.Session, k: std.S
         percent: if at is .Some(p) { share(g.width, g.height, p.rect) } else { .None }
         urgent: is_urgent(t, c), marks: c.marks.clone(), focused: .Some(is_focused(t, .Container(k)))
         border: border_of(c), border_width: if view { c.current.border_thickness } else { 0 }, rect, deco
-        window: if view { window_rect(c, deco.height != 0 || border_of(c) == .Normal) } else { .{} }
+        window: if view { window_rect(c, deco.height != 0 || border_of(c) == .Normal || c.pending.border == .Normal) } else { .{} }
         geometry: .{ width: c.natural_width, height: c.natural_height }
-        name: if view { .Some(c.title.clone()) } else { .None }
+        name: if view && title is .Current { .Some(c.title.clone()) } else { .None }
         focus: t.direct_child_focus(t.default_seat, .Container(k))
         fullscreen: c.pending.fullscreen_mode, sticky: c.is_sticky, scratchpad: c.scratchpad
     }
-    begin(mut w, s, node) { mut w => for kid in c.pending.children { container(mut w, s, kid) } }
+    begin(mut w, t, decor, node) { mut w => for kid in c.pending.children { container(mut w, t, decor, kid) } }
     if view { put_view(mut w, c, is_visible(t, k)) }
     w.end_object()
 }

@@ -1,0 +1,260 @@
+// Sway 1.12 event types and emission-time encoding.
+namespace bloodward.ipc
+
+@derive(Copy, Eq) pub enum EventKind {
+    Workspace, Output, Mode, Window, BarConfigUpdate, Binding, Shutdown, Tick, BarStateUpdate, Input,
+}
+
+// ref: include/ipc.h
+priv fn EventKind.number(kind: EventKind) -> u32 {
+    match kind {
+        .Workspace => 0, .Output => 1, .Mode => 2, .Window => 3, .BarConfigUpdate => 4,
+        .Binding => 5, .Shutdown => 6, .Tick => 7, .BarStateUpdate => 20, .Input => 21,
+    }
+}
+pub fn EventKind.wire(kind: EventKind) -> u32 { 0x8000_0000 | kind.number() }
+priv fn EventKind.parse(name: str) -> Option<EventKind> {
+    .Some(match name {
+        "workspace" => .Workspace, "output" => .Output, "mode" => .Mode, "window" => .Window,
+        "barconfig_update" => .BarConfigUpdate, "binding" => .Binding, "shutdown" => .Shutdown,
+        "tick" => .Tick, "bar_state_update" => .BarStateUpdate, "input" => .Input,
+        _ => return .None,
+    })
+}
+
+/// Wire event numbers are sparse. Only EventKind can set or test a bit.
+@derive(Copy, Eq) pub struct Subscriptions { priv bits: u32 = 0 }
+pub fn Subscriptions.contains(s: Subscriptions, kind: EventKind) -> bool { s.bits & 1 << kind.number() != 0 }
+pub fn Subscriptions.union(s: Subscriptions, other: Subscriptions) -> Subscriptions { .{ bits: s.bits | other.bits } }
+
+/// Sway keeps the recognized prefix even on a failed subscription.
+@derive(Copy) priv enum SubscriptionRequest { Accepted(Subscriptions), Rejected(Subscriptions) }
+priv fn parse_events(text: [u8]) -> SubscriptionRequest {
+    let request = std.json.Value.parse_bytes(text) ?? .Null
+    let s = Subscriptions {}
+    if !request.is_array() { return .Rejected(s) }
+    for i in 0..request.len() {
+        if request.at_view(i) is .Some(v) && v.as_str() is .Some(name) && EventKind.parse(name) is .Some(kind) { s.bits |= 1 << kind.number() }
+        else { return .Rejected(s) }
+    }
+    .Accepted(s)
+}
+
+@derive(Copy) pub enum WorkspaceChange { Init, Empty, Focus, Move, Rename, Urgent, Reload }
+priv fn WorkspaceChange.wire(change: WorkspaceChange) -> str {
+    match change { .Init => "init", .Empty => "empty", .Focus => "focus", .Move => "move", .Rename => "rename", .Urgent => "urgent", .Reload => "reload" }
+}
+@derive(Copy) pub enum WindowChange { New, Close, Focus, Title, FullscreenMode, Move, Floating, Urgent, Mark }
+priv fn WindowChange.wire(change: WindowChange) -> str {
+    match change {
+        .New => "new", .Close => "close", .Focus => "focus", .Title => "title", .FullscreenMode => "fullscreen_mode",
+        .Move => "move", .Floating => "floating", .Urgent => "urgent", .Mark => "mark",
+    }
+}
+
+@derive(Copy) pub enum InputChange { Added, Removed, XkbKeymap, XkbLayout, LibinputConfig }
+priv fn InputChange.wire(change: InputChange) -> str {
+    match change { .Added => "added", .Removed => "removed", .XkbKeymap => "xkb_keymap", .XkbLayout => "xkb_layout", .LibinputConfig => "libinput_config" }
+}
+
+/// A binding that actually ran. Code bindings have no symbol; mouse codes are normalized
+/// to Sway button names before encoding (they use the symbols fields, not input_codes).
+pub enum BindingInput { KeyCodes(Vec<u32>), KeySyms(Vec<str>), MouseButtons(Vec<str>) }
+@derive(Copy, Eq) pub enum Modifier { Shift, Caps, Control, Mod1, Mod2, Mod3, Mod4, Mod5 }
+priv fn Modifier.wire(modifier: Modifier) -> str {
+    match modifier { .Shift => "Shift", .Caps => "Lock", .Control => "Control", .Mod1 => "Mod1", .Mod2 => "Mod2", .Mod3 => "Mod3", .Mod4 => "Mod4", .Mod5 => "Mod5" }
+}
+pub struct BindingEvent { pub command: str, pub modifiers: Vec<Modifier>, pub input: BindingInput }
+priv fn write_binding(mut w: std.json.Writer, b: BindingEvent) {
+    w.field_str("change", "run")
+    w.field_object("binding") { mut w =>
+        w.field_str("command", b.command)
+        // ref: sway/input/keyboard.c:get_modifier_names. Chord order does not affect the mask.
+        let order: Vec<Modifier> = [.Shift, .Caps, .Control, .Mod1, .Mod2, .Mod3, .Mod4, .Mod5]
+        w.field("event_state_mask", order.filter({ m => b.modifiers.contains(m) }).map { m => m.wire() })
+        match b.input {
+            .KeyCodes(codes) => {
+                w.field("input_codes", codes)
+                w.field_u64("input_code", (if codes.is_empty() { 0u32 } else { codes[0] }).to_u64())
+                w.field("symbols", Vec.new<str>())
+                w.field_null("symbol")
+                w.field_str("input_type", "keyboard")
+            },
+            .KeySyms(symbols) | .MouseButtons(symbols) => {
+                w.field("input_codes", Vec.new<u32>())
+                w.field_u64("input_code", 0)
+                w.field("symbols", symbols)
+                put_nullable(mut w, "symbol", if symbols.is_empty() { .None } else { .Some(symbols[0].clone()) })
+                w.field_str("input_type", if b.input is .MouseButtons(_) { "mouse" } else { "keyboard" })
+            },
+        }
+    }
+}
+
+@derive(Copy) pub struct Decoration { titlebar_height: i32 = 25, hide_lone_tab: bool = false }
+pub fn Decoration.from_arranger(a: bloodward.tree.Arranger) -> Decoration { .{ titlebar_height: a.titlebar_height, hide_lone_tab: a.hide_lone_tab } }
+@derive(Copy) priv enum WindowTitle { Current, NotSet }
+
+pub enum TickEvent { First, Sent(str) }
+
+/// Tree keys are only used at the emission site. The queue never contains live keys.
+pub enum Event {
+    Workspace { change: WorkspaceChange, old: Option<std.SlotMap.Key<bloodward.tree.Workspace>> = .None, current: Option<std.SlotMap.Key<bloodward.tree.Workspace>> = .None }
+    Window { change: WindowChange, container: std.SlotMap.Key<bloodward.tree.Container> }
+    Output
+    Mode { name: str, pango_markup: bool }
+    BarConfigUpdate { font: str, pango_markup: bool, bar: bloodward.command.BarConfig }
+    Binding(BindingEvent)
+    Shutdown
+    Tick(TickEvent)
+    // The device snapshot has the same backend-dependent fields as GET_INPUTS.
+    Input { change: InputChange, device: std.json.Value }
+    BarStateUpdate { id: str, visible_by_modifier: bool }
+}
+priv fn Event.kind(e: Event) -> EventKind {
+    match e {
+        .Workspace { .. } => .Workspace, .Window { .. } => .Window, .Output => .Output, .Mode { .. } => .Mode,
+        .BarConfigUpdate { .. } => .BarConfigUpdate, .Binding(_) => .Binding, .Shutdown => .Shutdown,
+        .Tick(_) => .Tick, .Input { .. } => .Input, .BarStateUpdate { .. } => .BarStateUpdate,
+    }
+}
+
+priv fn workspace_field(mut w: std.json.Writer, field: str, t: bloodward.tree.Tree, a: Decoration, key: Option<std.SlotMap.Key<bloodward.tree.Workspace>>) {
+    if key is .Some(k) && t.workspaces_map.get_view(k) is .Some(_) { w.key(field); workspace(mut w, t, a, k, false) }
+    else { w.field_null(field) }
+}
+
+// ref: sway/ipc-server.c:ipc_event_workspace, ipc_event_window, ipc_event_binding
+pub fn Event.frame(e: Event, t: bloodward.tree.Tree) -> EventFrame {
+    let w = std.json.Writer.new()
+    let a = t.ipc_events.decoration
+    if e is .BarConfigUpdate { font, pango_markup, bar } { write_bar(mut w, font, pango_markup, bar) }
+    else {
+        w.begin_object()
+        match e {
+            .Workspace { change, old, current } => {
+                w.field_str("change", change.wire())
+                workspace_field(mut w, "old", t, a, old)
+                workspace_field(mut w, "current", t, a, current)
+            },
+            .Window { change, container: k } => {
+                w.field_str("change", change.wire())
+                w.key("container")
+                if t.containers_map.get_view(k) is .Some(_) { container(mut w, t, a, k, if change is .New { .NotSet } else { .Current }) }
+                else { w.null() }
+            },
+            .Output => w.field_str("change", "unspecified"),
+            .Mode { name, pango_markup } => { w.field_str("change", name); w.field_bool("pango_markup", pango_markup) },
+            .Binding(b) => write_binding(mut w, b),
+            .Shutdown => return shutdown_frame(),
+            .Tick(tick) => {
+                w.field_bool("first", tick is .First)
+                w.field_str("payload", if tick is .Sent(payload) { payload } else { "" })
+            },
+            .Input { change, device } => { w.field_str("change", change.wire()); w.field("input", device) },
+            .BarStateUpdate { id, visible_by_modifier } => { w.field_str("id", id); w.field_bool("visible_by_modifier", visible_by_modifier) },
+            .BarConfigUpdate { .. } => (), // written as a bare bar object above
+        }
+        w.end_object()
+    }
+    EventFrame { kind: e.kind(), body: w.finish() }
+}
+
+pub struct EventFrame { kind: EventKind, body: str }
+priv fn shutdown_frame() -> EventFrame { .{ kind: .Shutdown, body: r#"{"change": "exit"}"# } }
+pub struct EventCapture {
+    pub interested: Subscriptions = .{}
+    priv decoration: Decoration = .{}
+    priv frames: Vec<EventFrame> = []
+    priv pending_bytes: [u64; 22] = [0; 22]
+}
+
+pub fn EventCapture.new() -> EventCapture { .{} }
+pub fn EventCapture.update_decoration(mut capture: EventCapture, a: bloodward.tree.Arranger) { capture.decoration = Decoration.from_arranger(a) }
+priv fn take_frames(mut capture: EventCapture) -> Vec<EventFrame> {
+    capture.pending_bytes = [0; 22]
+    std.mem.take(mut capture.frames)
+}
+
+/// Snapshot before the next tree mutation, without doing any JSON work for unsubscribed events.
+pub fn capture_event(mut t: bloodward.tree.Tree, e: Event) {
+    let kind = e.kind()
+    let n = kind.number().to_u64()
+    // Keep the frame that crosses the per-client limit. Any client subscribed to this
+    // kind will be disconnected by that point, so subsequent frames cannot be read.
+    if t.ipc_events.interested.contains(kind) && t.ipc_events.pending_bytes[n] <= MAX_QUEUED {
+        let frame = e.frame(t)
+        t.ipc_events.pending_bytes[n] += HEADER_LEN + frame.body.len()
+        t.ipc_events.frames.push(move frame)
+    }
+}
+
+pub fn capture_change(mut t: bloodward.tree.Tree, c: bloodward.tree.Change) {
+    if t.ipc_events.interested.bits == 0 { return }
+    let e: Event = match c {
+        .WorkspaceInit(k) => .Workspace { change: .Init, current: .Some(k) },
+        .WorkspaceEmpty(w) => .Workspace { change: .Empty, current: workspace_key(t, w.id) },
+        .WorkspaceFocus { old, new } => .Workspace { change: .Focus, old: if old is .Some(w) { workspace_key(t, w.id) } else { .None }, current: new },
+        .WorkspaceMove(k) => .Workspace { change: .Move, current: .Some(k) },
+        .WorkspaceRename(k) => .Workspace { change: .Rename, current: .Some(k) },
+        .WorkspaceUrgent(k) => .Workspace { change: .Urgent, current: .Some(k) },
+        .WindowFocus(k) => .Window { change: .Focus, container: k },
+        .WindowMove(k) => .Window { change: .Move, container: k },
+        .WindowFloating(k) => .Window { change: .Floating, container: k },
+        .WindowFullscreen(k) => .Window { change: .FullscreenMode, container: k },
+        .WindowMark(k) => .Window { change: .Mark, container: k },
+        .WindowUrgent(k) => .Window { change: .Urgent, container: k },
+        .WindowTitle(k) => .Window { change: .Title, container: k },
+        .UrgencyExpires { .. } => return,
+    }
+    capture_event(mut t, e)
+}
+
+priv fn workspace_key(t: bloodward.tree.Tree, id: u64) -> Option<std.SlotMap.Key<bloodward.tree.Workspace>> {
+    if t.node_by_id(id) is .Some(.Workspace(k)) { .Some(k) } else { .None }
+}
+
+priv fn close_fixture() -> (bloodward.tree.Tree, bloodward.tree.Arranger, std.SlotMap.Key<bloodward.tree.Workspace>, std.SlotMap.Key<bloodward.tree.Container>) fails { bloodward.tree.TreeError } {
+    let (t, a) = (bloodward.tree.Tree.new(), bloodward.tree.Arranger.new(25))
+    let o = t.add_output("HEADLESS-1", .{ width: 1280, height: 720 }, true)?
+    let ws = t.open_workspace(.Some(o), "1")?
+    let other = t.create_view(1, "other", "other")?
+    let closing = t.create_view(2, "closing", "closing")?
+    t.insert_tiling(ws, other, 0)?
+    t.insert_tiling(ws, closing, 1)?
+    t.set_focus(mut a, t.default_seat, .Container(closing))?
+    (move t, move a, ws, closing)
+}
+
+test "ipc close of a workspace-fullscreen view does not emit fullscreen_mode" {
+    let (t, a, ws, closing) = close_fixture()?
+    t.fullscreen_enable(mut a, .Container(closing), false)?
+    let .Accepted(windows) = parse_events(r#"["window"]"#) else { assert false; return }
+    t.ipc_events.interested = windows
+    t.destroy_container(mut a, closing)?
+    assert t.workspaces_map.get_view(ws) is .Some(w) && w.fullscreen is .None
+    let frames = take_frames(mut t.ipc_events)
+    assert frames.len() == 2
+    let close = std.json.Value.parse(frames[0].body)?
+    assert close.get("change")?.as_str() == .Some("close")
+    assert close.get("container")?.get("fullscreen_mode")?.as_i64() == .Some(1)
+    let focus = std.json.Value.parse(frames[1].body)?
+    assert focus.get("change")?.as_str() == .Some("focus")
+    assert focus.get("container")?.get("name")?.as_str() == .Some("other")
+}
+
+test "ipc close of a scratchpad view announces its removal after close" {
+    let (t, a, _, closing) = close_fixture()?
+    t.move_to_scratchpad(mut a, .Container(closing))?
+    let .Accepted(windows) = parse_events(r#"["window"]"#) else { assert false; return }
+    t.ipc_events.interested = windows
+    t.destroy_container(mut a, closing)?
+    let frames = take_frames(mut t.ipc_events)
+    assert frames.len() == 2
+    for (i, change, state) in [(0u64, "close", "fresh"), (1u64, "move", "none")] {
+        let event = std.json.Value.parse(frames[i].body)?
+        assert event.get("change")?.as_str() == .Some(change.clone())
+        assert event.get("container")?.get("name")?.as_str() == .Some("closing")
+        assert event.get("container")?.get("scratchpad_state")?.as_str() == .Some(state.clone())
+    }
+}

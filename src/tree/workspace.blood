@@ -135,10 +135,14 @@ pub fn Tree.open_workspace(mut t: Tree, out: Option<std.SlotMap.Key<Output>>, na
         for o in r.outputs { if o != "*" { wanted.push(o.clone()) } }
         break
     }
-    edit_ws(mut t, k) { mut w => w.layout = layout; w.prev_split_layout = .None; w.gaps_inner = inner; w.gaps_outer = outer; w.output_priority = wanted.clone() }
+    edit_ws(mut t, k) { mut w =>
+        // The workspace has no box until its first arrange (including in the init event).
+        w.rect = .{}
+        w.layout = layout; w.prev_split_layout = .None; w.gaps_inner = inner; w.gaps_outer = outer; w.output_priority = wanted.clone()
+    }
     add_priority(mut t, k, ok) // the output it starts on is the one it wants least
     sort_workspaces(mut t, ok)
-    t.changes.push(.WorkspaceInit(k))
+    t.note_change(move .WorkspaceInit(k))
     sync_active(mut t)
     k
 }
@@ -199,7 +203,7 @@ pub fn Tree.consider_destroy(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Wo
 /// ref: sway/tree/workspace.c:workspace_begin_destroy, sway/input/seat.c:handle_seat_node_destroy
 priv fn drop_workspace(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Workspace>) fails { TreeError } {
     let .Some(w) = t.workspaces_map.get_view(k) else { return }
-    t.changes.push(.WorkspaceEmpty(w.to_owned()))
+    t.note_change(move .WorkspaceEmpty(w.to_owned()))
     t.seat_remove_all_of(k)
     for s in t.seats_map.keys_view().to_vec() {
         if !(t.seats_map.get_view(s) is .Some(seat) && seat.workspace == .Some(k)) { continue }
@@ -257,7 +261,7 @@ pub fn Tree.rename_workspace(mut t: Tree, k: std.SlotMap.Key<Workspace>, name: s
     if named(t, name) is .Some(other) { if other == k { return } else { fail Refused.Invalid("Workspace already exists") } }
     edit_ws(mut t, k) { mut w => w.name = name.clone() }
     if output_of(t, .Workspace(k)) is .Some(o) { sort_workspaces(mut t, o) }
-    t.changes.push(.WorkspaceRename(k))
+    t.note_change(move .WorkspaceRename(k))
 }
 
 /// `move workspace to output NAME|DIRECTION|current`. The focus goes along.
@@ -294,7 +298,7 @@ pub fn Tree.workspace_to_output(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key
     if hides is .Some(h) { t.consider_destroy(mut a, h)? }
     sort_workspaces(mut t, to)
     sync_active(mut t)
-    t.changes.push(.WorkspaceMove(k))
+    t.note_change(move .WorkspaceMove(k))
 }
 /// The user chose `to` over `from`, so it wants `to` at least as much.
 /// ref: sway/tree/workspace.c:workspace_output_raise_priority
@@ -346,7 +350,7 @@ pub fn Tree.set_urgent(mut t: Tree, k: std.SlotMap.Key<Container>, on: bool) {
     let .Some(c) = t.containers_map.get_view(k) else { return }
     if c.view_id is .None || c.urgent == on || (on && t.seat_focus(t.default_seat) == .Some(.Container(k))) { return }
     edit(mut t, k) { mut c => c.urgent = on; c.urgent_timer = false }
-    t.changes.push(.WindowUrgent(k))
+    t.note_change(move .WindowUrgent(k))
     if ws_of(t, k) is .Some(ws) { t.detect_urgent(ws) }
 }
 /// ref: sway/tree/workspace.c:workspace_detect_urgent
@@ -354,7 +358,7 @@ pub fn Tree.detect_urgent(mut t: Tree, k: std.SlotMap.Key<Workspace>) {
     let .Some(w) = t.workspaces_map.get_view(k) else { return }
     let (was, now) = (w.urgent, false)
     for c in t.containers_map.values_view() { if c.urgent && !c.destroying && c.pending.workspace == .Some(k) { now = true } }
-    if was != now { edit_ws(mut t, k) { mut w => w.urgent = now }; t.changes.push(.WorkspaceUrgent(k)) }
+    if was != now { edit_ws(mut t, k) { mut w => w.urgent = now }; t.note_change(move .WorkspaceUrgent(k)) }
 }
 
 // ---- tests

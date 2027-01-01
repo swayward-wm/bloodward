@@ -53,6 +53,7 @@ priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayl
     let more = ipc_server.turn(mut session, mut poller, FD_IPC, ready)?
     while session.running {
         batch = drain(q, mut s, mut session, mut barrier, move batch)
+        ipc_server.publish_events(mut session, mut poller)?
         timers.set(SLOT_TRANSACTION, barrier.deadline())
         timers.set(SLOT_URGENCY, session.deadline())
         if timers.due_of(SLOT_FRAME) is .None && wayland.compositor.wants_frame(s) {

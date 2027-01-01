@@ -89,8 +89,14 @@ pub struct Tree {
     pub fullscreen_global: Option<std.SlotMap.Key<Container>>, pub default_seat: std.SlotMap.Key<Seat>,
     pub id_to_node: std.Map<u64, NodeRef>, pub mark_owner: std.Map<str, std.SlotMap.Key<Container>>,
     pub dirty_nodes: Vec<NodeRef>, pub policy: Policy = .{},
-    /// What IPC has to announce, in order. The command layer takes it after every command.
+    /// Ordered tree notifications, consumed by the session for urgency timers.
     pub changes: Vec<Change> = [],
+    pub ipc_events: bloodward.ipc.EventCapture = bloodward.ipc.EventCapture.new(),
+}
+
+pub fn Tree.note_change(mut t: Tree, move c: Change) {
+    bloodward.ipc.capture_change(mut t, c)
+    t.changes.push(move c)
 }
 
 priv fn vec_index_of<T: std.Eq>(v: Vec<T>, item: T) -> Option<u64> { try { .Some(v.index_of(item)?) } catch { std.NotFound {} => .None } }

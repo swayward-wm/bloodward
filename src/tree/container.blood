@@ -11,9 +11,13 @@ pub enum MoveTarget { Workspace(WorkspaceRef), Output(str), Mark(str) }
 /// ref: sway/tree/container.c:container_begin_destroy
 pub fn Tree.destroy_container(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) fails { TreeError } {
     let ws = ws_of(t, k)
-    // Its workspace must not count as covered while the focus looks for a new place.
-    if fullscreen_of(t, k) == .Workspace || floats(t, k) { t.set_fullscreen(k, .None)? }
+    if t.container_is_view(k) { bloodward.ipc.capture_event(mut t, .Window { change: .Close, container: k }) }
+    // Uncover the workspace for focus handoff without emitting a mode change for the dying view.
+    if fullscreen_of(t, k) == .Workspace {
+        if ws is .Some(wk) { edit_ws(mut t, wk) { mut w => if w.fullscreen == .Some(k) { w.fullscreen = .None } } }
+    } else if floats(t, k) { t.set_fullscreen(k, .None)? }
     drop_focus(mut t, mut a, k)?
+    if in_scratchpad(t, k) { scratchpad_remove(mut t, k) }
     t.begin_destroy_container(k)?
     a.forget(.Container(k))
     if ws is .Some(w) { t.detect_urgent(w) }
@@ -71,7 +75,7 @@ priv fn ws_node(ws: Option<std.SlotMap.Key<Workspace>>) -> Option<NodeRef> { ws.
 priv fn no_size(mut t: Tree, k: std.SlotMap.Key<Container>) {
     edit(mut t, k) { mut c => c.pending.geom.width = 0.0; c.pending.geom.height = 0.0; c.width_fraction = 0.0; c.height_fraction = 0.0 }
 }
-priv fn moved(mut t: Tree, k: std.SlotMap.Key<Container>) { if t.container_is_view(k) { t.changes.push(.WindowMove(k)) } }
+priv fn moved(mut t: Tree, k: std.SlotMap.Key<Container>) { if t.container_is_view(k) { t.note_change(move .WindowMove(k)) } }
 
 // ---- split and layout
 
@@ -93,7 +97,7 @@ pub fn Tree.split_node(mut t: Tree, mut a: Arranger, n: NodeRef, layout: Option<
                 fill_screen(mut t, mut a, wrap, mode)?
                 if mode != .None && had_focus { t.seat_set_raw_focus(t.default_seat, .Container(wrap))?; t.set_focus(mut a, t.default_seat, .Container(k))? }
                 else if !had_focus && wrap != k && t.seat_focus(t.default_seat) == .Some(.Container(k)) { t.seat_set_raw_focus(t.default_seat, .Container(wrap))? }
-            } else if wrap != k && mode != .None && !had_focus { focus_screen(mut t, mut a, wrap)? }
+            } else if wrap != k && mode != .None && !had_focus { focus_screen(mut t, mut a, wrap, fullscreen_of(t, wrap))? }
             arrange_all(mut t, mut a, [ws_node(ws_of(t, k))])
         },
         .Workspace(k) => { split_workspace(mut t, mut a, k, to)?; arrange_all(mut t, mut a, [.Some(n)]) },
@@ -598,21 +602,60 @@ pub fn Tree.mark(mut t: Tree, k: std.SlotMap.Key<Container>, mark: str, flags: M
     let had = t.container_by_mark(mark) == .Some(k)
     if !flags.add { t.unmark(.Some(k), .None)? }
     t.unmark(.None, .Some(mark.clone()))?
-    if !flags.toggle || !had { t.mark_add(k, mark)?; t.changes.push(.WindowMark(k)) }
+    if !flags.toggle || !had { t.mark_add(k, mark)?; t.note_change(move .WindowMark(k)) }
 }
 /// `unmark [MARK]`: one mark or all of them, from one container or from any.
 /// ref: sway/commands/unmark.c:cmd_unmark
 pub fn Tree.unmark(mut t: Tree, from: Option<std.SlotMap.Key<Container>>, mark: Option<str>) fails { TreeError } {
     if mark is .Some(m) {
-        if t.container_by_mark(m) is .Some(k) && (from ?? k) == k && t.mark_remove(k, m)? { t.changes.push(.WindowMark(k)) }
+        if t.container_by_mark(m) is .Some(k) && (from ?? k) == k && t.mark_remove(k, m)? { t.note_change(move .WindowMark(k)) }
         return
     }
-    let all: Vec<std.SlotMap.Key<Container>> = if from is .Some(k) { [k] } else { t.containers_map.keys_view().to_vec() }
+    let all: Vec<std.SlotMap.Key<Container>> = if from is .Some(k) { [k] } else { t.containers_in_tree_order() }
     for k in all {
         let .Some(c) = t.containers_map.get_view(k) else { continue }
         if c.destroying { continue }
         for m in c.marks.clone() { let _ = t.mark_remove(k, m)? }
-        t.changes.push(.WindowMark(k))
+        t.note_change(move .WindowMark(k))
+    }
+}
+
+/// Snapshot of the live tree in preorder, including hidden scratchpad and saved workspaces.
+// ref: sway/tree/root.c:root_for_each_container, sway/tree/workspace.c:workspace_for_each_container
+pub fn Tree.containers_in_tree_order(t: Tree) -> Vec<std.SlotMap.Key<Container>> {
+    let (keys, stack) = (Vec.new<std.SlotMap.Key<Container>>(), Vec.new<std.SlotMap.Key<Container>>())
+    for output in t.outputs { containers_on_output(t, output, mut keys, mut stack) }
+    for k in t.scratchpad {
+        if t.container_is_scratchpad_hidden(k) { containers_in_branch(t, k, mut keys, mut stack) }
+    }
+    containers_on_output(t, t.fallback_output, mut keys, mut stack)
+    keys
+}
+priv fn containers_on_output(t: Tree, output: std.SlotMap.Key<Output>, mut keys: Vec<std.SlotMap.Key<Container>>, mut stack: Vec<std.SlotMap.Key<Container>>) {
+    let .Some(o) = t.outputs_map.get_view(output) else { return }
+    for ws in o.workspaces {
+        let .Some(w) = t.workspaces_map.get_view(ws) else { continue }
+        if w.destroying { continue }
+        for k in w.tiling { containers_in_branch(t, k, mut keys, mut stack) }
+        for k in w.floating { containers_in_branch(t, k, mut keys, mut stack) }
+    }
+}
+/// Snapshot these branches in preorder, in the given order of roots.
+pub fn Tree.container_branches(t: Tree, roots: [std.SlotMap.Key<Container>]) -> Vec<std.SlotMap.Key<Container>> {
+    let (keys, stack) = (Vec.new<std.SlotMap.Key<Container>>(), Vec.new<std.SlotMap.Key<Container>>())
+    for k in roots { containers_in_branch(t, k, mut keys, mut stack) }
+    keys
+}
+
+priv fn containers_in_branch(t: Tree, root: std.SlotMap.Key<Container>, mut keys: Vec<std.SlotMap.Key<Container>>, mut stack: Vec<std.SlotMap.Key<Container>>) {
+    stack.push(root)
+    while !stack.is_empty() {
+        let .Some(k) = (try stack.pop()).ok() else { break }
+        let .Some(n) = t.containers_map.get_view(k) else { continue }
+        if n.destroying { continue }
+        keys.push(k)
+        let i = n.pending.children.len()
+        while i > 0 { i = i - 1; stack.push(n.pending.children[i]) }
     }
 }
 
@@ -648,7 +691,7 @@ pub fn Tree.set_border(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Containe
 /// ref: sway/commands/title_format.c:cmd_title_format, sway/tree/view.c:view_update_title
 pub fn Tree.set_title_format(mut t: Tree, k: std.SlotMap.Key<Container>, format: str) {
     edit(mut t, k) { mut c => c.title_format = .Some(format.clone()) }
-    if t.container_is_view(k) { t.changes.push(.WindowTitle(k)) }
+    if t.container_is_view(k) { t.note_change(move .WindowTitle(k)) }
 }
 /// The text of a title bar. A group is named after its layout and what it holds: `H[foot foot]`.
 /// ref: sway/tree/container.c:parse_title_format, container_build_representation

@@ -31,7 +31,7 @@ pub fn Tree.scratchpad_toggle(mut t: Tree, mut a: Arranger, target: Option<NodeR
         let .Container(at) = n else { fail Refused.Invalid("Container is not in scratchpad.") }
         let k = float_root(t, at)
         if !in_scratchpad(t, k) { fail Refused.Invalid("Container is not in scratchpad.") }
-        if here is .Some(_) && ws_of(t, k) == here { t.scratchpad_hide(mut a, k)? } else { t.scratchpad_show(mut a, k)?; t.changes.push(.WindowMove(k)) }
+        if here is .Some(_) && ws_of(t, k) == here { t.scratchpad_hide(mut a, k)? } else { t.scratchpad_show(mut a, k)?; t.note_change(move .WindowMove(k)) }
         return
     }
     let .Some(ws) = here else { return }
@@ -43,7 +43,7 @@ pub fn Tree.scratchpad_toggle(mut t: Tree, mut a: Arranger, target: Option<NodeR
     // scratchpad window has. So one of those comes here only when it is its turn.
     let k = t.scratchpad[0]
     t.scratchpad_show(mut a, k)?
-    t.changes.push(.WindowMove(k))
+    t.note_change(move .WindowMove(k))
 }
 
 // ---- membership
@@ -69,7 +69,7 @@ pub fn Tree.scratchpad_add(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Cont
     if parent is .Some(p) && t.is_live_container(p) { t.arrange_container(mut a, p); next = last_focus(t, t.default_seat, .Container(p)) }
     if next is .None { t.arrange_workspace(mut a, ws); next = last_focus(t, t.default_seat, .Workspace(ws)) }
     if next is .Some(n) { focus_instead(mut t, mut a, k, n)? }
-    t.changes.push(.WindowMove(k))
+    t.note_change(move .WindowMove(k))
 }
 /// Moves the focus to `n`, and off the hidden `k` in any case.
 priv fn focus_instead(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, n: NodeRef) fails { TreeError } {
@@ -83,7 +83,7 @@ priv fn enlist(mut t: Tree, k: std.SlotMap.Key<Container>) { edit(mut t, k) { mu
 /// ref: sway/tree/root.c:root_scratchpad_remove_container
 priv fn scratchpad_remove(mut t: Tree, k: std.SlotMap.Key<Container>) {
     edit(mut t, k) { mut c => c.scratchpad = false }
-    if vec_remove_item<std.SlotMap.Key<Container>>(mut t.scratchpad, k) { t.changes.push(.WindowMove(k)) }
+    if vec_remove_item<std.SlotMap.Key<Container>>(mut t.scratchpad, k) { t.note_change(move .WindowMove(k)) }
 }
 /// Call before another container replaces a scratchpad window: it leaves fullscreen, comes to the
 /// focused workspace as `scratchpad_show` does, and gives up its place in the queue.
@@ -101,7 +101,7 @@ priv fn hand_over(mut t: Tree, mut a: Arranger, to: std.SlotMap.Key<Container>, 
     let screen = screen_of(t, at)
     t.detach_container(to)?
     enlist(mut t, to)
-    t.changes.push(.WindowMove(to))
+    t.note_change(move .WindowMove(to))
     if home is .Some(h) {
         // Showing the old one may have ended its workspace. Sway then loses the window; here it stays.
         let ws = if t.workspaces_map.get_view(h) is .Some(w) && !w.destroying { h } else { at ?? h }
@@ -158,7 +158,7 @@ pub fn Tree.scratchpad_hide(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Con
     t.arrange_workspace(mut a, ws)
     if held && last_focus(t, seat, .Workspace(ws)) is .Some(n) { focus_instead(mut t, mut a, k, n)? }
     if vec_remove_item<std.SlotMap.Key<Container>>(mut t.scratchpad, k) { t.scratchpad.push(k) }
-    t.changes.push(.WindowMove(k))
+    t.note_change(move .WindowMove(k))
 }
 
 // ---- tests

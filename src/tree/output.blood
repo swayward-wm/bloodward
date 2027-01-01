@@ -71,7 +71,7 @@ pub fn Tree.output_enable(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Outpu
         // See oracle/sway-ipc/fixtures/output_toggle_reenable.tree.json.
         if t.policy.default_orientation == .None { edit_ws(mut t, ws) { mut w => w.layout = .Horiz } }
         for (s, was) in idle { refocus_from(mut t, mut a, s, was, .Workspace(ws))? }
-        t.changes.push(.WorkspaceInit(ws)) // Sway announces it again
+        t.note_change(move .WorkspaceInit(ws)) // Sway announces it again
     }
     sync_active(mut t)
 }
@@ -80,7 +80,7 @@ priv fn restore_workspaces(mut t: Tree, a: Arranger, k: std.SlotMap.Key<Output>)
     for other in t.outputs.clone() {
         if other == k { continue }
         for ws in workspaces_on(t, other) { if wanted_output(t, ws) == .Some(k) { bring(mut t, ws, k)? } }
-        if workspaces_on(t, other).is_empty() { let ws = t.open_workspace(.Some(other), t.next_name(other))?; t.changes.push(.WorkspaceInit(ws)) } // twice here too
+        if workspaces_on(t, other).is_empty() { let ws = t.open_workspace(.Some(other), t.next_name(other))?; t.note_change(move .WorkspaceInit(ws)) } // twice here too
     }
     for ws in workspaces_on(t, t.fallback_output) {
         bring(mut t, ws, k)?
@@ -92,7 +92,7 @@ priv fn restore_workspaces(mut t: Tree, a: Arranger, k: std.SlotMap.Key<Output>)
 priv fn bring(mut t: Tree, ws: std.SlotMap.Key<Workspace>, to: std.SlotMap.Key<Output>) fails { TreeError } {
     t.detach_workspace(ws)?
     add_to_output(mut t, ws, to)?
-    t.changes.push(.WorkspaceMove(ws))
+    t.note_change(move .WorkspaceMove(ws))
 }
 
 /// Switches an output off. Its workspaces go to the others, and so does the focus. Arrange the
@@ -123,7 +123,7 @@ priv fn output_evacuate(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Output>
         add_priority(mut t, ws, to)
         add_to_output(mut t, ws, to)?
         sort_workspaces(mut t, to)
-        t.changes.push(.WorkspaceMove(ws))
+        t.note_change(move .WorkspaceMove(ws))
         if shown is .Some(s) { t.consider_destroy(mut a, s)? }
     }
 }
@@ -132,7 +132,7 @@ priv fn evacuate_sticky(mut t: Tree, from: std.SlotMap.Key<Workspace>, to: std.S
     for f in floating_on(t, from) {
         t.add_floating(to, f)?
         place_in_middle(mut t, f)
-        t.changes.push(.WindowMove(f))
+        t.note_change(move .WindowMove(f))
     }
     t.detect_urgent(to)
 }

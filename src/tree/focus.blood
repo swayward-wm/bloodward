@@ -166,7 +166,8 @@ priv fn sync_active(mut t: Tree) {
 priv fn obstructing(t: Tree, k: std.SlotMap.Key<Container>) -> Option<std.SlotMap.Key<Container>> {
     if ws_of(t, k) is .Some(wk) && t.workspaces_map.get_view(wk) is .Some(w) && w.fullscreen is .Some(fs) {
         let at = Option.Some(k)
-        while at is .Some(x) { if fullscreen_of(t, x) != .None { break }; at = parent_con(t, x) }
+        // Global ownership is already set while the new owner takes focus.
+        while at is .Some(x) { if fullscreen_of(t, x) != .None || t.fullscreen_global == .Some(x) { break }; at = parent_con(t, x) }
         if at is .None { return .Some(fs) }
     }
     if t.fullscreen_global is .Some(fs) && fs != k && !t.has_ancestor(k, fs) { .Some(fs) } else { .None }
@@ -202,20 +203,20 @@ priv fn refocus_from(mut t: Tree, mut a: Arranger, seat: std.SlotMap.Key<Seat>, 
     while at is .Some(k) { at = parent_con(t, k); if at is .Some(p) { t.seat_set_raw_focus(seat, .Container(p))? } }
     if ws is .Some(w) { t.seat_set_raw_focus(seat, .Workspace(w))? }
     t.seat_set_raw_focus(seat, n)?
+    sync_active(mut t) // IPC describes visibility using the new focus order.
     if was != ws {
         let old: Option<Workspace> = if was is .Some(k) && t.workspaces_map.get_view(k) is .Some(w) { .Some(w.to_owned()) } else { .None }
         if old is .Some(w) { let _ = try_upd<Seat>(mut t.seats_map, seat) { mut s => s.prev_workspace_name = .Some(w.name.clone()) } }
-        t.changes.push(.WorkspaceFocus { old: move old, new: ws })
+        t.note_change(move .WorkspaceFocus { old: move old, new: ws })
     }
     let _ = try_upd<Seat>(mut t.seats_map, seat) { mut s => s.workspace = ws }
-    sync_active(mut t)
-    if con is .Some(k) && t.container_is_view(k) { t.changes.push(.WindowFocus(k)) }
+    if con is .Some(k) && t.container_is_view(k) { t.note_change(move .WindowFocus(k)) }
     if ws is .Some(to) && hides is .Some(from) && from != to {
         let floating = if t.workspaces_map.get_view(from) is .Some(w) { w.floating.clone() } else { [] }
         for f in floating { if t.containers_map.get_view(f) is .Some(c) && c.is_sticky { t.add_floating(to, f)? } }
     }
     if con is .Some(k) && t.containers_map.get_view(k) is .Some(c) && c.urgent && !c.urgent_timer {
-        if hides is .Some(_) && hides != ws && t.policy.urgent_timeout > 0 { edit(mut t, k) { mut c => c.urgent_timer = true }; t.changes.push(.UrgencyExpires { window: k, timeout: t.policy.urgent_timeout }) } else { t.set_urgent(k, false) }
+        if hides is .Some(_) && hides != ws && t.policy.urgent_timeout > 0 { edit(mut t, k) { mut c => c.urgent_timer = true }; t.note_change(move .UrgencyExpires { window: k, timeout: t.policy.urgent_timeout }) } else { t.set_urgent(k, false) }
     }
     if hides is .Some(h) { t.consider_destroy(mut a, h)? }
     if a.smart_gaps != .Off && ws is .Some(k) { t.arrange_workspace(mut a, k) }

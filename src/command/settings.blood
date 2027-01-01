@@ -425,10 +425,14 @@ priv fn bar_keyword(word: str) -> bool {
         _ => false,
     }
 }
+priv fn explicit_bar_id(a: [str]) -> Option<str> {
+    if a.len() >= 2 && std.text.ascii_lower_str(a[0]) != "id" && bar_keyword(std.text.ascii_lower_str(a[1])) { .Some(a[0].clone()) } else { .None }
+}
+
 priv fn SessionConfig.bar_command(mut c: SessionConfig, a: [str], mut current: Option<u64>, reading: bool) -> CommandResult {
     let key = std.text.ascii_lower_str(a[0])
     let second = std.text.ascii_lower_str(a[1])
-    if !reading && key != "id" && bar_keyword(second) {
+    if !reading && explicit_bar_id(a).is_some() {
         if one_of(second, "id swaybar_command") { return invalid("Can only be used in the config file") }
         if one_of(second, "mode hidden_state") && a.len() == 3 && std.text.ascii_lower_str(a[2]) == "toggle" {
             let idx = c.bars.len()
@@ -462,7 +466,7 @@ priv fn set_bar_state(mut bar: BarConfig, key: str, value: str) -> bool {
 priv fn SessionConfig.bar(mut c: SessionConfig, a: [str], mut current: Option<u64>) -> bool {
     if a.len() < 2 { return false }
     let (first, second) = (std.text.ascii_lower_str(a[0]), std.text.ascii_lower_str(a[1]))
-    let explicit = first != "id" && bar_keyword(second)
+    let explicit = explicit_bar_id(a).is_some()
     let (i, key) = if explicit { (1u64, second) } else { (0u64, first) }
     if a.len() <= i + 1 || !bar_keyword(key) { return false }
     let value = if key == "colors" {
