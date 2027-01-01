@@ -1,14 +1,109 @@
 namespace bloodward.wayland.data_device
 
-@derive(Copy)
-pub struct State {}
-pub fn State.new() -> State { State {} }
+// Selections and drags need the serial of an input event. Headless sends none, so every
+// set_selection and start_drag is stale: checked for protocol errors, then dropped.
+// A dropped drag cancels its source, as Sway does.
+// No wl_data_offer is ever created.
+// ref: wlroots/types/data_device/wlr_data_device.c:wlr_seat_request_set_selection
+// ref: sway/sway/input/seat.c:handle_request_start_drag
 
-pub fn advertise() needs { bloodward.wl.Shim } {}
-pub fn on_manager(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlDataDeviceManager, move req: bloodward.wl.WlDataDeviceManagerRequest) needs { bloodward.wl.Shim } {}
-pub fn on_device(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlDataDevice, move req: bloodward.wl.WlDataDeviceRequest) needs { bloodward.wl.Shim } {}
-pub fn on_source(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlDataSource, move req: bloodward.wl.WlDataSourceRequest) needs { bloodward.wl.Shim } {}
+/// What a wl_data_source has done so far. `used` means given to set_selection.
+/// `cancelled` means given to start_drag: the source is inert and its requests are ignored.
+@derive(Copy)
+struct Source { has_actions: bool = false, used: bool = false, cancelled: bool = false }
+
+pub struct State {
+    /// Sources that differ from a new one.
+    sources: Map<u64, Source>
+}
+pub fn State.new() -> State { State { sources: Map.new<u64, Source>() } }
+
+pub fn advertise() needs { bloodward.wl.Shim } { let _ = bloodward.wl.Shim.global(bloodward.wl.WL_DATA_DEVICE_MANAGER, 3, 0) }
+
+/// The shim has already created the new source or device, and neither starts with an event.
+pub fn on_manager(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlDataDeviceManager, move req: bloodward.wl.WlDataDeviceManagerRequest) needs { bloodward.wl.Shim } {
+    if req is .Release { bloodward.wl.Shim.destroy(me.raw) }
+}
+
+/// Marks a source as the selection. False if it is a drag source.
+priv fn State.select(mut d: State, source: Option<bloodward.wl.WlDataSource>) -> bool {
+    let .Some(src) = source else { return true }
+    let now = d.sources.get(src.raw) ?? Source {}
+    if now.cancelled { return true }
+    if now.has_actions { return false }
+    let _ = d.sources.insert(src.raw, Source { used: true, ..now })
+    true
+}
+
+/// Makes a source inert. False if it already was, so the client hears `cancelled` once.
+/// ref: wlroots/types/data_device/wlr_data_source.c:client_data_source_destroy
+priv fn State.cancel(mut d: State, source: u64) -> bool {
+    let now = d.sources.get(source) ?? Source {}
+    let _ = d.sources.insert(source, Source { cancelled: true, ..now })
+    !now.cancelled
+}
+
+/// False if `actions` has unknown bits, was already set, or comes after the source was used.
+/// ref: wlroots/types/data_device/wlr_data_source.c:data_source_set_actions
+priv fn State.set_actions(mut d: State, source: u64, actions: u32) -> bool {
+    let now = d.sources.get(source) ?? Source {}
+    if now.cancelled { return true }
+    let all = bloodward.wl.WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY | bloodward.wl.WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE | bloodward.wl.WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK
+    if now.has_actions || now.used || actions & ~all != 0 { return false }
+    let _ = d.sources.insert(source, Source { has_actions: true, ..now })
+    true
+}
+
+pub fn on_device(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlDataDevice, move req: bloodward.wl.WlDataDeviceRequest) needs { bloodward.wl.Shim } {
+    match req {
+        .StartDrag { source, .. } => {
+            if source is .Some(src) && s.data.cancel(src.raw) { src.send_cancelled() }
+        }
+        .SetSelection { source, .. } => {
+            if !s.data.select(source) && source is .Some(src) {
+                bloodward.wayland.reject(mut s, client, src.raw, bloodward.wl.WL_DATA_SOURCE_ERROR_INVALID_SOURCE, c"cannot set drag-and-drop source as selection")
+            }
+        }
+        .Release => bloodward.wl.Shim.destroy(me.raw),
+    }
+}
+
+pub fn on_source(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlDataSource, move req: bloodward.wl.WlDataSourceRequest) needs { bloodward.wl.Shim } {
+    match req {
+        .Offer { .. } => {}
+        .Destroy => bloodward.wl.Shim.destroy(me.raw),
+        .SetActions { dnd_actions } => {
+            if !s.data.set_actions(me.raw, dnd_actions) {
+                bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_DATA_SOURCE_ERROR_INVALID_ACTION_MASK, c"invalid set_actions")
+            }
+        }
+    }
+}
+
 pub fn on_offer(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlDataOffer, move req: bloodward.wl.WlDataOfferRequest) needs { bloodward.wl.Shim, std.os.Libc } {
     if req is .Receive { fd, .. } { std.os.close_quiet(std.os.from_raw(fd)) }
+    if req is .Destroy { bloodward.wl.Shim.destroy(me.raw) }
 }
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
+    if iface == bloodward.wl.WL_DATA_SOURCE { let _ = s.data.sources.remove(raw) }
+}
+
+test "a data source is for a drag or a selection, not both" {
+    let d = State.new()
+    assert d.set_actions(1, 3)
+    assert !d.set_actions(1, 3)
+    assert !d.select(.Some(.{ raw: 1 }))
+    assert d.select(.Some(.{ raw: 2 }))
+    assert !d.set_actions(2, 1)
+    assert !d.set_actions(3, 8)
+    assert d.select(.None)
+}
+test "a rejected drag cancels its source once and makes it inert" {
+    let d = State.new()
+    assert d.set_actions(1, 3)
+    assert d.cancel(1)
+    assert !d.cancel(1)
+    assert d.set_actions(1, 8)
+    assert d.select(.Some(.{ raw: 1 }))
+}

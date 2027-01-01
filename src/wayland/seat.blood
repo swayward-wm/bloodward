@@ -1,14 +1,61 @@
 namespace bloodward.wayland.seat
 
 @derive(Copy)
-pub struct State {}
-pub fn State.new() -> State { State {} }
+pub struct State {
+    /// Lives as long as the process, because any later client may ask for a keyboard.
+    /// `.None` if libxkbcommon failed; the seat then has no keyboard.
+    keymap: Option<bloodward.wayland.xkb.Keymap>
+}
+pub fn State.new() -> State { State { keymap: .None } }
 
-/// Also the place to build the keymap memfd, once, for every client.
-pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.os.Libc } {}
-pub fn bind(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlSeat) needs { bloodward.wl.Shim } {}
-pub fn on_seat(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlSeat, move req: bloodward.wl.WlSeatRequest) needs { bloodward.wl.Shim } {}
-pub fn on_pointer(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlPointer, move req: bloodward.wl.WlPointerRequest) needs { bloodward.wl.Shim } {}
-pub fn on_keyboard(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlKeyboard, move req: bloodward.wl.WlKeyboardRequest) needs { bloodward.wl.Shim } {}
-pub fn on_touch(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlTouch, move req: bloodward.wl.WlTouchRequest) needs { bloodward.wl.Shim } {}
+/// Builds the keymap once, for every client.
+pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.os.Libc } {
+    s.seat.keymap = bloodward.wayland.xkb.default_keymap()
+    if s.seat.keymap is .None { std.os.write_stderr(std.bytes.of_str("bloodward: no default keymap; the seat has no keyboard\n")) }
+    let _ = bloodward.wl.Shim.global(bloodward.wl.WL_SEAT, 8, 0)
+}
+
+priv fn capabilities(s: State) -> u32 {
+    bloodward.wl.WL_SEAT_CAPABILITY_POINTER | if s.keymap is .Some(_) { bloodward.wl.WL_SEAT_CAPABILITY_KEYBOARD } else { 0 }
+}
+
+/// ref: wlroots/types/seat/wlr_seat.c:seat_handle_bind
+pub fn bind(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlSeat) needs { bloodward.wl.Shim } {
+    me.send_name("seat0")
+    me.send_capabilities(capabilities(s.seat))
+}
+
+/// Asking for a device the seat never had is an error.
+/// ref: wlroots/types/seat/wlr_seat.c:seat_handle_get_touch
+pub fn on_seat(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlSeat, move req: bloodward.wl.WlSeatRequest) needs { bloodward.wl.Shim } {
+    let missing = bloodward.wl.WL_SEAT_ERROR_MISSING_CAPABILITY
+    match req {
+        .GetPointer { .. } => {}
+        .GetKeyboard { id } => {
+            if s.seat.keymap is .Some(k) {
+                // ref: wlroots/types/seat/wlr_seat_keyboard.c:seat_client_create_keyboard
+                id.send_keymap(bloodward.wl.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, k.fd, k.size)
+                id.send_repeat_info(25, 600) // ref: sway/sway/input/keyboard.c:sway_keyboard_configure
+            } else { bloodward.wayland.reject(mut s, client, me.raw, missing, c"seat has no keyboard") }
+        }
+        .GetTouch { .. } => bloodward.wayland.reject(mut s, client, me.raw, missing, c"seat has no touch device"),
+        .Release => bloodward.wl.Shim.destroy(me.raw),
+    }
+}
+
+/// Nothing draws a cursor yet, so `set_cursor` is accepted and ignored.
+pub fn on_pointer(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlPointer, move req: bloodward.wl.WlPointerRequest) needs { bloodward.wl.Shim } {
+    if req is .Release { bloodward.wl.Shim.destroy(me.raw) }
+}
+pub fn on_keyboard(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlKeyboard, move req: bloodward.wl.WlKeyboardRequest) needs { bloodward.wl.Shim } {
+    match req { .Release => bloodward.wl.Shim.destroy(me.raw) }
+}
+pub fn on_touch(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlTouch, move req: bloodward.wl.WlTouchRequest) needs { bloodward.wl.Shim } {
+    match req { .Release => bloodward.wl.Shim.destroy(me.raw) }
+}
 pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+
+test "seat capabilities follow the keymap" {
+    assert capabilities(State.new()) == 1
+    assert capabilities(State { keymap: .Some(.{ fd: 9, size: 1 }) }) == 3
+}

@@ -1,4 +1,51 @@
 namespace bloodward.backend.headless
 
-/// `count` is the raw WLR_HEADLESS_OUTPUTS value.
-pub fn advertise(mut s: bloodward.wayland.State, count: Option<str>) needs { bloodward.wl.Shim } {}
+/// How many outputs to create. `raw` is WLR_HEADLESS_OUTPUTS: unset or not a whole number
+/// means 1. Empty means 0, because strtol reads it as 0 with nothing left over. Like strtol,
+/// leading whitespace is skipped; whitespace alone is not a number.
+/// ref: wlroots/backend/backend.c:parse_outputs_env
+priv fn parse_count(raw: Option<str>) -> u64 {
+    let .Some(text) = raw else { return 1 }
+    if text.is_empty() { return 0 }
+    let bytes: [u8] = text
+    let start = text.len - std.bytes.trim_ascii_start(bytes).len()
+    let n = std.num.parse_i32(text[start..text.len]) ?? -1
+    if n < 0 { 1 } else { n.to_u64() }
+}
+
+/// ref: wlroots/backend/headless/output.c:wlr_headless_add_output
+priv fn describe(number: u64) -> bloodward.wayland.output.Output {
+    .{
+        number, name: "HEADLESS-$number", description: "Headless output $number"
+        width: 1280, height: 720, refresh_mhz: 60_000, scale: 1
+    }
+}
+
+/// Creates the outputs, last one first. wlroots prepends each output to its list and announces
+/// from the head, so Sway sees HEADLESS-N first and gives it workspace 1.
+/// ref: wlroots/backend/headless/backend.c:backend_start
+pub fn advertise(mut s: bloodward.wayland.State, count: Option<str>) needs { bloodward.wl.Shim } {
+    let n = parse_count(count)
+    for i in 0..n { bloodward.wayland.output.advertise(mut s, describe(n - i)) }
+}
+
+test "WLR_HEADLESS_OUTPUTS unset, 0, 3 and x" {
+    assert parse_count(.None) == 1
+    assert parse_count(.Some("0")) == 0
+    assert parse_count(.Some("3")) == 3
+    assert parse_count(.Some("x")) == 1
+}
+test "WLR_HEADLESS_OUTPUTS edge cases follow strtol" {
+    assert parse_count(.Some("")) == 0
+    assert parse_count(.Some("3x")) == 1
+    assert parse_count(.Some("-2")) == 1
+    assert parse_count(.Some(" 3")) == 3
+    assert parse_count(.Some("\t\n\u{b}\u{c}\r 3")) == 3
+    assert parse_count(.Some("3 ")) == 1
+    assert parse_count(.Some(" ")) == 1
+}
+test "headless output identity" {
+    let o = describe(3)
+    assert o.number == 3 && o.name == "HEADLESS-3" && o.description == "Headless output 3"
+    assert o.width == 1280 && o.height == 720 && o.refresh_mhz == 60_000
+}

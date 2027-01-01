@@ -2,4 +2,58 @@ namespace bloodward.wayland.xkb
 
 pub extern service Xkb {
     fn context_new(flags: i32) -> Option<std.ffi.Ptr<u8>> = "xkb_context_new"
+    fn context_unref(c: std.ffi.Ptr<u8>) = "xkb_context_unref"
+    fn keymap_from_names(c: std.ffi.Ptr<u8>, names: Option<std.ffi.Ptr<u8>>, flags: i32) -> Option<std.ffi.Ptr<u8>> = "xkb_keymap_new_from_names"
+    fn keymap_unref(k: std.ffi.Ptr<u8>) = "xkb_keymap_unref"
+    fn keymap_string(k: std.ffi.Ptr<u8>, format: i32) -> Option<std.ffi.CStr> = "xkb_keymap_get_as_string"
+    fn free(p: u64) = "free"
+    fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "memfd_create"
+}
+
+const TEXT_V1: i32 = 1
+const MFD_CLOEXEC_ALLOW_SEALING: u32 = 3
+const F_ADD_SEALS: i32 = 1033
+const F_SEAL_ALL: i32 = 15
+
+/// A sealed memfd with the keymap text and its NUL; `size` counts the NUL. Every client gets a
+/// duplicate of this one fd, and the seals stop any of them changing it for the others.
+/// ref: wlroots/types/wlr_keyboard.c:wlr_keyboard_set_keymap
+@derive(Copy)
+pub struct Keymap { pub fd: i32, pub size: u32 }
+
+priv fn sealed_memfd(data: [u8]) -> i32 needs { Xkb, std.os.Libc } fails { std.os.Errno } {
+    let raw = Xkb.memfd_create(c"bloodward-keymap", MFD_CLOEXEC_ALLOW_SEALING)?
+    errdefer std.os.close_quiet(std.os.from_raw(raw))
+    std.os.write_raw_all(raw, data)?
+    let _ = std.os.Libc.fcntl(raw, F_ADD_SEALS, F_SEAL_ALL)?
+    raw
+}
+
+/// Builds the default keymap, which libxkbcommon takes from XKB_DEFAULT_*. The caller owns the fd.
+pub fn default_keymap() -> Option<Keymap> needs { Xkb, std.os.Libc } {
+    let .Some(ctx) = Xkb.context_new(0) else { return .None }
+    defer Xkb.context_unref(ctx)
+    let .Some(map) = Xkb.keymap_from_names(ctx, .None, 0) else { return .None }
+    defer Xkb.keymap_unref(map)
+    let .Some(text) = Xkb.keymap_string(map, TEXT_V1) else { return .None }
+    defer Xkb.free(text.as_ptr())
+    let data = std.bytes.Bytes.new()
+    data.push_str(text.to_str() ?? "")
+    if data.is_empty() { return .None }
+    data.push_byte(0)
+    let fd = sealed_memfd(data.view_of()) ?? -1
+    if fd < 0 { .None } else { .Some(Keymap { fd, size: data.len().to_u32() }) }
+}
+
+test "keymap memfd holds NUL-terminated text and is sealed" {
+    provide { Xkb, std.os.Libc } {
+        let .Some(k) = default_keymap() else { assert false; return }
+        defer std.os.close_quiet(std.os.from_raw(k.fd))
+        let got: Vec<u8> = Vec.filled(k.size.to_u64() + 1, 1)
+        assert std.os.Libc.pread(k.fd, mut got, 0)? == k.size.to_i64()
+        assert std.text.from_utf8_slice(got[0..10])? == "xkb_keymap"
+        assert got[k.size.to_u64() - 2] != 0 && got[k.size.to_u64() - 1] == 0
+        let write = try std.os.Libc.write(k.fd, [0u8])
+        assert write.is_err()
+    }
 }

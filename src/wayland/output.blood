@@ -1,9 +1,41 @@
 namespace bloodward.wayland.output
 
-@derive(Copy)
-pub struct State {}
-pub fn State.new() -> State { State {} }
+pub struct Output {
+    /// Also the token of its global, so a bind can find it again.
+    pub number: u64
+    pub name: str
+    pub description: str
+    pub width: i32
+    pub height: i32
+    pub refresh_mhz: i32
+    pub scale: i32
+}
 
-pub fn bind(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlOutput, token: u64) needs { bloodward.wl.Shim } {}
-pub fn on_output(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlOutput, move req: bloodward.wl.WlOutputRequest) needs { bloodward.wl.Shim } {}
+pub struct State {
+    /// In the order they were announced.
+    list: Vec<Output>
+}
+pub fn State.new() -> State { State { list: [] } }
+
+pub fn advertise(mut s: bloodward.wayland.State, move o: Output) needs { bloodward.wl.Shim } {
+    let _ = bloodward.wl.Shim.global(bloodward.wl.WL_OUTPUT, 4, o.number)
+    s.outputs.list.push(move o)
+}
+
+/// ref: wlroots/types/output/output.c:output_bind
+pub fn bind(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlOutput, token: u64) needs { bloodward.wl.Shim } {
+    for o in s.outputs.list {
+        if o.number != token { continue }
+        me.send_geometry(0, 0, 0, 0, bloodward.wl.WL_OUTPUT_SUBPIXEL_UNKNOWN.to_i32(), "Unknown", "Unknown", bloodward.wl.WL_OUTPUT_TRANSFORM_NORMAL.to_i32())
+        me.send_mode(bloodward.wl.WL_OUTPUT_MODE_CURRENT, o.width, o.height, o.refresh_mhz)
+        me.send_scale(o.scale)
+        me.send_name(o.name)
+        me.send_description(o.description)
+        me.send_done()
+    }
+}
+
+pub fn on_output(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlOutput, move req: bloodward.wl.WlOutputRequest) needs { bloodward.wl.Shim } {
+    match req { .Release => bloodward.wl.Shim.destroy(me.raw) }
+}
 pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
