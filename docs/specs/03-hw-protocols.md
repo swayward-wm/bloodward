@@ -216,7 +216,7 @@ XML paths use `$WP` = `$(pkg-config --variable=pkgdatadir wayland-protocols)` (c
 4. **`wlr-screencopy-unstable-v1`:**
    - `copy_with_damage` must wait until the target output actually has non-empty damage (or a new frame) before copying, accumulating per-client damage across frames since the client's previous capture.
    - Support both `wl_shm` (`glReadPixels` into mapped SHM buffer) and `linux_dmabuf` (`glCopyTexImage2D` + textured quad drawn into an FBO bound to the client DMA-BUF `EGLImage`, per `owl/src/render.c:1165` — do not use `glBlitFramebuffer`, which is not core GLES2) so both `grim` and `xdg-desktop-portal-wlr` work.
-   - If session is locked (`ext-session-lock-v1`), either send `failed` or copy only the lock screen—never leak unlocked desktop pixels.
+   - If session is locked (`ext-session-lock-v1`), either send `failed` or copy only the lock screen—never leak unlocked desktop pixels. [PLAN](../PLAN.md) §3.4 picks `failed`, checked again at copy time so a waiting `copy_with_damage` fails too.
    // ref: wlroots/types/wlr_screencopy_v1.c:screencopy_damage_accumulate
    // ref: owl/src/render.c:screencopy_copy_shm
    // ref: owl/src/render.c:screencopy_copy_dmabuf
@@ -225,6 +225,7 @@ XML paths use `$WP` = `$(pkg-config --variable=pkgdatadir wayland-protocols)` (c
    - If a lock is already active when another client calls `lock`, immediately send `finished` to the second client.
    - **Crash safety:** If the locking client dies *without* calling `unlock_and_destroy`, the session MUST remain locked (solid **red** `#FF0000` fallback screen per `sway/lock.c:249`, input blocked) until a new lock client connects and unlocks cleanly—never silently unlock on client crash!
    - Lock surfaces receive `configure(width, height)` matching the output's logical size; client must `ack_configure` and commit a buffer matching `(width, height)` (protocol error otherwise). Send `locked` only after the compositor has blanked/locked all outputs.
+   - **Shared state:** rendering, input, screencopy and this module read one `LockGate` (`src/wayland/lock_gate.blood`, from `p3-ffi-hw`). Only this module changes its phase, and it does so first when it accepts a `lock`, so no normal frame, input or capture is admitted after that point. PLAN §3.4 lists each unit's part.
    // ref: wlroots/types/wlr_session_lock_v1.c:lock_surface_role_commit
    // ref: wlroots/types/wlr_session_lock_v1.c:lock_surface_handle_ack_configure
 
@@ -283,11 +284,15 @@ Modern `Xwayland` pairs X11 windows with `wl_surface`s via **`xwayland-shell-v1`
   - On X11 `ClientMessage(WL_SURFACE_ID)`: look up `wl_client_get_object(xwayland_client, data32[0])`. If the `wl_surface` already exists, pair immediately; otherwise insert `(data32[0] -> xwindow_id)` into `pending_by_wl_id`.
   - On `wl_compositor.create_surface` for `xwayland_client`: check `pending_by_wl_id.remove(wl_resource_get_id(surface_res))`; if it hits, pair immediately.
 - **Stale entry cleanup:**
-  - On X11 `XCB_DESTROY_NOTIFY` for an unpaired window, remove any pending entry for that window from `pending_by_serial` and `pending_by_wl_id`.
-  - On `wl_surface` or `xwayland_surface_v1` destroy before pairing, remove its entry from `surfaces_by_serial`.
-- **Late-buffer check on pair:** Immediately after pairing `(xwindow, surface)`, if `surface.has_buffer` is already true (case #2), **map the view immediately** without waiting for a second Wayland commit—otherwise fast-starting X11 windows (especially in the i3 test suite!) hang invisibly forever.
+  - On X11 `XCB_UNMAP_NOTIFY` **and** `XCB_DESTROY_NOTIFY`, dissociate the window: drop its surface association if it has one, and remove any pending entry for it from `pending_by_serial` and `pending_by_wl_id`, even if it never paired. A remap sends a new pairing message; a stale entry could otherwise claim a later surface.
+  - On `wl_surface` destroy, paired or not, remove its entry from `surfaces_by_serial`, and if it has an X11 association, unmap the view and clear the association on **both** sides. The X11 window survives and may pair with a new surface later.
+  - On `xwayland_surface_v1` destroy while the `wl_surface` lives, remove a still-unpaired entry from `surfaces_by_serial`. Leave an existing association alone: the protocol says it is unaffected.
+- **Map rule:** A view maps when three things hold: it is paired, `surface.has_buffer` is true, and the X11 window is **map-eligible**. A window becomes map-eligible when the XWM grants its `XCB_MAP_REQUEST`, or on `XCB_MAP_NOTIFY` if it is override-redirect, and stops being so on `XCB_UNMAP_NOTIFY` or `XCB_DESTROY_NOTIFY`. Check the rule after every event that can make one of the three true; a buffered surface alone never maps a window.
+- **Late-buffer check on pair:** So immediately after pairing `(xwindow, surface)`, if the surface already has a buffer (case #2) and the window is map-eligible, **map the view immediately** without waiting for a second Wayland commit—otherwise fast-starting X11 windows (especially in the i3 test suite!) hang invisibly forever.
 // ref: wlroots/xwayland/xwm.c:xwm_handle_surface_serial_message
 // ref: wlroots/xwayland/xwm.c:xwayland_surface_associate
+// ref: wlroots/xwayland/xwm.c:xwayland_surface_dissociate
+// ref: wlroots/xwayland/xwm.c:xwm_handle_unmap_notify
 // ref: wlroots/xwayland/shell.c:xwl_surface_handle_set_serial
 
 ### 3.3 X11 Window Identity, IPC Parity & i3 Test Suite Unlock
@@ -328,7 +333,7 @@ To pass Sway's criteria engine and unlock the 242-file i3 X11 test suite, `src/x
 
 ## 4. Hard Verification Gates (LOC, Binary, RSS, CPU, Profile & Bench)
 
-Every Phase 3 and Phase 4 milestone MUST pass all six gates below before landing. All Blood commands are verified against `blood 0.0.30`.
+Every Phase 3 and Phase 4 milestone MUST pass all six gates below before landing. Gate 6 covers the benchmarks that have landed by then; its table says which. All Blood commands are verified against `blood 0.0.30`.
 
 ### Gate 1 — LOC Ceiling (Hard Fail)
 
@@ -345,12 +350,13 @@ Every Phase 3 and Phase 4 milestone MUST pass all six gates below before landing
 Build both speed-optimized and size-optimized release binaries inside `nix develop`:
 
 ```bash
-blood build src/main.blood --opt 3 --lto thin -o target/bloodward-o3
-blood build src/main.blood --opt s --lto thin -o target/bloodward-os
-strip -o target/bloodward-o3.stripped target/bloodward-o3
-strip -o target/bloodward-os.stripped target/bloodward-os
-stat -c '%n: %s bytes' target/bloodward-o3.stripped target/bloodward-os.stripped
-size target/bloodward-o3.stripped target/bloodward-os.stripped
+mkdir -p build
+blood build bloodward.main --opt 3 --lto thin -o build/bloodward-o3
+blood build bloodward.main --opt s --lto thin -o build/bloodward-os
+strip -o build/bloodward-o3.stripped build/bloodward-o3
+strip -o build/bloodward-os.stripped build/bloodward-os
+stat -c '%n: %s bytes' build/bloodward-o3.stripped build/bloodward-os.stripped
+size build/bloodward-o3.stripped build/bloodward-os.stripped
 ```
 
 - **Targets:**
@@ -373,52 +379,90 @@ Measure resident memory via `/proc/$PID/smaps_rollup` (`Private_Dirty`, `Pss`) a
 ### Gate 4 — CPU & Zero Idle Wakeups
 
 - **Idle wakeup budget:** **`0` wakeups/sec** when idle (no clients animating, no pending frame callbacks, no repeat/idle-notify timer due).
-  - Verify over a 10-second idle window by launching `bloodward` directly under `strace` (do **not** use `strace -p "$PID"`, which fails with `EPERM` under Linux `kernel.yama.ptrace_scope = 1`; note `strace` is an optional dev tool not yet in `flake.nix`):
+  - Measure a 10-second window **after a settle point**, launching `bloodward` under `strace -ttt`. Do **not** use `strace -p "$PID"` (it fails with `EPERM` under Linux `kernel.yama.ptrace_scope = 1`) or `strace -c` (its totals include startup calls). `p0-build` adds `strace` to `flake.nix`. Run from the repository root with `bash`, after the Gate 2 build:
     ```bash
-    # Expect epoll_wait / ppoll blocked for full 10s with 0 timer expirations
-    timeout 10 strace -c -e trace=epoll_wait,epoll_pwait,ppoll,poll ./target/bloodward-o3 --headless
+    set -u
+    fail() { echo "idle gate: $*" >&2; exit 1; }
+    bin=./build/bloodward-o3
+    [ -x "$bin" ] || fail "$bin is missing"
+    d=$(mktemp -d); tracer=
+    trap '[ -z "$tracer" ] || pkill -KILL -P "$tracer"; rm -rf "$d"' EXIT
+    : > "$d/config"
+    XDG_RUNTIME_DIR="$d" SWAYSOCK="$d/ipc" WLR_BACKENDS=headless \
+      strace -f -ttt -T -o "$d/trace" -e trace=epoll_wait,epoll_pwait,epoll_pwait2,ppoll,poll \
+      "$bin" -c "$d/config" & tracer=$!
+
+    for _ in $(seq 100); do [ -S "$d/ipc" ] && break; sleep 0.1; done
+    [ -S "$d/ipc" ] || fail "SWAYSOCK did not appear within 10 s"
+    pid=$(pgrep -o -P "$tracer") || fail "the compositor exited at startup"
+    ticks() { awk '{ print $14 + $15 }' "/proc/$pid/stat"; }   # user + system, 10 ms each
+
+    sleep 3                                                    # settle
+    c0=$(ticks) || fail "the compositor died while settling"
+    t0=$(date +%s.%N); sleep 10; t1=$(date +%s.%N)
+    c1=$(ticks) || fail "the compositor died during the sample"
+    echo "lifetime %CPU: $(ps -o %cpu= -p "$pid"); ticks in window: $((c1 - c0))"
+
+    kill -TERM "$pid"; wait "$tracer"; rc=$?; tracer=
+    [ "$rc" -eq 0 ] || fail "the compositor exited $rc on SIGTERM"
+    # Fields: pid, syscall entry time, call, ..., <duration>
+    awk -v p="$pid" -v a="$t0" -v b="$t1" '
+      $1 == p && / resumed>/ { if (start && !end) end = $2; next }
+      $3 ~ /^(epoll_|p?poll)/ {
+        polls++
+        if ($2 > a && $2 < b) wakeups++
+        if ($1 == p && $2 <= a) { start = $2; end = $NF ~ /^<[0-9.]+>$/ ? $2 + substr($NF, 2) : 0 }
+      }
+      END {
+        blocked = start && end >= b
+        printf "polls %d, started in window %d, blocked throughout: %s\n", polls, wakeups, blocked ? "yes" : "no"
+        exit !(polls && !wakeups && blocked)
+      }' "$d/trace" || fail "the compositor did not stay blocked in one poll call"
+    [ "$((c1 - c0))" -eq 0 ] || fail "CPU was used while idle"
+    echo "idle gate: pass"
     ```
-  - Pass criteria: `<= 1` `epoll_wait`/`epoll_pwait` call after startup over 10s idle, `< 0.1%` CPU time (`ps -o %cpu= -p "$PID"`).
+  - Pass criteria, all required: the binary exists; `SWAYSOCK` appears; the compositor is alive at the end of the window and exits 0 on `SIGTERM`; **one** poll call starts before the window and is still blocked when it ends; **0** poll calls start inside it; and CPU use inside it is below 0.1%, which over 10 s means no scheduler tick.
+  - CPU is read before the compositor is stopped. The script prints `ps -o %cpu=` for the record but does not gate on it: that figure averages over the whole process lifetime, so startup work alone can push it past 0.1%.
 - **Frame time budget (60/120/144 Hz bare-metal):** Compositor CPU time per frame (damage union + painter's pass + DRM atomic submit) **`<= 1.0 ms`** p99 on a 10-window workspace.
 
 ### Gate 5 — `blood profile` Allocation, Trap & Regression Gates
 
-All flags verified against `blood 0.0.30` (`blood guide perf` & `blood profile --help`). Note that `blood profile` requires a **qualified definition name** (e.g., `bloodward.main.main`) for `--alloc`, `--static`, `--save`, `--compare`, and `--lines` — only `--prove` accepts a file path, and `--prove` checks BIR only (it cannot be combined with `--static`).
+All flags verified against `blood 0.0.30` (`blood guide perf` & `blood profile --help`). Note that `blood profile` requires a **qualified definition name** (here `bloodward.main`: `src/main.blood` declares `namespace bloodward`, so its `main` function has that name) for `--alloc`, `--static`, `--save`, `--compare`, and `--lines` — only `--prove` accepts a file path, and `--prove` checks BIR only (it cannot be combined with `--static`).
 
 1. **Hot-path allocation & leak audit:**
    ```bash
-   blood profile bloodward.main.main --alloc --heap-live --no-checksum -- --self-test-layout-1000
+   blood profile bloodward.main --alloc --heap-live --no-checksum -- --self-test-layout-1000
    ```
    - Pass criteria: zero unexpected live heap objects at clean shutdown (`--heap-live`); steady-state layout/command loop allocations stay flat (arena-backed).
 2. **Static trap & BIR bounds-check proof audit (two separate commands):**
    ```bash
-   blood profile bloodward.main.main --static
+   blood profile bloodward.main --static
    blood profile src/main.blood --prove
    ```
    - Pass criteria: zero unproved bounds traps inside inner damage-rect / tree-traversal loops.
 3. **Baseline regression gate (exits `2` on instruction/allocation/copy increase):**
    ```bash
-   blood profile bloodward.main.main --release --no-checksum --save phase3-baseline -- --self-test-layout-1000
-   blood profile bloodward.main.main --release --no-checksum --compare phase3-baseline -- --self-test-layout-1000
+   blood profile bloodward.main --release --no-checksum --save phase3-baseline -- --self-test-layout-1000
+   blood profile bloodward.main --release --no-checksum --compare phase3-baseline -- --self-test-layout-1000
    ```
 4. **Hot-spot line sampling (optional — requires `linuxPackages.perf`, not in `flake.nix` by default):**
    ```bash
-   blood profile bloodward.main.main --release --lines --no-checksum -- --self-test-layout-1000
+   blood profile bloodward.main --release --lines --no-checksum -- --self-test-layout-1000
    ```
 
 ### Gate 6 — Pure-Function `blood bench` & `@budget` Gates
 
 Because `blood 0.0.30` `blood bench` rejects any benchmark declaring `needs` services (`unsupported_service_needs`, exit 1), all hot-path kernels are structured as pure functions (`pub fn bench_*(mut b: std.perf.Bencher) -> u64`) with private `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` test wrappers where applicable:
 
-| Benchmark (`bench_*`) | Pure Kernel Tested | Target Budget |
-|---|---|---|
-| `bench_tree_layout_50` | Full recursive arrange of 50-container workspace | `< 15 µs/iter` |
-| `bench_damage_ring_union` | Union + coalesce 32 surface damage rects | `< 1 µs/iter`, `0` heap allocs |
-| `bench_cmd_parse_criteria` | Tokenize + parse Sway `[app_id=... title=...] move container to workspace 3` | `< 5 µs/iter` |
-| `bench_ipc_get_tree_json` | Serialize 50-container `GET_TREE` JSON into reusable `std.bytes.Bytes` | `< 80 µs/iter` |
-| `bench_x11_serial_pair` | Hash lookup + pair 64-bit `WL_SURFACE_SERIAL` table | `< 100 ns/iter` |
+| Benchmark (`bench_*`) | Required from | File (owner) | Pure Kernel Tested | Target Budget |
+|---|---|---|---|---|
+| `bench_tree_layout_50` | Phase 2 | `benches/core.blood` (`p2-gate`) | Full recursive arrange of 50-container workspace | `< 15 µs/iter` |
+| `bench_damage_ring_union` | Phase 3 | `benches/hw_perf.blood` (`p3-gles2-render`) | Union + coalesce 32 surface damage rects | `< 1 µs/iter`, `0` heap allocs |
+| `bench_cmd_parse_criteria` | Phase 2 | `benches/core.blood` (`p2-gate`) | Tokenize + parse Sway `[app_id=... title=...] move container to workspace 3` | `< 5 µs/iter` |
+| `bench_ipc_get_tree_json` | Phase 2 | `benches/core.blood` (`p2-gate`) | Serialize 50-container `GET_TREE` JSON into reusable `std.bytes.Bytes` | `< 80 µs/iter` |
+| `bench_x11_serial_pair` | Phase 4 | `benches/xwl.blood` (`p4-xwayland-core`) | Hash lookup + pair 64-bit `WL_SURFACE_SERIAL` table | `< 100 ns/iter` |
 
-Verification command:
+Each phase's gate requires only the rows for that phase and earlier. Verification command, which runs every benchmark that has landed:
 ```bash
 blood bench --samples 50 --save phase3-bench
 # On subsequent commits:
@@ -433,13 +477,13 @@ Each unit is sized for a single focused sub-agent turn, with explicit file owner
 
 | Unit ID | Depends On | Files Owned | LOC Cap | Verification |
 |---|---|---|---|---|
-| `p3-ffi-hw` | Phase 2 | `src/ffi/{libseat,libdrm,gbm,egl,gles2,libinput,udev,display_info,cairo,xcursor}.blood` *(reuses Phase 1–2 `src/ffi/pango.blood`)*, `src/ffi/shim.c` (keep total `<= 400`) | 900 | `blood check`, `wc -l src/ffi/shim.c <= 400` |
+| `p3-ffi-hw` | Phase 2 | `src/ffi/{libseat,libdrm,gbm,egl,gles2,libinput,udev,display_info,cairo,xcursor}.blood` *(reuses Phase 1–2 `src/ffi/pango.blood`)*, `src/ffi/shim.c` (keep total `<= 400`), `src/wayland/lock_gate.blood`, `package.blood` | 960 | `blood check`, `wc -l src/ffi/shim.c <= 400` |
 | `p3-seat-drm` | `p3-ffi-hw` | `src/backend/seat.blood`, `src/backend/drm.blood`, `src/backend/edid.blood` | 1,600 | `blood test` (pure EDID/CRTC-match/damage tests) + TTY smoke boot |
-| `p3-gles2-render` | `p3-seat-drm` | `src/render/{egl,gles2,dmabuf,shm_upload,damage,titlebar,cursor}.blood` | 1,900 | `blood test` (`bench_damage_ring_union` + `@budget`), renders `foot` + titlebars on bare metal |
+| `p3-gles2-render` | `p3-seat-drm` | `src/render/{egl,gles2,dmabuf,shm_upload,damage,titlebar,cursor}.blood`, `benches/hw_perf.blood` | 1,900 + 40 bench | `blood test` (`bench_damage_ring_union` + `@budget`), renders `foot` + titlebars on bare metal |
 | `p3-libinput` | `p3-seat-drm`, `p3-gles2-render` | `src/backend/input.blood`, `src/protocols/cursor_shape.blood` | 1,200 | `blood test` + bare-metal keyboard/pointer/VT-switch test |
 | `p3-proto-shell-buf` | `p3-gles2-render` | `src/protocols/{layer_shell,xdg_output,xdg_decoration,kde_decoration,dmabuf,viewporter,fractional_scale,single_pixel}.blood` | 1,300 | `blood check` + `waybar`/`wbg`/`foot` fractional-scale smoke test *(sub-caps sum: 1,240)* |
-| `p3-proto-output` | `p3-seat-drm`, `p3-gles2-render` | `src/protocols/{output_management,output_power,gamma_control,screencopy,presentation_time}.blood` | 1,200 | `blood test` + `wlr-randr`/`wlopm`/`wlsunset`/`grim` live tests *(sub-caps sum: 1,090)* |
-| `p3-proto-desktop` | `p3-libinput`, `p3-gles2-render` | `src/protocols/{session_lock,idle,primary_selection,data_control,activation,pointer_constraints,shortcuts_inhibit}.blood` | 1,300 | `blood test` + `swaylock`/`swayidle`/`wl-copy`/`wl-paste` live tests *(sub-caps sum: 1,290)* |
-| `p3-gates-perf` | `p3-proto-shell-buf`, `p3-proto-output`, `p3-proto-desktop` | `benches/hw_perf.blood`, `scripts/verify-gates.sh` | 400 | All 6 gates in §4 pass (`LOC <= 35k`, `--opt 3`/`s`, RSS/`Private_Dirty`, 0 idle wakeups, `blood profile`, `blood bench`) |
-| `p4-xwayland-core` | `p3-gates-perf` | `src/ffi/xcb.blood`, `src/xwayland/{server,shell,xwm}.blood` | 2,100 | `blood test` (incl. out-of-order `WL_SURFACE_SERIAL` & `WL_SURFACE_ID` unit tests) + `xeyes`/`xterm` launch |
+| `p3-proto-output` | `p3-seat-drm`, `p3-gles2-render` | `src/protocols/{output_management,output_power,gamma_control,screencopy,presentation_time}.blood` | 1,160 | `blood test` + `wlr-randr`/`wlopm`/`wlsunset`/`grim` live tests *(sub-caps sum: 1,090)* |
+| `p3-proto-desktop` | `p3-libinput`, `p3-gles2-render` | `src/protocols/{session_lock,idle,primary_selection,data_control,activation,pointer_constraints,shortcuts_inhibit}.blood` | 1,260 | `blood test` + `swaylock`/`swayidle`/`wl-copy`/`wl-paste` live tests *(sub-caps sum: 1,250; 40 of session lock's 220 are in `lock_gate.blood`)* |
+| `p3-gates-perf` | `p3-proto-shell-buf`, `p3-proto-output`, `p3-proto-desktop` | `scripts/verify-gates.sh` | 210 | All 6 gates in §4 pass (`LOC <= 35k`, `--opt 3`/`s`, RSS/`Private_Dirty`, 0 idle wakeups, `blood profile`, `blood bench`) |
+| `p4-xwayland-core` | `p3-gates-perf` | `src/ffi/xcb.blood`, `src/xwayland/{server,shell,xwm}.blood`, `package.blood`, `benches/xwl.blood` | 2,106 + 30 bench | `blood test` (incl. out-of-order `WL_SURFACE_SERIAL` & `WL_SURFACE_ID` unit tests) + `xeyes`/`xterm` launch |
 | `p4-xwayland-ipc-clip` | `p4-xwayland-core` | `src/xwayland/{properties,clipboard}.blood` | 800 | `GET_TREE` `window_properties` matches Sway + 242-file i3 X11 test suite smoke run + Gate 1 (`LOC <= 35k`) |

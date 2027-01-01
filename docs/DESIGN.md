@@ -18,6 +18,17 @@ for evolving Sway, both measured by the same `sway-ipc-oracle`:
   auditable, low-RAM, low-CPU, zero-bloat Sway-compatible compositor speaking
   native Sway config and `SWAYSOCK` IPC.
 
+| Codebase | Production | Tests and verification | Total | What you get |
+|---|---:|---:|---:|---|
+| `oxwc` + `owl` | ~17.5k (`owl` 13.4k, `oxwc` 4.0k) | ~0 | **~17.5k** | dwm-style tiling, Lua config, tiny IPC, 21 protocols, Xwayland |
+| **`bloodward`** (cap) | ~30.1k (`shim.c` ≤0.4k) | ~3.6k | **≤33.7k** (hard ceiling 35k) | Full i3/Sway tree and transactions, one parser for Sway config and ~90 commands with criteria, `SWAYSOCK` IPC, 23 Sway protocols, DRM/GLES2, Xwayland |
+| `sway` + `wlroots` | ~160.5k (`sway` 53.7k, `wlroots` 106.8k) | not split out | **~160.5k** (~5x) | The reference |
+| `swayward`, without Smithay | ~140k | ~70k | **~210k+** (~6–7x) | The maximalist track |
+
+Physical lines. The `oxwc` row leaves out its 1.9k-line bar and its vendored Lua (~28.7k).
+`bloodward`'s row is the [plan](PLAN.md)'s cap, not a measurement: nothing is built yet.
+Its verification lines are `pkg/verify` models, contract tests and harness.
+
 > **Launch subnote:** When `bloodward` becomes official, update the
 > `swayward-wm/.github` organization profile (`~/hacking/swayward-wm/org`) to
 > make this dual-track (`swayward` maximalist vs. `bloodward` suckless) angle
@@ -55,11 +66,13 @@ for evolving Sway, both measured by the same `sway-ipc-oracle`:
      `libdisplay-info`, `libxkbcommon`, `libxcb` + `xcb-icccm`/`xcb-ewmh`,
      `libXcursor`, `cairo`, `pangocairo`).
    - **Explicit C trampoline exception (`src/ffi/shim.c`, hard cap ≤400 LOC):**
-     Blood `0.0.30` cannot pass `@c_fn` function pointers directly to C, cannot
-     import variadic C functions (`wl_resource_post_error`), and `wl_list` /
-     `wl_signal` are `static inline` macros in `wayland-server-core.h`. A tiny,
-     auditable C shim strictly forwards callbacks to Blood `@c_fn` entry points
-     and wraps those inline/variadic helpers—zero WM logic in C.
+     Blood `0.0.30` cannot pass `@c_fn` function pointers to C, so C registers
+     the callbacks and calls Blood's exported symbols by name. Two things must
+     also happen inside libwayland's dispatch: creating `new_id` resources, and
+     interposing `wl_display.sync` so `done` cannot overtake queued events.
+     `wl_list`/`wl_signal` are inline helpers and macros, so they stay in C too.
+     Variadic C imports do work in `0.0.30` and are not a reason for the shim.
+     Zero WM logic in C. See [01 §3](specs/01-ffi-wayland.md).
 
 4. **Core-only Blood dependencies.**
    - Stay on Blood's built-in `std` + top-level core namespaces (`cli`,
@@ -68,14 +81,17 @@ for evolving Sway, both measured by the same `sway-ipc-oracle`:
    - Only first-party packages from `anomalyco/blood/pkg`:
      - `regex` (runtime: Sway criteria `[app_id=... title=...]` and
        `for_window`/`assign`)
-     - `xml` (build-time tool only: Wayland XML → Blood bindings)
+     - `verify` (`blood pkg add verify --test`: model checking and properties;
+       never linked into the compositor)
+     - `xml` (only in the standalone `tools/wlgen` package: Wayland XML → Blood
+       bindings)
    - No third-party packages.
 
 5. **Small binary, low memory, low CPU — real budgets.**
    - **Binary size:** Lean release executable (`blood build --opt 3 --lto thin`
      with `clang` + `ld.lld`; evaluate `--opt s`/`z` too).
-   - **Memory footprint:** No GC, flat generational `SlotMap` storage (~200 LOC
-     in-tree, since Blood `0.0.30` has no `std.slot_map`), scoped
+   - **Memory footprint:** No GC, flat generational `std.SlotMap` storage
+     (ships in Blood `0.0.30`; no in-tree slot map), scoped
      `service std.mem.Arena` scratch allocation for layout/JSON/command passes
      to avoid heap churn.
    - **CPU efficiency:** Event-driven `std.sys.Poll` loop (zero idle wakeups),
@@ -118,14 +134,17 @@ compiler):
 - **Callback boundary (C → Blood queue):**
   `@c_fn` exports in Blood `0.0.30` may only declare `extern service` needs—they
   cannot directly invoke Blood effects (`Backend`, `Clock`, `std.mem.Arena`).
-  Therefore, `src/ffi/shim.c` callbacks only enqueue raw Wayland/input/DRM
-  events into a small ring buffer (accessed via `std.hot` opaque handle). The
+  Therefore, `src/ffi/shim.c` callbacks create any `new_id` resource, then
+  enqueue the raw Wayland/input/DRM event into one of two swapped, growable
+  buffers (accessed via `std.hot` opaque handle; never a ring that can drop). The
   pure-Blood outer `std.sys.Poll` event loop drains the queue with full access
   to Blood services, `service std.mem.Arena`, and typed state.
-- **In-tree generational `SlotMap<K, V>` (~200 LOC):**
-  Backed by `std.vec` / `std.arena.Arena<Id, T>` with generation counters for
-  safe container/workspace/output cross-references (parent, children, focus
-  stacks, scratchpad, marks, transactions).
+- **Generational storage is `std.SlotMap<T>`:**
+  It supersedes the ~200 LOC in-tree slot map planned earlier. Typed
+  `SlotMap.Key<T>` generations give safe container/workspace/output
+  cross-references (parent, children, focus stacks, scratchpad, marks,
+  transactions). `remove` swaps the last value into the gap, so every
+  user-visible order lives in an explicit list of keys.
 - **Unified Sway config & command parser:**
   One tokenizer + parser handles both `-c <config>` (`$var`, `include`,
   `{ ... }` blocks) and `SWAYSOCK` `RUN_COMMAND` + criteria (`pkg/regex`).
@@ -151,7 +170,7 @@ bloodward/
 └── src/
     ├── main.blood          # CLI (cli.Command), env setup, std.sys.Poll loop            (~0.5k)
     ├── ffi/
-    │   ├── shim.c          # C callback trampolines + wl_list/wl_resource_post_error    (≤0.4k)
+    │   ├── shim.c          # C callback registration, new_id + sync interposition       (≤0.4k)
     │   └── *.blood         # Thin extern service bindings for C system libs             (~1.5k)
     ├── wayland/            # wl_display, globals, surfaces, shm, seat, xkb, output      (~3–4k)
     ├── protocols/          # Suckless Sway protocol subset (~20–24 protocols)           (~4–5k)
@@ -162,7 +181,7 @@ bloodward/
     ├── tree/               # SlotMap + i3/sway tree, floating, scratchpad, transactions (~5–6k)
     ├── command/            # Unified Sway config + command parser, criteria, modes      (~4–5k)
     ├── ipc/                # SWAYSOCK server, i3-ipc framing, JSON replies, 9 events    (~2.5–3k)
-    └── xwayland/           # Optional Phase 4 native Xwayland via libxcb                (~2–3k)
+    └── xwayland/           # Committed Phase 4 native Xwayland via libxcb               (~2–3k)
 ```
 
 ---
@@ -196,9 +215,11 @@ preserve the ~25–35k LOC suckless ceiling.
   - `relative-pointer-unstable-v1`, `pointer-constraints-unstable-v1`,
     `keyboard-shortcuts-inhibit-unstable-v1`
 
-### Deferred / Optional (Phase 4, Only Within LOC Budget)
+### Committed — Phase 4
 - Native `Xwayland` (`libxcb` + `xcb-icccm`/`xcb-ewmh`) — unlocks the i3 X11
   test suite (242 files) and legacy X11 apps.
+
+### Deferred / Optional (After Phase 4, Only Within LOC Budget)
 - `xdg-foreign-v2`, `security-context-v1`, `pointer-gestures-v1`,
   `linux-drm-syncobj-v1`, `tearing-control-v1`.
 
@@ -230,8 +251,10 @@ with zero config translation:
    - **Pango font metrics** (`config->font_height` via `pangocairo`) so
      `deco_rect.height` and `window_rect` in `GET_TREE` match Sway 1.12 on
      `font monospace 10` + `default_border normal 2`.
-   - **`libxkbcommon` keymap memfd** on `wl_keyboard` so `foot` (launched by
-     `SwayAdapter.open_window`) does not abort on connect.
+   - **Globals `foot` needs** (launched by `SwayAdapter.open_window`): it exits
+     230 without `wl_subcompositor` or `wl_data_device_manager`, just as it does
+     without `wl_seat`. Also send a real **`libxkbcommon` keymap memfd** on
+     `wl_keyboard`: Sway does, and key input needs it.
    - **Configure/ack transaction barrier** matching Sway's commit semantics so
      `xdg-toplevel-fixture` and `foot` settle deterministically.
    - **`bar {}` config parsing** (`GET_BAR_CONFIG`) and `output * bg` handling.
@@ -239,8 +262,7 @@ with zero config translation:
    - Phase 1–2 targets 100% parity on the **Wayland sway-ipc corpora** (state
      scenarios, event streams, i3-derived states, random sequences, malformed
      commands, broken IPC framing).
-   - Phase 4 (if native Xwayland is added) unlocks the 242-file **i3 X11 test
-     suite**.
+   - Phase 4 (native Xwayland) unlocks the 242-file **i3 X11 test suite**.
 
 ---
 
@@ -258,17 +280,22 @@ Blood is pre-alpha with no backward-compatibility guarantee before 1.0:
      2. Bump `bloodVersion` + SHA256s in `flake.nix` from `SHA256SUMS.txt`.
      3. Read the release's `UPGRADE.md` and `api-diff.txt` assets.
      4. Enter the new `nix develop` shell and run `blood pkg update` **first**,
-        then `blood rewrite --to <VERSION> --apply`.
+        then `blood rewrite --to <VERSION> --apply --allow-dirty` (steps 2
+        and 4 leave the tree dirty, and it refuses a dirty tree without the
+        flag). Review the diff.
      5. Gate on `blood check`, `blood test`, `blood lint`, and an oracle smoke
         run before committing.
 3. **Churn insulation:**
    - Contain all `extern service` / C-ABI code inside `src/ffi/`.
-   - Stay on `std` + first-party `pkg/{regex,xml}` only.
+   - Stay on `std` + first-party `pkg/{regex,verify,xml}` only (§1.4).
    - Keep total LOC ≤35k so even manual migrations stay quick.
 
 ---
 
 ## 8. Phased Milestones
+
+[PLAN.md](PLAN.md) holds the unit DAG and the binding LOC caps. The per-phase LOC
+figures below are early estimates.
 
 - **Phase 0 — Toolchain & Wayland FFI Spike**
   - Nix `flake.nix` + `.envrc` with Blood `0.0.30`, `clang`, `lld`, and system
@@ -279,7 +306,8 @@ Blood is pre-alpha with no backward-compatibility guarantee before 1.0:
     `wayland-client`.
 - **Phase 1 — Headless Oracle Bring-Up (~3k LOC)**
   - `WLR_BACKENDS=headless` (last-first `HEADLESS-N..1`), `wl_compositor`,
-    `wl_shm`, `wl_output`, `wl_seat` + `libxkbcommon` keymap, `xdg-shell`,
+    `wl_subcompositor`, `wl_shm`, `wl_data_device_manager`, `wl_output`,
+    `wl_seat` + `libxkbcommon` keymap, `xdg-shell`,
     Pango font metrics, `SWAYSOCK` (`GET_VERSION`, `GET_TREE`, `RUN_COMMAND`,
     `exec`), skeleton `SlotMap` tree.
   - First live run against `sway-ipc-oracle`.
@@ -292,6 +320,6 @@ Blood is pre-alpha with no backward-compatibility guarantee before 1.0:
   - `libseat` + `libdrm` + `gbm` + `EGL` + `GLES2`, `libinput`, Cairo/Pango
     titlebars & borders, remaining in-scope Sway protocols.
   - Daily-drivable suckless Sway session on bare metal.
-- **Phase 4 — Optional Native Xwayland (~25–33k LOC cumulative)**
+- **Phase 4 — Native Xwayland, Committed (~25–33k LOC cumulative)**
   - Native `Xwayland` via `libxcb` + `xcb-icccm`/`xcb-ewmh` to unlock legacy
     X11 apps and the i3 X11 conformance suite.
