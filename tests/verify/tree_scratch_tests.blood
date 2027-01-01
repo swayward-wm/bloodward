@@ -1,0 +1,50 @@
+// Scratchpad x fullscreen x tiling on two outputs (Spec 04 §1). Nodes: 0 and 1=scratchpad windows, 2=tiled window on workspace 3, 4=the other workspace.
+// `h` is the focus history, `q` the queue, `on` what floats on each workspace, `fs` the modes (1=workspace, 2=global), `tiled` where 1 is tiled, or 0.
+namespace bloodward.verify_tests
+@derive(Eq, Hash) priv struct PadState { h: Vec<u8>, q: Vec<u8>, on: Vec<Vec<u8>>, fs: Vec<u8>, tiled: u8 = 0, bad: str = "" }
+@derive(Copy, Eq) priv enum PadAct { Auto, Toggle(u8), Stash(u8), Fill(u8, u8), Tile, Look(u8) } priv struct PadModel { bug: str = "" } // the invariant to break
+priv fn PadState.at(s: PadState, n: u8) -> u8 { if n > 2 { n } else if n == 2 || s.on[0].contains(n) { 3 } else if s.on[1].contains(n) { 4 } else if n == 1 { s.tiled } else { 0 } }
+priv fn PadState.seen(s: PadState, n: u8) -> bool { s.at(n) != 0 || s.fs[n.to_u64()] == 2 } priv fn PadState.top(s: PadState) -> u8 { s.h.filter({ n => s.seen(n) })[0] }
+priv fn PadState.last(s: PadState, w: u8) -> u8 { s.h.filter({ n => n < 3 && s.at(n) == w }).get_cloned(0) ?? w }
+priv fn PadState.owner(s: PadState, w: u8) -> Option<u8> { [0u8, 1].to_vec().filter({ n => if w == 0 { s.fs[n.to_u64()] == 2 } else { s.fs[n.to_u64()] == 1 && s.at(n) == w } }).get_cloned(0) } // of a workspace, or of everything
+priv fn PadState.covers(s: PadState, n: u8) -> Option<u8> { for w in [s.at(n), 0] { if s.owner(w) is .Some(o) && o != n && (w == 0 || (n < 3 && s.fs[n.to_u64()] == 0)) { return .Some(o) } }; .None }
+priv fn PadState.focus(mut s: PadState, n: u8) { if s.h[0] == n || s.covers(n) is .Some(_) { return }; if s.at(n) != 0 { front(mut s.h, s.at(n)) }; front(mut s.h, n) }
+priv fn PadState.quit(mut s: PadState, n: Option<u8>) { if n is .Some(k) { s.fs[k.to_u64()] = 0; if !s.seen(s.h[0]) { s.focus(s.top()) } } } priv fn PadState.take(mut s: PadState, n: u8) { for i in 0u64..2 { s.on[i].retain { x => x != n } }; if n == 1 { s.tiled = 0 } }
+priv fn PadState.show(mut s: PadState, n: u8, bug: str) { let (w, old) = (s.at(s.top()), s.at(n)); if w == 0 { return }; if bug != "unfocused" { s.quit(s.owner(w)); s.quit(s.owner(0)) }
+    if old != 0 { s.take(n); front(mut s.h, s.last(old)) }; s.on[(w - 3).to_u64()].push(n); s.focus(n) }
+priv fn PadState.hide(mut s: PadState, n: u8, bug: str) { let w = s.at(n); if w == 0 { return }; let held = s.top() == n; s.quit(.Some(n)); s.take(n); if held && bug != "blind" { s.focus(s.last(w)) }; if bug != "turn" { s.q.retain { x => x != n }; s.q.push(n) } }
+impl verify.Named<PadAct> for PadModel { fn action_name(_m: Self, a: PadAct) -> str { match a { .Auto => "auto", .Toggle(n) => "toggle_$n", .Stash(n) => "stash_$n", .Fill(n, m) => "fill_${n}_$m", .Tile => "tile", .Look(n) => "look_$n" } } }
+impl verify.Model<PadState, PadAct> for PadModel {
+    fn init(_m: Self, mut out: Vec<PadState>) { out.push(PadState { h: [2, 3, 1, 0, 4], q: [0, 1], on: [[], []], fs: [0, 0, 0, 0, 0] }) }
+    fn actions(_m: Self, s: PadState, mut out: Vec<PadAct>) { out.push(.Look(2)); out.push(.Look(4)); if !s.q.is_empty() { out.push(.Auto) }; if s.at(1) != 0 { out.push(.Tile) }; for n in 0u8..2 { out.push(.Stash(n)); if s.q.contains(n) { out.push(.Toggle(n)) }; for m in 0u8..3 { if s.fs[n.to_u64()] != m { out.push(.Fill(n, m)) } } } }
+    fn step(m: Self, old: PadState, act: PadAct) -> Option<PadState> { let (s, here, head) = (old.clone(), old.at(old.top()), old.h[0]); match act {
+            .Auto => if here != 0 { if s.q.contains(head) { s.hide(head, m.bug) } else { s.show(s.on[(here - 3).to_u64()].filter({ n => s.q.contains(n) }).get_cloned(0) ?? s.q[0], m.bug) } },
+            .Toggle(n) => if here != 0 && s.at(n) == here { s.hide(n, m.bug) } else { s.show(n, m.bug) },
+            .Stash(n) => if s.q.contains(n) { s.hide(n, m.bug) } else { let w = s.at(n); s.quit(.Some(n)); s.take(n); s.q.push(n); s.focus(s.last(w)) },
+            .Fill(n, 0) => s.quit(.Some(n)), .Look(n) => { if n == 2 { s.quit(s.covers(n)) }; s.focus(n) },
+            .Fill(n, k) => { if m.bug != "owners" { for o in [s.owner(0), if k == 1 && s.at(n) != 0 { s.owner(s.at(n)) } else { .None }] { if o is .Some(x) { s.fs[x.to_u64()] = 0 } } }; s.fs[n.to_u64()] = k; if !s.seen(s.h[0]) { s.focus(s.top()) }; let w = s.at(n); let keep = s.top(); if k == 2 { if s.h[0] < 3 { s.focus(n) } } else if w != 0 { if s.at(keep) == w { s.focus(n) } else { front(mut s.h, n); front(mut s.h, keep) } } },
+            .Tile => { let w = s.at(1); if s.tiled != 0 { s.tiled = 0; s.on[(w - 3).to_u64()].push(1) } else { s.take(1); s.tiled = w; if m.bug != "member" { s.q.retain { x => x != 1 } } } },
+        }; for n in 0u8..2 { if old.at(n) != 0 && s.at(n) == 0 && s.q[s.q.len() - 1] != n { s.bad = "turn" }; if old.at(n) == 0 && s.at(n) != 0 && s.h[0] != n { s.bad = "unfocused" } }; .Some(s)
+    }
+    fn check(_m: Self, s: PadState, mut broken: Vec<verify.FailureId>) { let owners = [s.fs.filter({ m => m == 2 }).len(), [0u8, 1].to_vec().filter({ n => s.fs[n.to_u64()] == 1 && s.at(n) == 3 }).len(), [0u8, 1].to_vec().filter({ n => s.fs[n.to_u64()] == 1 && s.at(n) == 4 }).len()]
+        for (kind, ok) in [("owners", owners[0] < 2 && owners[1] < 2 && owners[2] < 2), ("blind", s.seen(s.h[0])), ("member", s.tiled == 0 || !s.q.contains(1)), ("lost", (s.at(0) != 0 || s.q.contains(0)) && (s.at(1) != 0 || s.q.contains(1))), ("turn", s.bad != "turn"), ("unfocused", s.bad != "unfocused")] { if !ok { broken.push(verify.FailureId.invariant("pad", .Custom(kind.clone()))) } } }
+}
+priv struct PadSut { t: bloodward.tree.Tree, a: bloodward.tree.Arranger, nodes: Vec<bloodward.tree.NodeRef>, ws: Vec<std.SlotMap.Key<bloodward.tree.Workspace>> }
+priv fn pad_sut() -> PadSut fails { bloodward.tree.TreeError, bloodward.tree.Refused } {
+    let (t, a) = (bloodward.tree.Tree.new(), bloodward.tree.Arranger.new(27)); let (x, y, z) = (t.create_view(1, "x", "x")?, t.create_view(2, "y", "y")?, t.create_view(3, "z", "z")?); let (l, r) = (t.add_output("L", .{ width: 1280, height: 720 }, true)?, t.add_output("R", .{ x: 1280, width: 640, height: 480 }, true)?); let (v, w) = (t.open_workspace(.Some(l), "1")?, t.open_workspace(.Some(r), "2")?)
+    for k in [x, y, z] { t.insert_tiling(v, k, 9)? }; t.arrange_root(mut a); for k in [x, y] { t.move_to_scratchpad(mut a, .Container(k))? }; PadSut { t: move t, a: move a, nodes: [.Container(x), .Container(y), .Container(z), .Workspace(v), .Workspace(w)], ws: [v, w] } }
+priv fn pad_step(mut s: PadSut, act: PadAct) fails { bloodward.tree.TreeError, bloodward.tree.Refused } { let n = match act { .Toggle(n) | .Stash(n) | .Fill(n, _) | .Look(n) => s.nodes[n.to_u64()], .Auto | .Tile => s.nodes[1] }
+    match act { .Auto => s.t.scratchpad_toggle(mut s.a, .None)?, .Toggle(_) => s.t.scratchpad_toggle(mut s.a, .Some(n))?, .Stash(_) => s.t.move_to_scratchpad(mut s.a, n)?, .Fill(_, 0) => s.t.fullscreen_disable(mut s.a, n)?, .Fill(_, m) => s.t.fullscreen_enable(mut s.a, n, m == 2)?, .Tile => s.t.floating_toggle(mut s.a, n)?, .Look(_) => if n is .Container(k) { s.t.focus_container(mut s.a, k)? } else { s.t.set_focus(mut s.a, s.t.default_seat, n)? } } }
+priv fn pad_ids(s: PadSut, ks: Vec<std.SlotMap.Key<bloodward.tree.Container>>) -> Vec<u8> { ks.map { k => (s.nodes.find_index { m => m == .Container(k) } ?? 9).to_u8() } }
+priv fn pad_list(s: PadSut, i: u64, floating: bool) -> Vec<u8> { if s.t.workspaces_map.get_view(s.ws[i]) is .Some(w) { pad_ids(s, if floating { w.floating.clone() } else { w.tiling.clone() }) } else { [] } }
+impl verify.Sut<PadState, PadAct> for PadSut {
+    fn reset(mut s: Self) { let n: Option<PadSut> = try pad_sut(); if move n is .Some(x) { s = move x } } fn apply(mut s: Self, a: PadAct) fails { verify.Refused } { let ok: Option<()> = try pad_step(mut s, a); if ok is .None || s.t.check_invariants() is .Some(_) { fail verify.Refused {} } }
+    fn observe(s: Self) -> PadState { PadState { h: if s.t.seats_map.get_view(s.t.default_seat) is .Some(x) { x.focus_stack.map { n => (s.nodes.find_index { m => m == n } ?? 9).to_u8() } } else { [] }, q: pad_ids(s, s.t.scratchpad), on: [pad_list(s, 0, true), pad_list(s, 1, true)], tiled: if pad_list(s, 0, false).contains(1) { 3 } else if pad_list(s, 1, false).contains(1) { 4 } else { 0 },
+        fs: s.nodes.map { n => if n is .Container(k) && s.t.containers_map.get_view(k) is .Some(c) { match c.pending.fullscreen_mode { .None => 0u8, .Workspace => 1, .Global => 2 } } else { 0u8 } }
+    } } }
+test "tree_scratch proved and conforms" {
+    let sp = verify.spec<PadModel, PadState, PadAct>(PadModel {}); let space = prove_graph<PadModel, PadState, PadAct>(sp, "tree_scratch"); let hit: Vec<str> = []
+    // Both on one workspace, one for each kind of fullscreen at once, a hidden window over everything or with a mode for later, and a tiled one that is fullscreen.
+    for i in 0..space.states_len() { if space.get_cloned(i) is .Some(s) { for (name, yes) in [("both", s.on[0].len() == 2), ("kinds", s.fs[0] + s.fs[1] == 3 && s.at(0) == s.at(1)), ("over", s.owner(0) is .Some(n) && s.at(n) == 0), ("later", s.fs[0] == 1 && s.at(0) == 0), ("tiled", s.tiled == 4 && s.fs[1] > 0)] { if yes && !hit.contains(name) { hit.push(name.clone()) } } } }
+    assert hit.len() == 5; let sut = pad_sut()?; sp.conform(space, mut sut, name: "tree_scratch_sut"); let breaks: Vec<verify.BreakVerdict> = []; for bug in ["turn", "blind", "member", "unfocused", "owners"] { breaks.push(mutant_caught<PadModel, PadState, PadAct>(bug, verify.spec<PadModel, PadState, PadAct>(PadModel { bug: bug.clone() }), "pad", bug)) }; verify.assert_all_break(breaks)
+}

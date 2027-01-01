@@ -1,0 +1,373 @@
+// Floating windows: making them, sizing them, moving them, and keeping sticky ones in view.
+// ref: sway/tree/container.c, sway/commands/{floating,move,sticky}.c (88869399)
+namespace bloodward.tree
+
+// ---- floating enable|disable|toggle
+
+/// On a workspace, all that is tiled there becomes one floating group. In a floating group, these
+/// act on the whole group.
+/// ref: sway/commands/floating.c:cmd_floating
+pub fn Tree.floating_enable(mut t: Tree, mut a: Arranger, n: NodeRef) fails { TreeError, Refused } { float_node(mut t, mut a, n, .Some(true))? }
+pub fn Tree.floating_disable(mut t: Tree, mut a: Arranger, n: NodeRef) fails { TreeError, Refused } { float_node(mut t, mut a, n, .Some(false))? }
+pub fn Tree.floating_toggle(mut t: Tree, mut a: Arranger, n: NodeRef) fails { TreeError, Refused } { float_node(mut t, mut a, n, .None)? }
+
+priv fn float_node(mut t: Tree, mut a: Arranger, n: NodeRef, want: Option<bool>) fails { TreeError, Refused } {
+    let k = match n {
+        .Container(k) => k,
+        .Workspace(ws) => {
+            if t.workspaces_map.get_view(ws) is .Some(w) && w.tiling.is_empty() { fail Refused.Invalid("Can't float an empty workspace") }
+            let group = wrap_workspace(mut t, ws)?
+            t.set_focus(mut a, t.default_seat, .Container(group))?
+            group
+        },
+        _ => fail TreeError.InvalidTarget {},
+    }
+    let root = float_root(t, k)
+    let on = want ?? !floats(t, root)
+    // Sway crashes when it has to tile a hidden group for one of its children.
+    if t.container_is_scratchpad_hidden(k) || (t.container_is_scratchpad_hidden(root) && !on) { fail Refused.Invalid("Can't change floating on hidden scratchpad container") }
+    set_floating(mut t, mut a, root, on)?
+    if ws_of(t, root) is .Some(ws) { t.arrange_workspace(mut a, ws) }
+}
+/// Puts all that is tiled on a workspace into one group, for a command that takes the group away.
+priv fn wrap_workspace(mut t: Tree, ws: std.SlotMap.Key<Workspace>) -> std.SlotMap.Key<Container> fails { TreeError } {
+    let group = t.workspace_wrap_children(ws)?
+    edit_ws(mut t, ws) { mut w => w.layout = .Horiz }
+    group
+}
+/// The floating group that `k` is in, or `k` itself if it is in none.
+priv fn float_root(t: Tree, k: std.SlotMap.Key<Container>) -> std.SlotMap.Key<Container> { if in_floating(t, k) { top_of(t, k) } else { k } }
+
+/// Arrange the workspace after this.
+/// ref: sway/tree/container.c:container_set_floating
+priv fn set_floating(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, on: bool) fails { TreeError } {
+    if floats(t, k) == on { return }
+    let .Some(c) = t.containers_map.get_view(k) else { fail TreeError.NotFound {} }
+    let .Some(ws) = c.pending.workspace else { fail TreeError.InvalidTarget {} }
+    let (seat, parent, csd) = (t.default_seat, c.pending.parent, c.view_id is .Some(_) && c.using_csd)
+    if on {
+        let had_focus = t.seat_focus(seat) == .Some(.Container(k))
+        t.add_floating(ws, k)?
+        if csd { edit(mut t, k) { mut c => c.saved_border = c.pending.border; c.pending.border = .Csd } }
+        default_size(mut t, k, a.titlebar_height)
+        resize_and_center(mut t, k, a.titlebar_height)
+        keep_saved(t, mut a, k)
+        if parent is .Some(p) {
+            if had_focus { t.seat_set_raw_focus(seat, .Container(p))?; t.seat_set_raw_focus(seat, .Container(k))? }
+            t.reap(mut a, p)?
+        }
+    } else {
+        if c.scratchpad { scratchpad_remove(mut t, k) }
+        t.detach_container(k)?
+        tile_beside_focus(mut t, k, ws)?
+        edit(mut t, k) { mut c => if csd { c.pending.border = c.saved_border }; c.width_fraction = 0.0; c.height_fraction = 0.0 }
+    }
+    t.changes.push(.WindowFloating(k))
+}
+/// Puts a detached container after the tiled window that the workspace focused last, or last in
+/// the group it focused. `split none` and the like need its size before the next layout.
+priv fn tile_beside_focus(mut t: Tree, k: std.SlotMap.Key<Container>, ws: std.SlotMap.Key<Workspace>) fails { TreeError } {
+    let (near, r) = (last_in_layer(t, ws, false), box_of(t, .Some(ws)))
+    let .Some(n) = near else {
+        let top = t.add_tiling(ws, k, std.u64.MAX)?
+        edit(mut t, top) { mut c => c.pending.geom.width = r.width.to_f64(); c.pending.geom.height = r.height.to_f64() }
+        return
+    }
+    let (w, h, at) = (size_of(t, n, true), size_of(t, n, false), (t.sibling_index(n) ?? 0) + 1)
+    if !t.container_is_view(n) { t.insert_child(n, k, std.u64.MAX)? } else if parent_con(t, n) is .Some(p) { t.insert_child(p, k, at)? } else { t.insert_tiling(ws, k, at)? }
+    edit(mut t, k) { mut c => c.pending.geom.width = w; c.pending.geom.height = h }
+}
+
+// ---- size
+
+/// Draws the frame of a floating window around its client.
+/// ref: sway/tree/container.c:container_set_geometry_from_content
+priv fn fit_frame(mut t: Tree, k: std.SlotMap.Key<Container>, titlebar: i32) {
+    edit(mut t, k) { mut c =>
+        let (g, border, full) = (c.pending.content, c.pending.border, c.pending.fullscreen_mode != .None)
+        let edge = if border == .None || border == .Csd || full { 0.0 } else { c.pending.border_thickness.to_f64() }
+        let top = if border == .Normal && !full { titlebar.to_f64() } else { edge }
+        c.pending.geom = .{ x: g.x - edge, y: g.y - top, width: g.width + edge * 2.0, height: g.height + top + edge }
+    }
+}
+/// Sizes the client of a window, or a whole group, within the configured limits.
+priv fn set_size(mut t: Tree, k: std.SlotMap.Key<Container>, width: f64, height: f64, titlebar: i32) {
+    let ((min_w, max_w), (min_h, max_h)) = (floating_limits(t, true), floating_limits(t, false))
+    let w = std.f64.max(min_w.to_f64(), std.f64.min(width, max_w.to_f64()))
+    let h = std.f64.max(min_h.to_f64(), std.f64.min(height, max_h.to_f64()))
+    if t.container_is_view(k) { edit(mut t, k) { mut c => c.pending.content.width = w; c.pending.content.height = h }; fit_frame(mut t, k, titlebar) }
+    else { edit(mut t, k) { mut c => c.pending.geom.width = w; c.pending.geom.height = h } }
+}
+/// ref: sway/tree/container.c:container_floating_set_default_size
+priv fn default_size(mut t: Tree, k: std.SlotMap.Key<Container>, titlebar: i32) {
+    let r = box_of(t, ws_of(t, k))
+    set_size(mut t, k, r.width.to_f64() * 0.5, r.height.to_f64() * 0.75, titlebar)
+}
+/// Gives a window the size its client chose, and keeps the size of a group, both within the limits.
+/// ref: sway/tree/container.c:floating_natural_resize
+priv fn floating_constrain_size(mut t: Tree, k: std.SlotMap.Key<Container>, titlebar: i32) {
+    let .Some(c) = t.containers_map.get_view(k) else { return }
+    let g = if c.view_id is .None { c.pending.geom } else { FRect { width: c.natural_width.to_f64(), height: c.natural_height.to_f64() } }
+    set_size(mut t, k, g.width, g.height, titlebar)
+}
+/// Puts a window in the middle of its workspace, or of the output if it does not fit there.
+/// ref: sway/tree/container.c:container_floating_resize_and_center
+priv fn resize_and_center(mut t: Tree, k: std.SlotMap.Key<Container>, titlebar: i32) {
+    let ws = ws_of(t, k)
+    let (r, screen) = (box_of(t, ws), screen_of(t, ws))
+    if ws is .Some(_) && (screen.width <= 0 || screen.height <= 0) { edit(mut t, k) { mut c => c.pending.geom = .{} }; return } // no output is connected
+    floating_constrain_size(mut t, k, titlebar)
+    if ws is .None { return }
+    let view = t.container_is_view(k)
+    edit(mut t, k) { mut c =>
+        let g = if view { c.pending.content } else { c.pending.geom }
+        let to = centred(g, if g.width > r.width.to_f64() || g.height > r.height.to_f64() { screen } else { r })
+        if !view { c.pending.geom = to; return }
+        c.pending.content = to
+        c.pending.border_top = true; c.pending.border_bottom = true; c.pending.border_left = true; c.pending.border_right = true
+    }
+    if view { fit_frame(mut t, k, titlebar) }
+}
+
+// ---- place
+
+/// The output that shows a workspace, as a box. Empty if there is none.
+priv fn screen_of(t: Tree, ws: Option<std.SlotMap.Key<Workspace>>) -> Rect {
+    if ws is .Some(k) && output_of(t, .Workspace(k)) is .Some(o) && t.outputs_map.get_view(o) is .Some(out) && !out.is_fallback { out.rect } else { .{} }
+}
+priv fn centred(g: FRect, r: Rect) -> FRect { .{ x: r.x.to_f64() + (r.width.to_f64() - g.width) / 2.0, y: r.y.to_f64() + (r.height.to_f64() - g.height) / 2.0, ..g } }
+/// The output under the middle of a box, or else the closest one.
+/// ref: sway/tree/container.c:container_floating_find_output
+priv fn output_under(t: Tree, g: FRect) -> Option<std.SlotMap.Key<Output>> {
+    let best: Option<(std.SlotMap.Key<Output>, f64)> = .None
+    for k in t.outputs {
+        let .Some(o) = t.outputs_map.get_view(k) else { continue }
+        let away = distance(o.rect, g.x + g.width / 2.0, g.y + g.height / 2.0)
+        if !(best is .Some((_, least)) && away >= least) { best = .Some((k, away)) }
+    }
+    if best is .Some((k, _)) { .Some(k) } else { .None }
+}
+/// A container and all it holds, parents first.
+priv fn subtree(t: Tree, k: std.SlotMap.Key<Container>) -> Vec<std.SlotMap.Key<Container>> {
+    let out = [k]
+    for kid in children(t, k) { for x in subtree(t, kid) { out.push(x) } }
+    out
+}
+/// The arranger saves any box of a fullscreen container that it did not set itself. Call this after
+/// changing one: the container must still return to the box from before.
+priv fn keep_saved(t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) {
+    if t.containers_map.get_view(k) is .Some(c) && c.pending.fullscreen_mode != .None { a.filled.insert(k, to_box(c.pending.geom)) }
+}
+/// Moves a container to a corner, and its contents along. It stays on its workspace.
+/// ref: sway/tree/container.c:container_floating_translate
+priv fn place_at(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, x: f64, y: f64) {
+    let .Some(c) = t.containers_map.get_view(k) else { return }
+    let (dx, dy) = (x - c.pending.geom.x, y - c.pending.geom.y)
+    for n in subtree(t, k) {
+        edit(mut t, n) { mut c => c.pending.geom.x = c.pending.geom.x + dx; c.pending.geom.y = c.pending.geom.y + dy; c.pending.content.x = c.pending.content.x + dx; c.pending.content.y = c.pending.content.y + dy }
+        keep_saved(t, mut a, n)
+    }
+}
+/// ref: sway/tree/container.c:container_floating_move_to_center
+priv fn place_in_middle(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) {
+    let to = centred(.{ width: size_of(t, k, true), height: size_of(t, k, false) }, box_of(t, ws_of(t, k)))
+    place_at(mut t, mut a, k, to.x, to.y)
+}
+/// Keeps the middle of a window at the same relative place when it goes from one box to another.
+/// ref: sway/tree/container.c:floating_fix_coordinates
+priv fn floating_fix_coordinates(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, old: Rect, new: Rect) {
+    if old.width == 0 || old.height == 0 { place_in_middle(mut t, mut a, k); return }
+    let .Some(c) = t.containers_map.get_view(k) else { return }
+    let to = follow(c.pending.geom, old, new)
+    place_at(mut t, mut a, k, to.x, to.y)
+}
+
+/// Moves a floating window to a corner in layout coordinates. It joins the workspace that the
+/// output under its middle shows. The focus stays.
+/// ref: sway/tree/container.c:container_floating_move_to
+pub fn Tree.floating_move_to(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, x: f64, y: f64) fails { TreeError } {
+    if !floats(t, k) { fail TreeError.InvalidTarget {} }
+    place_at(mut t, mut a, k, x, y)
+    let .Some(c) = t.containers_map.get_view(k) else { return }
+    let .Some(old) = c.pending.workspace else { return } // hidden in the scratchpad
+    let .Some(new) = output_under(t, c.pending.geom).and_then { move o => shown_by(t, o) } else { return }
+    if new == old { return }
+    t.add_floating(new, k)?
+    if in_scratchpad(t, k) { set_transform(mut t, k, screen_of(t, .Some(new))) }
+    for ws in [old, new] { t.arrange_workspace(mut a, ws); t.detect_urgent(ws) }
+}
+
+/// `move left|right|up|down [PIXELS]` for a floating window. `move_direction` moves tiled ones.
+/// ref: sway/commands/move.c:cmd_move_in_direction
+pub fn Tree.floating_move_by(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, d: Direction, by: i32) fails { TreeError, Refused } {
+    let .Some(c) = t.containers_map.get_view(k) else { fail TreeError.NotFound {} }
+    if floats(t, k) && c.pending.fullscreen_mode != .None { fail Refused.Failure("Cannot move fullscreen floating container") }
+    let (g, step) = (c.pending.geom, if d.is_forward() { by.to_f64() } else { -by.to_f64() })
+    t.floating_move_to(mut a, k, if d.is_horizontal() { g.x + step } else { g.x }, if d.is_horizontal() { g.y } else { g.y + step })?
+}
+
+/// Where `move position` measures from: the window's workspace, or the focused one while the
+/// scratchpad hides it.
+priv fn position_base(t: Tree, k: std.SlotMap.Key<Container>) -> Rect fails { Refused } {
+    if !floats(t, k) { fail Refused.Failure("Only floating containers can be moved to an absolute position") }
+    box_of(t, if ws_of(t, k) is .Some(ws) { .Some(ws) } else { current_workspace(t, t.default_seat) })
+}
+/// `move [absolute] position center`. `absolute` means the middle of all outputs together.
+/// ref: sway/commands/move.c:cmd_move_to_position
+pub fn Tree.floating_center(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, absolute: bool) fails { TreeError, Refused } {
+    let base = position_base(t, k)?
+    let to = centred(.{ width: size_of(t, k, true), height: size_of(t, k, false) }, if absolute { t.rect } else { base })
+    t.floating_move_to(mut a, k, to.x, to.y)?
+}
+/// `move [absolute] position X Y`.
+/// ref: sway/commands/move.c:cmd_move_to_position
+pub fn Tree.floating_position(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, x: Amount, y: Amount, absolute: bool) fails { TreeError, Refused } {
+    let base = position_base(t, k)?
+    if x.unit == .Ppt || y.unit == .Ppt {
+        if t.container_is_scratchpad_hidden(k) { fail Refused.Failure("Cannot move a hidden scratchpad container by ppt") }
+        if absolute { fail Refused.Failure("Cannot move to absolute positions by ppt") }
+    }
+    let (px, py) = (if x.unit == .Ppt { base.width.to_i64() * x.n.to_i64() / 100 } else { x.n.to_i64() }, if y.unit == .Ppt { base.height.to_i64() * y.n.to_i64() / 100 } else { y.n.to_i64() })
+    let from = if absolute { Rect {} } else { base }
+    t.floating_move_to(mut a, k, (px + from.x.to_i64()).to_f64(), (py + from.y.to_i64()).to_f64())?
+}
+/// `move position mouse`. The pointer is at `x`, `y`; the window goes around it but stays on that output.
+/// ref: sway/commands/move.c:cmd_move_to_position_pointer
+pub fn Tree.floating_position_mouse(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, x: f64, y: f64) fails { TreeError, Refused } {
+    let _ = position_base(t, k)?
+    let (w, h) = (size_of(t, k, true), size_of(t, k, false))
+    let (left, top) = (x - w / 2.0, y - h / 2.0)
+    for o in t.outputs {
+        let .Some(out) = t.outputs_map.get_view(o) else { continue }
+        let r = to_frect(out.rect)
+        if x < r.x || y < r.y || x >= r.x + r.width || y >= r.y + r.height { continue }
+        left = std.f64.min(std.f64.max(left, r.x), r.x + r.width - w)
+        top = std.f64.min(std.f64.max(top, r.y), r.y + r.height - h)
+        break
+    }
+    t.floating_move_to(mut a, k, left, top)?
+}
+
+// ---- sticky
+
+/// `sticky enable|disable|toggle`. A sticky floating window goes along when its output shows
+/// another workspace, which `set_focus` sees to. The flag does nothing on a window that is tiled
+/// or inside a group.
+/// ref: sway/commands/sticky.c:cmd_sticky
+pub fn Tree.sticky_enable(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) fails { TreeError } { stick(mut t, mut a, k, .Some(true))? }
+pub fn Tree.sticky_disable(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) fails { TreeError } { stick(mut t, mut a, k, .Some(false))? }
+pub fn Tree.sticky_toggle(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) fails { TreeError } { stick(mut t, mut a, k, .None)? }
+priv fn stick(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, want: Option<bool>) fails { TreeError } {
+    if !t.is_live_container(k) { fail TreeError.NotFound {} }
+    edit(mut t, k) { mut c => c.is_sticky = want ?? !c.is_sticky }
+    let root = top_of(t, k)
+    if !(t.containers_map.get_view(root) is .Some(c) && c.is_sticky && floats(t, root)) { return }
+    let .Some(old) = ws_of(t, root) else { return } // hidden in the scratchpad
+    let .Some(shown) = output_of(t, .Workspace(old)).and_then { move o => shown_by(t, o) } else { return }
+    if shown == old { return }
+    t.add_floating(shown, root)?
+    t.arrange_workspace(mut a, shown)
+    t.consider_destroy(mut a, old)?
+}
+
+// ---- tests
+
+/// A window whose client chose the size that the oracle's terminal has.
+priv fn open_sized(mut t: Tree, mut a: Arranger, name: str) -> std.SlotMap.Key<Container> fails { TreeError } {
+    let k = open_view(mut t, mut a, name)?
+    edit(mut t, k) { mut c => c.natural_width = 696; c.natural_height = 491 }
+    k
+}
+
+// Numbers from oracle/sway-ipc/fixtures/{sticky_workspace_switch,layout_inside_floating_group_tabbed}.tree.json.
+test "floating takes the natural size and tiling goes back beside the focus" {
+    let (t, a, ws) = fixture_tree()?
+    t.arrange_root(mut a)
+    let (one, two, three) = (open_sized(mut t, mut a, "1")?, open_sized(mut t, mut a, "2")?, open_sized(mut t, mut a, "3")?)
+    t.changes.clear()
+    t.floating_toggle(mut a, .Container(one))?
+    assert shape(t, ws) == "H[2 3]" && focused(t) == "3" && boxes(t, one) == (rect(285, 431, 700, 520), rect(287, 458, 696, 491))
+    assert t.changes.len() == 1 && t.changes[0] is .WindowFloating(k) && k == one
+    t.policy.floating_max_width = 400
+    t.floating_enable(mut a, .Container(two))?
+    t.policy.floating_max_width = 0
+    assert boxes(t, two).1 == rect(435, 458, 400, 491) && boxes(t, three).0 == rect(0, 0, 1270, 1408)
+    t.floating_disable(mut a, .Container(one))?
+    t.floating_disable(mut a, .Container(two))?
+    assert shape(t, ws) == "H[3 2 1]" && widths(t, [one, two, three]) == [424.0, 423.0, 423.0]
+    // The whole workspace becomes one group, and its children stand for it.
+    t.floating_toggle(mut a, .Workspace(ws))?
+    let group = top_of(t, one)
+    assert shape(t, ws) == "H[]" && focused(t) == "H[3 2 1]" && boxes(t, group).0 == rect(317, 176, 635, 1056)
+    assert (try { t.floating_enable(mut a, .Workspace(ws))?; "" } catch { Refused.Failure(w) | Refused.Invalid(w) => w, _ => ? }) == "Can't float an empty workspace"
+    t.floating_toggle(mut a, .Container(one))?
+    assert shape(t, ws) == "H[H[3 2 1]]" && !t.container_is_floating(group)
+    // A client that draws its own frame loses ours while it floats.
+    edit(mut t, two) { mut c => c.using_csd = true }
+    t.floating_enable(mut a, .Container(two))?
+    assert boxes(t, two) == (rect(287, 458, 696, 491), rect(287, 458, 696, 491))
+    t.floating_disable(mut a, .Container(two))?
+    assert t.containers_map.get_view(two) is .Some(c) && c.pending.border == .Normal && t.check_invariants() is .None
+}
+
+// ref: sway/tree/container.c:floating_natural_resize
+test "each side of the natural size has its own limits" {
+    let (t, a, _, _) = two_outputs()?
+    let k = open_view(mut t, mut a, "c")?
+    for (w, h, want) in [(696i32, 0i32, rect(292, 335, 696, 50)), (0, 491, rect(602, 114, 75, 491)), (0, 0, rect(602, 335, 75, 50))] {
+        edit(mut t, k) { mut c => c.natural_width = w; c.natural_height = h }
+        t.floating_enable(mut a, .Container(k))?
+        assert boxes(t, k).1 == want
+        t.floating_disable(mut a, .Container(k))?
+    }
+}
+
+// Numbers from oracle/sway-ipc/fixtures/floating_move_absolute_crosses_output*.tree.json, where the two outputs are swapped.
+test "floating windows move by pixels, percent and pointer" {
+    let (t, a, one, two) = two_outputs()?
+    let k = open_sized(mut t, mut a, "c")?
+    t.floating_enable(mut a, .Container(k))?
+    assert boxes(t, k).0 == rect(290, 87, 700, 520)
+    t.floating_position(mut a, k, .{ n: 1290, unit: .Px }, .{ n: 20, unit: .Px }, true)?
+    assert boxes(t, k) == (rect(1290, 20, 700, 520), rect(1292, 47, 696, 491)) && ws_of(t, k) == .Some(two) && focused(t) == "c"
+    t.floating_move_by(mut a, k, .Left, 1010)? // its middle is on the left output again
+    t.floating_move_by(mut a, k, .Down, 7)?
+    assert boxes(t, k).0 == rect(280, 27, 700, 520) && ws_of(t, k) == .Some(one)
+    t.floating_position(mut a, k, .{ n: 50, unit: .Ppt }, .{ n: -5 }, false)?
+    assert boxes(t, k).0 == rect(640, -5, 700, 520)
+    t.floating_position_mouse(mut a, k, 2550.0, 100.0)? // it stays inside the output that the pointer is on
+    assert boxes(t, k).0 == rect(1860, 0, 700, 520) && ws_of(t, k) == .Some(two)
+    t.floating_center(mut a, k, false)?
+    assert boxes(t, k).0 == rect(1570, 100, 700, 520)
+    t.floating_center(mut a, k, true)?
+    assert boxes(t, k).0 == rect(930, 100, 700, 520) && ws_of(t, k) == .Some(two) // both outputs are as close, and it was last on this one
+    t.floating_position(mut a, k, .{ n: std.i32.MAX }, .{ n: std.i32.MIN }, false)?
+    assert ws_of(t, k) == .Some(two) && t.check_invariants() is .None
+    t.fullscreen_enable(mut a, .Container(k), false)?
+    assert (try { t.floating_move_by(mut a, k, .Left, 1)?; "" } catch { Refused.Failure(w) | Refused.Invalid(w) => w, _ => ? }) == "Cannot move fullscreen floating container"
+    assert (try { t.floating_center(mut a, children_of_ws(t, one)[0], false)?; "" } catch { Refused.Failure(w) | Refused.Invalid(w) => w, _ => ? }) == "Only floating containers can be moved to an absolute position"
+}
+
+// ref: oracle/sway-ipc/scenarios.toml:sticky, sticky_fullscreen_floating_workspace_switch
+test "sticky windows follow the workspace that their output shows" {
+    let (t, a, one, two) = two_outputs()?
+    let k = open_sized(mut t, mut a, "c")?
+    t.floating_enable(mut a, .Container(k))?
+    t.sticky_toggle(mut a, k)?
+    let three = t.switch_workspace(mut a, .Named("3"), true)?
+    assert ws_of(t, k) == .Some(three) && focused(t) == "#3"
+    t.focus_output(mut a, "R")? // another output changes nothing
+    assert ws_of(t, k) == .Some(three) && is_empty(t, three)
+    t.sticky_disable(mut a, k)?
+    t.focus_output(mut a, "L")?
+    let _ = t.switch_workspace(mut a, .Named("1"), true)?
+    assert ws_of(t, k) == .Some(three)
+    // From a workspace that is not shown, it comes to the one that is. That leaves nothing behind.
+    t.sticky_enable(mut a, k)?
+    assert ws_of(t, k) == .Some(one) && !t.workspaces_map.contains(three) && shown_by(t, t.outputs[1]) == .Some(two)
+    // Its fullscreen mode goes along.
+    t.fullscreen_enable(mut a, .Container(k), false)?
+    let four = t.switch_workspace(mut a, .Named("4"), true)?
+    assert t.workspaces_map.get_view(four) is .Some(w) && w.fullscreen == .Some(k) && boxes(t, k).0 == rect(0, 0, 1280, 720)
+    assert t.workspaces_map.get_view(one) is .Some(v) && v.fullscreen is .None && t.check_invariants() is .None
+}

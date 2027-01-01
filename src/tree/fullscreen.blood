@@ -1,0 +1,156 @@
+// Fullscreen: one owner for each workspace and one for the whole layout.
+// ref: sway/tree/container.c, sway/commands/fullscreen.c (88869399)
+namespace bloodward.tree
+
+// ---- commands
+
+/// `fullscreen enable|disable|toggle [global]`. A workspace has nothing to fill the screen with,
+/// so these do nothing there. Inside a hidden scratchpad group they act on the whole group.
+/// ref: sway/commands/fullscreen.c:cmd_fullscreen
+pub fn Tree.fullscreen_enable(mut t: Tree, mut a: Arranger, n: NodeRef, global: bool) fails { TreeError } { fullscreen_node(mut t, mut a, n, .Some(true), global)? }
+pub fn Tree.fullscreen_disable(mut t: Tree, mut a: Arranger, n: NodeRef) fails { TreeError } { fullscreen_node(mut t, mut a, n, .Some(false), false)? }
+/// Leaves either kind of fullscreen; `global` only says which kind to enter.
+pub fn Tree.fullscreen_toggle(mut t: Tree, mut a: Arranger, n: NodeRef, global: bool) fails { TreeError } { fullscreen_node(mut t, mut a, n, .None, global)? }
+
+priv fn fullscreen_node(mut t: Tree, mut a: Arranger, n: NodeRef, want: Option<bool>, global: bool) fails { TreeError } {
+    let .Container(at) = n else { return }
+    let k = if ws_of(t, at) is .None { top_of(t, at) } else { at }
+    let on = want ?? (fullscreen_of(t, k) == .None)
+    fill_screen(mut t, mut a, k, if !on { .None } else if global { .Global } else { .Workspace })?
+    t.arrange_root(mut a)
+}
+
+/// Changes the mode of `k` and moves the focus as that requires.
+/// ref: sway/tree/container.c:container_set_fullscreen
+priv fn fill_screen(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, mode: FullscreenMode) fails { TreeError } {
+    if fullscreen_of(t, k) == mode { return }
+    t.set_fullscreen(k, mode)?
+    focus_screen(mut t, mut a, k)?
+}
+/// Call after `k` changed its mode. A container that fills a workspace takes the focus if that
+/// workspace has it; otherwise it only becomes what the workspace focuses next.
+/// ref: sway/tree/container.c:container_fullscreen_workspace, container_fullscreen_global, container_fullscreen_disable
+priv fn focus_screen(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) fails { TreeError } {
+    for seat in t.seats_map.keys_view().to_vec() {
+        // A hidden scratchpad window can have the focus only while it covers every output.
+        if t.seat_focus(seat) is .Some(.Container(f)) && t.container_is_scratchpad_hidden(top_of(t, f)) && !inside(t, .Container(f), .Root) {
+            if last_focus(t, seat, .Root) is .Some(n) { t.set_focus(mut a, seat, n)? }
+        }
+        match fullscreen_of(t, k) {
+            .None => (),
+            .Global => if t.seat_focus(seat) is .Some(.Container(_)) { t.set_focus(mut a, seat, .Container(k))? },
+            .Workspace => if ws_of(t, k) is .Some(ws) {
+                if current_workspace(t, seat) == .Some(ws) { t.set_focus(mut a, seat, .Container(k))? }
+                else if last_focus(t, seat, .Root) is .Some(keep) { t.seat_set_raw_focus(seat, .Container(k))?; t.seat_set_raw_focus(seat, keep)? }
+            },
+        }
+    }
+}
+
+// ---- ownership
+
+/// Changes the mode of `k` and takes it from the containers in its way. The focus stays; commands
+/// use `fill_screen`. A hidden scratchpad window keeps the mode until it is shown.
+/// ref: sway/tree/container.c:container_set_fullscreen
+pub fn Tree.set_fullscreen(mut t: Tree, k: std.SlotMap.Key<Container>, mode: FullscreenMode) fails { TreeError } {
+    if !t.is_live_container(k) { fail TreeError.NotFound {} }
+    if fullscreen_of(t, k) == mode { return }
+    if mode == .None { exit_fullscreen(mut t, k); return }
+    let ws = ws_of(t, k)
+    if t.fullscreen_global is .Some(old) { exit_fullscreen(mut t, old) }
+    if mode == .Workspace && ws is .Some(wk) && t.workspaces_map.get_view(wk) is .Some(w) && w.fullscreen is .Some(old) { exit_fullscreen(mut t, old) }
+    exit_fullscreen(mut t, k)
+    edit(mut t, k) { mut c => c.saved_geom = c.pending.geom; c.pending.fullscreen_mode = mode }
+    if mode == .Global { t.fullscreen_global = .Some(k) } else if ws is .Some(wk) { edit_ws(mut t, wk) { mut w => w.fullscreen = .Some(k) } }
+    t.changes.push(.WindowFullscreen(k))
+}
+
+/// Ends any fullscreen mode of `k`. A floating window gets its old box back, or the middle of its
+/// workspace if it moved to another output meanwhile. Tiled ones wait for the next layout.
+/// ref: sway/tree/container.c:container_fullscreen_disable
+priv fn exit_fullscreen(mut t: Tree, k: std.SlotMap.Key<Container>) {
+    let .Some(c) = t.containers_map.get_view(k) else { return }
+    let (mode, ws, saved, floating) = (c.pending.fullscreen_mode, c.pending.workspace, c.saved_geom, floats(t, k))
+    if mode == .None { return }
+    if floating { edit(mut t, k) { mut c => c.pending.geom = saved } }
+    if mode == .Global { if t.fullscreen_global == .Some(k) { t.fullscreen_global = .None } }
+    else if ws is .Some(wk) {
+        edit_ws(mut t, wk) { mut w => if w.fullscreen == .Some(k) { w.fullscreen = .None } }
+        if floating && output_of(t, .Workspace(wk)) != output_under(t, saved) {
+            let middle = centred(saved, box_of(t, ws))
+            edit(mut t, k) { mut c => c.pending.geom = middle }
+        }
+    }
+    // It was fullscreen from the start and made to float later, so it never had a box. The mode is
+    // still on here, and a fullscreen window has no frame: as in Sway, the client is that much smaller.
+    if floating && (saved.width == 0.0 || saved.height == 0.0) { resize_and_center(mut t, k, 0) }
+    edit(mut t, k) { mut c => c.pending.fullscreen_mode = .None }
+    t.changes.push(.WindowFullscreen(k))
+}
+
+// ---- tests
+
+test "a floating window returns from fullscreen to its old box" {
+    let (t, a, one, two) = two_outputs()?
+    let k = open_sized(mut t, mut a, "c")?
+    t.floating_enable(mut a, .Container(k))?
+    t.floating_position(mut a, k, .{ n: 10 }, .{ n: 20 }, false)?
+    let (home, screen) = (boxes(t, k), rect(0, 0, 1280, 720))
+    for global in [false, true] {
+        t.fullscreen_toggle(mut a, .Container(k), global)?
+        assert boxes(t, k) == (if global { (t.rect, t.rect) } else { (screen, screen) })
+        // Nothing that happens meanwhile replaces the saved box.
+        t.resize_set(mut a, k, .{ n: 300 }, .{ n: 300 })?
+        t.arrange_root(mut a)
+        t.fullscreen_toggle(mut a, .Container(k), global)?
+        assert boxes(t, k) == home && focused(t) == "c"
+    }
+    // On another output, it goes to the middle.
+    t.fullscreen_enable(mut a, .Container(k), false)?
+    t.move_container(mut a, .Container(k), .Output("R"), true)?
+    assert boxes(t, k).0 == rect(1280, 0, 1280, 720) && t.workspaces_map.get_view(two) is .Some(w) && w.fullscreen == .Some(k)
+    t.fullscreen_disable(mut a, .Container(k))?
+    assert boxes(t, k).0 == rect(1570, 100, 700, 520) && t.workspaces_map.get_view(one) is .Some(v) && v.fullscreen is .None && t.check_invariants() is .None
+}
+
+// ref: sway/tree/container.c:container_fullscreen_disable
+test "a window that mapped fullscreen gets a floating box when it leaves" {
+    let (t, a, _) = fixture_tree()?
+    t.arrange_root(mut a)
+    let k = open_sized(mut t, mut a, "1")?
+    edit(mut t, k) { mut c => c.pending.geom = .{} }
+    t.set_fullscreen(k, .Workspace)?
+    t.floating_enable(mut a, .Container(k))?
+    t.fullscreen_disable(mut a, .Container(k))?
+    assert boxes(t, k) == (rect(287, 458, 696, 491), rect(289, 485, 692, 462)) // the frame takes its space from the client
+}
+
+test "fullscreen has one owner and the focus stays on what can be seen" {
+    let (t, a, one, two) = two_outputs()?
+    let (p, q) = (children_of_ws(t, one)[0], children_of_ws(t, one)[1])
+    t.changes.clear()
+    t.fullscreen_enable(mut a, .Container(p), false)?
+    assert focused(t) == "a" && t.changes.len() == 2 && t.changes[0] is .WindowFullscreen(k) && k == p
+    t.fullscreen_enable(mut a, .Container(q), true)?
+    assert fullscreen_of(t, p) == .Workspace && t.fullscreen_global == .Some(q) && focused(t) == "b" // one of each may be
+    t.fullscreen_enable(mut a, .Container(q), false)?
+    assert fullscreen_of(t, p) == .None && t.fullscreen_global is .None && fullscreen_of(t, q) == .Workspace && t.check_invariants() is .None
+    t.fullscreen_toggle(mut a, .Workspace(two), false)? // nothing to do
+    // A hidden window may cover everything. The focus leaves it with the mode.
+    t.move_to_scratchpad(mut a, .Container(q))?
+    assert fullscreen_of(t, q) == .None && focused(t) == "a"
+    t.fullscreen_enable(mut a, .Container(q), true)?
+    assert focused(t) == "b" && ws_of(t, q) is .None && boxes(t, q).1 == t.rect
+    t.fullscreen_disable(mut a, .Container(q))?
+    assert focused(t) == "a" && t.container_is_scratchpad_hidden(q)
+    // A child of a hidden group stands for the group, which keeps the mode when it is shown.
+    t.scratchpad_show(mut a, q)?
+    t.split_node(mut a, .Container(q), .Some(.Horiz))?
+    t.scratchpad_hide(mut a, top_of(t, q))?
+    t.fullscreen_enable(mut a, .Container(q), false)?
+    assert fullscreen_of(t, top_of(t, q)) == .Workspace && focused(t) == "a"
+    t.scratchpad_toggle(mut a, .None)?
+    assert t.workspaces_map.get_view(one) is .Some(w) && w.fullscreen == .Some(top_of(t, q)) && focused(t) == "b"
+    t.scratchpad_toggle(mut a, .None)? // hiding ends the mode
+    assert fullscreen_of(t, top_of(t, q)) == .None && focused(t) == "a" && t.check_invariants() is .None
+}

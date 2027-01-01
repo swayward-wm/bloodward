@@ -60,7 +60,11 @@ pub struct Container {
     /// The client draws its own frame. `saved_border` is what it gets back when it stops, or tiles.
     pub using_csd: bool = false, pub saved_border: Border = .None,
     pub prev_split_layout: Layout = .None, pub is_sticky: bool = false, pub scratchpad: bool = false,
-    pub saved_geom: FRect = FRect {}, pub width_fraction: f64 = 0.0, pub height_fraction: f64 = 0.0,
+    /// `saved_geom` is the box from before fullscreen. `transform` is the box that the place of a
+    /// scratchpad window counts from, set while the usable area of its output began at `transform_at`.
+    pub saved_geom: FRect = FRect {}, pub transform: Rect = Rect {}, pub transform_at: Rect = Rect {},
+    /// The size the client chose when it mapped. A side it left open is 0, and floats at the smallest size.
+    pub natural_width: i32 = 0, pub natural_height: i32 = 0, pub width_fraction: f64 = 0.0, pub height_fraction: f64 = 0.0,
     pub alpha: f64 = 1.0, pub urgent: bool = false, pub urgent_timer: bool = false, pub marks: Vec<str> = [],
     pub dirty: bool = false, pub destroying: bool = false, pub txn_refs: u32 = 0u32,
 }
@@ -217,47 +221,16 @@ pub fn Tree.sibling_index(t: Tree, k: std.SlotMap.Key<Container>) -> Option<u64>
     }
 }
 
-// ref: sway/tree/container.c:container_fullscreen_disable, container_set_fullscreen
-priv fn Tree.fullscreen_disable(mut t: Tree, k: std.SlotMap.Key<Container>) {
-    let .Some(cv) = t.containers_map.get_view(k) else { return }
-    let (fs, ws_opt) = (cv.pending.fullscreen_mode, cv.pending.workspace)
-    if fs == .None { return }
-    if fs == .Workspace && ws_opt is .Some(wk) { let _ = try_upd<Workspace>(mut t.workspaces_map, wk) { mut w => if w.fullscreen == .Some(k) { w.fullscreen = .None } } }
-    else if fs == .Global && t.fullscreen_global == .Some(k) { t.fullscreen_global = .None }
-    let _ = try_upd<Container>(mut t.containers_map, k) { mut c => c.pending.fullscreen_mode = .None }; t.mark_dirty(.Container(k))
-}
-pub fn Tree.set_fullscreen(mut t: Tree, k: std.SlotMap.Key<Container>, mode: FullscreenMode) fails { TreeError } {
-    let (destroying, cur_fs, ws_opt) = match t.containers_map.get_view(k) { .Some(c) => (c.destroying, c.pending.fullscreen_mode, c.pending.workspace), .None => fail TreeError.NotFound {} }
-    if destroying { fail TreeError.NotFound {} }; if cur_fs == mode { return }
-    match mode {
-        .None => t.fullscreen_disable(k),
-        .Workspace => {
-            if t.fullscreen_global is .Some(gk) { t.fullscreen_disable(gk) }
-            if ws_opt is .Some(wk) {
-                let prev: Option<std.SlotMap.Key<Container>> = match t.workspaces_map.get_view(wk) { .Some(w) => w.fullscreen, .None => .None }
-                if prev is .Some(pk) { t.fullscreen_disable(pk) }
-                let _ = try_upd<Workspace>(mut t.workspaces_map, wk) { mut w => w.fullscreen = .Some(k) }
-            }
-            let _ = try_upd<Container>(mut t.containers_map, k) { mut c => c.pending.fullscreen_mode = .Workspace }; t.mark_dirty(.Container(k))
-        },
-        .Global => {
-            if t.fullscreen_global is .Some(gk) { t.fullscreen_disable(gk) }
-            if cur_fs == .Workspace { t.fullscreen_disable(k) }
-            t.fullscreen_global = .Some(k)
-            let _ = try_upd<Container>(mut t.containers_map, k) { mut c => c.pending.fullscreen_mode = .Global }; t.mark_dirty(.Container(k))
-        },
-    }
-}
 // ref: sway/tree/container.c:container_handle_fullscreen_reparent
 priv fn Tree.repair_fullscreen_reparent(mut t: Tree, k: std.SlotMap.Key<Container>) {
     let (fs, ws_opt) = match t.containers_map.get_view(k) { .Some(c) => (c.pending.fullscreen_mode, c.pending.workspace), .None => return }
     match (fs, ws_opt) {
         (.Workspace, .Some(ws_k)) => {
             let prev = match t.workspaces_map.get_view(ws_k) { .Some(w) => w.fullscreen, .None => return }
-            if prev == .Some(k) { return }; if prev is .Some(pk) { t.fullscreen_disable(pk) }
+            if prev == .Some(k) { return }; if prev is .Some(pk) { exit_fullscreen(mut t, pk) }
             let _ = try_upd<Workspace>(mut t.workspaces_map, ws_k) { mut w => w.fullscreen = .Some(k) }
         },
-        (.Global, .Some(_)) => { if t.fullscreen_global is .Some(gk) && gk != k { t.fullscreen_disable(gk) }; t.fullscreen_global = .Some(k) },
+        (.Global, .Some(_)) => { if t.fullscreen_global is .Some(gk) && gk != k { exit_fullscreen(mut t, gk) }; t.fullscreen_global = .Some(k) },
         _ => (),
     }
 }
@@ -338,7 +311,7 @@ pub fn Tree.replace_container(mut t: Tree, old_k: std.SlotMap.Key<Container>, ne
     if old_k == new_k || t.has_ancestor(old_k, new_k) { fail TreeError.Cycle {} }
     let .Some(ov0) = t.containers_map.get_view(old_k) else { fail TreeError.NotFound {} }
     let (fs, wf, hf, attached) = (ov0.pending.fullscreen_mode, ov0.width_fraction, ov0.height_fraction, ov0.pending.parent.is_some() || ov0.pending.workspace.is_some())
-    if fs != .None { t.fullscreen_disable(old_k) }
+    if fs != .None { exit_fullscreen(mut t, old_k) }
     if attached {
         t.detach_if_attached(new_k)?
         let .Some(ov) = t.containers_map.get_view(old_k) else { fail TreeError.NotFound {} }
@@ -422,8 +395,8 @@ pub fn Tree.swap_containers(mut t: Tree, a: std.SlotMap.Key<Container>, b: std.S
     let (pb, wsb, fb, fsb, gb, wfb, hfb) = (bv.pending.parent, bv.pending.workspace, t.container_is_floating(b), bv.pending.fullscreen_mode, bv.pending.geom, bv.width_fraction, bv.height_fraction)
     let .Some(ia) = t.sibling_index(a) else { fail TreeError.InvalidTarget {} }
     let .Some(ib) = t.sibling_index(b) else { fail TreeError.InvalidTarget {} }
-    if fsa != .None { t.fullscreen_disable(a) }
-    if fsb != .None { t.fullscreen_disable(b) }
+    if fsa != .None { exit_fullscreen(mut t, a) }
+    if fsb != .None { exit_fullscreen(mut t, b) }
     let _ = try_upd<Container>(mut t.containers_map, a) { mut c => c.pending.geom = gb; c.width_fraction = wfb; c.height_fraction = hfb }
     let _ = try_upd<Container>(mut t.containers_map, b) { mut c => c.pending.geom = ga; c.width_fraction = wfa; c.height_fraction = hfa }
     if pa == pb && wsa == wsb && !fa && !fb {
@@ -551,6 +524,13 @@ pub fn Tree.check_invariants(t: Tree) -> Option<str> {
             if !seen.insert(kid) { return .Some("duplicate owner") }
             if !(t.containers_map.get_view(kid) is .Some(kc) && !kc.destroying && kc.pending.parent == .Some(ck) && kc.pending.workspace == c.pending.workspace) { return .Some("child forward mismatch") }
         }
+    }
+    for ck in t.scratchpad { if !(t.containers_map.get_view(ck) is .Some(c) && !c.destroying && c.scratchpad) { return .Some("stale scratchpad entry") } }
+    for ck in t.containers_map.keys_view() {
+        let .Some(c) = t.containers_map.get_view(ck) else { continue }
+        let queued = t.scratchpad.filter({ k => k == ck }).len()
+        if queued != (if c.scratchpad { 1 } else { 0 }) { return .Some("scratchpad queue mismatch") }
+        if c.scratchpad && (c.destroying || c.pending.parent.is_some() || (c.pending.workspace.is_some() && !t.container_is_floating(ck))) { return .Some("scratchpad window is not a floating root") }
     }
     for wk in t.workspaces_map.keys_view() {
         let .Some(w) = t.workspaces_map.get_view(wk) else { continue }

@@ -46,12 +46,12 @@ priv fn flatten(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) fai
     }
 }
 priv fn unwrap_one(mut t: Tree, mut a: Arranger, group: std.SlotMap.Key<Container>, child: std.SlotMap.Key<Container>) fails { TreeError } {
-    let (mode, hides) = (fullscreen_of(t, group), leave_scratchpad(mut t, group))
-    t.set_fullscreen(group, .None)?
+    let (mode, pad, home) = (fullscreen_of(t, group), in_scratchpad(t, group), ws_of(t, group))
+    if pad { give_up(mut t, mut a, group)? } else { t.set_fullscreen(group, .None)? }
     t.replace_container(group, child)?
+    if pad { hand_over(mut t, mut a, child, home)? }
     fill_screen(mut t, mut a, child, mode)?
     t.destroy_container(mut a, group)?
-    if hides { join_scratchpad(mut t, child) }
 }
 
 /// Gives every changed part of the tree its new boxes.
@@ -82,13 +82,18 @@ pub fn Tree.split_node(mut t: Tree, mut a: Arranger, n: NodeRef, layout: Option<
     match n {
         .Container(k) => {
             if t.container_is_scratchpad_hidden(top_of(t, k)) && fullscreen_of(t, k) != .Global { fail Refused.Failure("Cannot split a hidden scratchpad container") }
-            let mode = fullscreen_of(t, k)
+            let (mode, pad, home, had_focus) = (fullscreen_of(t, k), in_scratchpad(t, k), ws_of(t, k), t.seat_focus(t.default_seat) == .Some(.Container(k)))
+            let box = if t.containers_map.get_view(k) is .Some(c) { c.pending.geom } else { FRect {} }
+            if pad { give_up(mut t, mut a, k)? }
             let wrap = t.split_container(k, to)?
-            if wrap != k {
-                // The group takes over the window's place on the screen and in the scratchpad.
-                if mode != .None && t.seat_focus(t.default_seat) != .Some(.Container(k)) { t.set_fullscreen(wrap, .None)?; fill_screen(mut t, mut a, wrap, mode)? }
-                if leave_scratchpad(mut t, k) { join_scratchpad(mut t, wrap) }
-            }
+            // The group takes over the window's place on the screen and in the scratchpad.
+            if pad {
+                edit(mut t, wrap) { mut c => c.pending.geom = box }
+                hand_over(mut t, mut a, wrap, home)?
+                fill_screen(mut t, mut a, wrap, mode)?
+                if mode != .None && had_focus { t.seat_set_raw_focus(t.default_seat, .Container(wrap))?; t.set_focus(mut a, t.default_seat, .Container(k))? }
+                else if !had_focus && wrap != k && t.seat_focus(t.default_seat) == .Some(.Container(k)) { t.seat_set_raw_focus(t.default_seat, .Container(wrap))? }
+            } else if wrap != k && mode != .None && !had_focus { focus_screen(mut t, mut a, wrap)? }
             arrange_all(mut t, mut a, [ws_node(ws_of(t, k))])
         },
         .Workspace(k) => { split_workspace(mut t, mut a, k, to)?; arrange_all(mut t, mut a, [.Some(n)]) },
@@ -296,8 +301,7 @@ priv fn squash(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) -> i
 
 /// `move container to workspace|output|mark ...`. On a workspace, it moves all that is tiled
 /// there. The focus stays behind. Without `auto`, naming the current workspace never means the
-/// last one. Fails with `InvalidTarget` when either end is hidden in the scratchpad: show it,
-/// or move to the scratchpad, instead.
+/// last one. A window hidden in the scratchpad shows up, and a mark on one means the scratchpad.
 /// ref: sway/commands/move.c:cmd_move_container
 pub fn Tree.move_container(mut t: Tree, mut a: Arranger, n: NodeRef, to: MoveTarget, auto: bool) fails { TreeError, Refused } {
     let k = match n {
@@ -309,7 +313,6 @@ pub fn Tree.move_container(mut t: Tree, mut a: Arranger, n: NodeRef, to: MoveTar
         _ => fail TreeError.InvalidTarget {},
     }
     if fullscreen_of(t, k) == .Global { fail Refused.Failure("Can't move fullscreen global container") }
-    if t.container_is_scratchpad_hidden(top_of(t, k)) { fail TreeError.InvalidTarget {} }
     let (seat, parent, old_ws, old_out) = (t.default_seat, parent_con(t, k), ws_of(t, k), output_of(t, .Container(k)))
     let sticky = t.containers_map.get_view(top_of(t, k)) is .Some(c) && c.is_sticky && in_floating(t, k)
     let dest: NodeRef = match to {
@@ -326,11 +329,13 @@ pub fn Tree.move_container(mut t: Tree, mut a: Arranger, n: NodeRef, to: MoveTar
         },
         .Mark(mark) => { let .Some(c) = t.container_by_mark(mark) else { fail Refused.Failure("Mark '$mark' not found") }; .Container(c) },
     }
-    if dest is .Container(c) && t.container_is_scratchpad_hidden(c) { fail TreeError.InvalidTarget {} }
+    if dest is .Container(c) && t.container_is_scratchpad_hidden(c) { t.move_to_scratchpad(mut a, n)?; return }
     let new_out = output_of(t, dest)
     if sticky && old_out is .Some(_) && new_out == old_out { fail stay_sticky() }
     let shown: Option<std.SlotMap.Key<Workspace>> = if new_out != old_out { new_out.and_then { move o => shown_by(t, o) } } else { .None }
     let focus = t.seat_focus(seat)
+    // While a hidden window covers every output, there is no workspace to show this one on.
+    if t.container_is_scratchpad_hidden(top_of(t, k)) && current_workspace(t, seat) is .Some(_) { t.detach_container(k)?; t.scratchpad_show(mut a, k)? }
     match dest { .Workspace(ws) => move_to_ws(mut t, mut a, k, ws)?, .Container(c) => move_beside(mut t, mut a, k, c)?, _ => () }
     // The other output goes on showing what it showed.
     let now = new_out.and_then { move o => shown_by(t, o) }
@@ -372,7 +377,9 @@ priv fn move_to_ws(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, 
         let (from, to) = (box_of(t, old), box_of(t, .Some(ws)))
         let crosses = old.and_then { move w => output_of(t, .Workspace(w)) } != output_of(t, .Workspace(ws))
         t.add_floating(ws, k)?
-        if crosses && fullscreen_of(t, k) == .None { edit(mut t, k) { mut c => c.pending.geom = follow(c.pending.geom, from, to) } }
+        let refit = crosses && fullscreen_of(t, k) == .None
+        if refit { floating_fix_coordinates(mut t, mut a, k, from, to) }
+        if crosses && t.containers_map.get_view(k) is .Some(c) && c.scratchpad { set_transform(mut t, k, if refit { to } else { c.transform }) }
     } else if is_empty(t, ws) && !t.container_is_view(k) {
         // A group that lands on an empty workspace becomes that workspace.
         t.detach_container(k)?
@@ -419,35 +426,33 @@ priv fn after_move(mut t: Tree, k: std.SlotMap.Key<Container>, old: Option<std.S
 // ---- swap
 
 /// `swap container with ...`. Places, sizes, fullscreen modes and scratchpad membership trade
-/// owners; the focus stays at the place it was. Both must be on a workspace.
+/// owners; the focus stays at the place it was. A child of a hidden group has no place to trade.
 /// ref: sway/commands/swap.c:cmd_swap, sway/tree/container.c:container_swap
 pub fn Tree.swap(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, other: std.SlotMap.Key<Container>) fails { TreeError, Refused } {
     if k == other { fail Refused.Failure("Cannot swap a container with itself") }
     if t.has_ancestor(k, other) || t.has_ancestor(other, k) { fail Refused.Failure("Cannot swap ancestor and descendant") }
+    let ((pad1, hid1), (pad2, hid2)) = ((in_scratchpad(t, k), t.container_is_scratchpad_hidden(k)), (in_scratchpad(t, other), t.container_is_scratchpad_hidden(other)))
+    if (ws_of(t, k) is .None && !hid1) || (ws_of(t, other) is .None && !hid2) { fail TreeError.InvalidTarget {} }
+    if hid1 { t.scratchpad_show(mut a, k)? }
+    if hid2 { t.scratchpad_show(mut a, other)? }
     let (.Some(ws1), .Some(ws2)) = (ws_of(t, k), ws_of(t, other)) else { fail TreeError.InvalidTarget {} }
+    if pad1 { scratchpad_remove(mut t, k) }
+    if pad2 { scratchpad_remove(mut t, other) }
     let (seat, mode1, mode2) = (t.default_seat, fullscreen_of(t, k), fullscreen_of(t, other))
     let (was, back) = (t.seat_focus(seat), previous_name(t))
     let shown = [output_of(t, .Workspace(ws1)).and_then { move o => shown_by(t, o) }, output_of(t, .Workspace(ws2)).and_then { move o => shown_by(t, o) }]
-    let (pad1, pad2) = (leave_scratchpad(mut t, k), leave_scratchpad(mut t, other))
     t.set_fullscreen(k, .None)?; t.set_fullscreen(other, .None)?
     t.swap_containers(k, other)?
     for ws in shown { if ws is .Some(w) && !t.is_visible(w) && last_focus(t, seat, .Workspace(w)) is .Some(n) { t.set_focus(mut a, seat, n)? } }
     if was is .Some(.Container(f)) { swap_focus(mut t, mut a, k, other, f)? }
     let _ = try_upd<Seat>(mut t.seats_map, seat) { mut s => s.prev_workspace_name = back.clone() }
-    if pad1 { join_scratchpad(mut t, other) }
-    if pad2 { join_scratchpad(mut t, k) }
+    if pad1 { t.scratchpad_add(mut a, other)?; if !hid1 { t.scratchpad_show(mut a, other)? } }
+    if pad2 { t.scratchpad_add(mut a, k)?; if !hid2 { t.scratchpad_show(mut a, k)? } }
     fill_screen(mut t, mut a, other, mode1)?; fill_screen(mut t, mut a, k, mode2)?
     sync_active(mut t)
     let (p1, p2) = (parent_of(t, .Container(k)), parent_of(t, .Container(other)))
     arrange_all(mut t, mut a, [p1, if p1 == p2 { .None } else { p2 }])
 }
-/// Returns whether `k` was a scratchpad window. Its partner then has to join.
-priv fn leave_scratchpad(mut t: Tree, k: std.SlotMap.Key<Container>) -> bool {
-    if !vec_remove_item<std.SlotMap.Key<Container>>(mut t.scratchpad, k) { return false }
-    edit(mut t, k) { mut c => c.scratchpad = false }
-    true
-}
-priv fn join_scratchpad(mut t: Tree, k: std.SlotMap.Key<Container>) { edit(mut t, k) { mut c => c.scratchpad = true }; t.scratchpad.push(k) }
 /// `one` and `two` have traded places; `focus` had the focus before that.
 /// ref: sway/tree/container.c:swap_focus
 priv fn swap_focus(mut t: Tree, mut a: Arranger, one: std.SlotMap.Key<Container>, two: std.SlotMap.Key<Container>, focus: std.SlotMap.Key<Container>) fails { TreeError } {
@@ -556,6 +561,7 @@ priv fn resize_floating(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Contain
     let shift = match edge { .Width | .Height => -grow / 2, .Edge(d) => if d.is_forward() { 0 } else { -grow } }
     stretch(mut t, k, along, shift.to_f64(), size_of(t, k, along) + grow.to_f64())
     stretch(mut t, k, !along, 0.0, size_of(t, k, !along) + across.to_f64())
+    keep_saved(t, mut a, k)
     t.arrange_container(mut a, k)
 }
 priv fn stretch(mut t: Tree, k: std.SlotMap.Key<Container>, horizontal: bool, shift: f64, size: f64) {
@@ -580,7 +586,7 @@ pub fn Tree.resize_set(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Containe
             stretch(mut t, k, horizontal, -((px.to_f64() - size).to_i32() / 2).to_f64(), px.to_f64())
         } else { resize_tiled(mut t, mut a, k, if horizontal { .Width } else { .Height }, (px.to_f64() - size).to_i32()) }
     }
-    if floating { t.arrange_container(mut a, k) }
+    if floating { keep_saved(t, mut a, k); t.arrange_container(mut a, k) }
 }
 
 // ---- marks, borders and titles
@@ -623,7 +629,7 @@ pub fn Tree.set_border(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Containe
         "csd" => if can_csd { .Csd } else { fail Refused.Invalid("This window doesn't support client side decorations") },
         _ => fail Refused.Invalid("Expected 'border <none|normal|pixel|csd|toggle>' or 'border pixel <px>'"),
     }
-    let (px, inner, full) = (width ?? c.pending.border_thickness, c.pending.content, c.pending.fullscreen_mode != .None)
+    let px = width ?? c.pending.border_thickness
     let floating = floats(t, k)
     edit(mut t, k) { mut c =>
         if border == .Csd && !c.using_csd { c.saved_border = c.pending.border }
@@ -634,10 +640,7 @@ pub fn Tree.set_border(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Containe
     }
     if floating {
         // The client keeps its box, and the frame grows around it.
-        // ref: sway/tree/container.c:container_set_geometry_from_content
-        let edge = if border == .None || border == .Csd || full { 0.0 } else { px.to_f64() }
-        let top = if border == .Normal && !full { a.titlebar_height.to_f64() } else { edge }
-        edit(mut t, k) { mut c => c.pending.geom = .{ x: inner.x - edge, y: inner.y - top, width: inner.width + edge * 2.0, height: inner.height + top + edge } }
+        fit_frame(mut t, k, a.titlebar_height)
     }
     t.arrange_container(mut a, k)
 }
@@ -796,7 +799,7 @@ test "swap trades places and keeps the focus where it was" {
     t.focus_output(mut a, "R")?
     let c = open_view(mut t, mut a, "c")?
     t.add_floating(two, c)?
-    join_scratchpad(mut t, c)
+    enlist(mut t, c)
     fill_screen(mut t, mut a, c, .Workspace)?
     t.swap(mut a, c, here_k[0])?
     assert shape(t, one) == "H[c b]" && shape(t, two) == "H[]" && t.container_is_floating(here_k[0]) && focused(t) == "a"

@@ -1,0 +1,317 @@
+// The scratchpad: floating windows that can be hidden. `Tree.scratchpad` is the queue that `show`
+// takes them from. Shown ones stay in it. Hidden ones have no workspace.
+// ref: sway/tree/root.c, sway/commands/{scratchpad,move}.c (88869399)
+namespace bloodward.tree
+
+// ---- commands
+
+/// `move scratchpad`. On a workspace, all that is tiled there goes as one group. A window that is
+/// already in the scratchpad is hidden.
+/// ref: sway/commands/move.c:cmd_move_to_scratchpad
+pub fn Tree.move_to_scratchpad(mut t: Tree, mut a: Arranger, n: NodeRef) fails { TreeError, Refused } {
+    let k = match n {
+        .Container(k) => float_root(t, k),
+        .Workspace(ws) => {
+            if t.workspaces_map.get_view(ws) is .Some(w) && w.tiling.is_empty() { fail Refused.Invalid("Can't move an empty workspace to the scratchpad") }
+            wrap_workspace(mut t, ws)?
+        },
+        _ => fail TreeError.InvalidTarget {},
+    }
+    if in_scratchpad(t, k) { t.scratchpad_hide(mut a, k)? } else { t.scratchpad_add(mut a, k)? }
+}
+
+/// `scratchpad show`. With criteria, `target` is a match, and this shows or hides that one.
+/// Without, it hides the focused scratchpad window, or focuses another on this workspace, or
+/// shows the first in the queue.
+/// ref: sway/commands/scratchpad.c:cmd_scratchpad, scratchpad_toggle_auto, scratchpad_toggle_container
+pub fn Tree.scratchpad_toggle(mut t: Tree, mut a: Arranger, target: Option<NodeRef>) fails { TreeError, Refused } {
+    if t.scratchpad.is_empty() { fail Refused.Invalid("Scratchpad is empty") }
+    let here = current_workspace(t, t.default_seat)
+    if target is .Some(n) {
+        let .Container(at) = n else { fail Refused.Invalid("Container is not in scratchpad.") }
+        let k = float_root(t, at)
+        if !in_scratchpad(t, k) { fail Refused.Invalid("Container is not in scratchpad.") }
+        if here is .Some(_) && ws_of(t, k) == here { t.scratchpad_hide(mut a, k)? } else { t.scratchpad_show(mut a, k)?; t.changes.push(.WindowMove(k)) }
+        return
+    }
+    let .Some(ws) = here else { return }
+    let focus = if t.seat_focus(t.default_seat) is .Some(.Container(f)) { Option.Some(float_root(t, f)) } else { Option<std.SlotMap.Key<Container>>.None }
+    if focus is .Some(k) && in_scratchpad(t, k) { t.scratchpad_hide(mut a, k)?; return }
+    let floating = if t.workspaces_map.get_view(ws) is .Some(w) { w.floating.clone() } else { [] }
+    for k in floating { if in_scratchpad(t, k) { t.scratchpad_show(mut a, k)?; return } }
+    // Sway also looks for one on another workspace, but tests `pending.parent`, which no
+    // scratchpad window has. So one of those comes here only when it is its turn.
+    let k = t.scratchpad[0]
+    t.scratchpad_show(mut a, k)?
+    t.changes.push(.WindowMove(k))
+}
+
+// ---- membership
+
+priv fn in_scratchpad(t: Tree, k: std.SlotMap.Key<Container>) -> bool { t.containers_map.get_view(k) is .Some(c) && c.scratchpad }
+
+/// Floats a window, hides it, and focuses what its workspace focused before it.
+/// ref: sway/tree/root.c:root_scratchpad_add_container
+pub fn Tree.scratchpad_add(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) fails { TreeError } {
+    let .Some(ws) = ws_of(t, k) else { fail TreeError.InvalidTarget {} }
+    if in_scratchpad(t, k) { fail TreeError.InvalidTarget {} }
+    let (parent, screen) = (parent_con(t, k), screen_of(t, .Some(ws)))
+    fill_screen(mut t, mut a, k, .None)?
+    if !floats(t, k) {
+        set_floating(mut t, mut a, k, true)?
+        default_size(mut t, k, a.titlebar_height)
+        place_in_middle(mut t, mut a, k)
+    }
+    t.detach_container(k)?
+    enlist(mut t, k)
+    edit(mut t, k) { mut c => c.transform = screen }
+    let next: Option<NodeRef> = .None
+    if parent is .Some(p) && t.is_live_container(p) { t.arrange_container(mut a, p); next = last_focus(t, t.default_seat, .Container(p)) }
+    if next is .None { t.arrange_workspace(mut a, ws); next = last_focus(t, t.default_seat, .Workspace(ws)) }
+    if next is .Some(n) { t.set_focus(mut a, t.default_seat, n)? }
+    t.changes.push(.WindowMove(k))
+}
+priv fn enlist(mut t: Tree, k: std.SlotMap.Key<Container>) { edit(mut t, k) { mut c => c.scratchpad = true }; t.scratchpad.push(k) }
+
+/// Takes a window out of the queue. It stays where it is, so a hidden one needs a new place.
+/// ref: sway/tree/root.c:root_scratchpad_remove_container
+priv fn scratchpad_remove(mut t: Tree, k: std.SlotMap.Key<Container>) {
+    edit(mut t, k) { mut c => c.scratchpad = false }
+    if vec_remove_item<std.SlotMap.Key<Container>>(mut t.scratchpad, k) { t.changes.push(.WindowMove(k)) }
+}
+/// Call before another container replaces a scratchpad window: it leaves fullscreen, comes to the
+/// focused workspace as `scratchpad_show` does, and gives up its place in the queue.
+/// ref: sway/tree/container.c:container_replace
+priv fn give_up(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) fails { TreeError } {
+    fill_screen(mut t, mut a, k, .None)?
+    t.scratchpad_show(mut a, k)?
+    scratchpad_remove(mut t, k)
+}
+/// Call after `to` replaced it: `to` goes last in the queue and back to `home`, where the old one
+/// was before `give_up`. Without a home, it is hidden.
+/// ref: sway/tree/container.c:container_replace, sway/tree/root.c:root_scratchpad_add_container
+priv fn hand_over(mut t: Tree, mut a: Arranger, to: std.SlotMap.Key<Container>, home: Option<std.SlotMap.Key<Workspace>>) fails { TreeError } {
+    let (seat, at) = (t.default_seat, ws_of(t, to))
+    let screen = screen_of(t, at)
+    t.detach_container(to)?
+    enlist(mut t, to)
+    t.changes.push(.WindowMove(to))
+    if home is .Some(h) {
+        // Showing the old one may have ended its workspace. Sway then loses the window; here it stays.
+        let ws = if t.workspaces_map.get_view(h) is .Some(w) && !w.destroying { h } else { at ?? h }
+        t.add_floating(ws, to)?
+        // Sway leaves the focus on it even where it cannot be seen. Here its workspace is shown.
+        if at != .Some(ws) && last_focus(t, seat, .Container(to)) is .Some(n) {
+            refocus(mut t, mut a, seat, n)?
+            if obstructing(t, to) is .Some(_) && at is .Some(w) && last_focus(t, seat, .Workspace(w)) is .Some(seen) { t.set_focus(mut a, seat, seen)? }
+        }
+    } else if at is .Some(w) {
+        t.arrange_workspace(mut a, w)
+        if last_focus(t, seat, .Workspace(w)) is .Some(n) { t.set_focus(mut a, seat, n)? }
+    }
+    set_transform(mut t, to, screen)
+}
+/// Sets the box that the place of a scratchpad window counts from.
+priv fn set_transform(mut t: Tree, k: std.SlotMap.Key<Container>, box: Rect) { let at = area_corner(t, ws_of(t, k)); edit(mut t, k) { mut c => c.transform = box; c.transform_at = at } }
+priv fn area_corner(t: Tree, ws: Option<std.SlotMap.Key<Workspace>>) -> Rect { if ws is .Some(k) && output_of(t, .Workspace(k)) is .Some(o) && t.outputs_map.get_view(o) is .Some(out) { .{ x: out.usable_area.x, y: out.usable_area.y } } else { .{} } }
+
+// ---- show and hide
+
+/// Shows a window, and the group around it, on the focused workspace and focuses it. Whatever is
+/// fullscreen there makes way. It may be on another workspace already.
+/// ref: sway/tree/root.c:root_scratchpad_show
+pub fn Tree.scratchpad_show(mut t: Tree, mut a: Arranger, at: std.SlotMap.Key<Container>) fails { TreeError } {
+    let (seat, k) = (t.default_seat, top_of(t, at))
+    let .Some(ws) = current_workspace(t, seat) else { return }
+    let .Some(c) = t.containers_map.get_view(k) else { fail TreeError.NotFound {} }
+    let old = c.pending.workspace
+    // Once the usable area of a shown window's output has moved, its place counts from that output.
+    // Sway sees to that in arrange_workspace.
+    let from = if old is .Some(_) && area_corner(t, old) != c.transform_at { screen_of(t, old) } else { c.transform }
+    if t.workspaces_map.get_view(ws) is .Some(w) && w.fullscreen is .Some(fs) { fill_screen(mut t, mut a, fs, .None)? }
+    if t.fullscreen_global is .Some(fs) { fill_screen(mut t, mut a, fs, .None)? }
+    if old is .Some(o) {
+        t.detach_container(k)?
+        // What that workspace focuses next has to come before the workspace itself.
+        if last_focus(t, seat, .Workspace(o)) is .Some(n) { t.seat_set_raw_focus(seat, n)? }
+    }
+    t.add_floating(ws, k)?
+    let screen = screen_of(t, .Some(ws))
+    if screen.width > 0 { floating_fix_coordinates(mut t, mut a, k, from, screen) }
+    set_transform(mut t, k, screen)
+    t.arrange_workspace(mut a, ws)
+    if last_focus(t, seat, .Container(k)) is .Some(n) { t.set_focus(mut a, seat, n)? }
+    if old is .Some(o) { t.consider_destroy(mut a, o)? }
+    t.raise_floating(k)?
+}
+
+/// Hides a shown scratchpad window and puts it last in the queue.
+/// ref: sway/tree/root.c:root_scratchpad_hide
+pub fn Tree.scratchpad_hide(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) fails { TreeError } {
+    if !in_scratchpad(t, k) { fail TreeError.InvalidTarget {} }
+    let .Some(ws) = ws_of(t, k) else { return }
+    let (seat, screen) = (t.default_seat, screen_of(t, .Some(ws)))
+    let held = last_focus(t, seat, .Root) is .Some(f) && (f == .Container(k) || inside(t, f, .Container(k)))
+    for x in subtree(t, k) { fill_screen(mut t, mut a, x, .None)? }
+    t.detach_container(k)?
+    edit(mut t, k) { mut c => c.transform = screen }
+    t.arrange_workspace(mut a, ws)
+    if held && last_focus(t, seat, .Workspace(ws)) is .Some(n) { t.set_focus(mut a, seat, n)? }
+    if vec_remove_item<std.SlotMap.Key<Container>>(mut t.scratchpad, k) { t.scratchpad.push(k) }
+    t.changes.push(.WindowMove(k))
+}
+
+// ---- tests
+
+/// The queue, with `*` on the windows that are shown.
+priv fn queue(t: Tree) -> str { std.text.join(t.scratchpad.map { k => "${t.title_text(k)}${if t.container_is_scratchpad_hidden(k) { "" } else { "*" }}" }, " ") }
+
+// Numbers from oracle/sway-ipc/fixtures/scratchpad_{split_floating_enable_keeps_scratchpad,hidden}.tree.json.
+test "scratchpad windows take turns" {
+    let (t, a, ws) = fixture_tree()?
+    t.arrange_root(mut a)
+    let (one, two, _) = (open_sized(mut t, mut a, "1")?, open_sized(mut t, mut a, "2")?, open_sized(mut t, mut a, "3")?)
+    assert (try { t.scratchpad_toggle(mut a, .None)?; "" } catch { Refused.Failure(w) | Refused.Invalid(w) => w, _ => ? }) == "Scratchpad is empty"
+    t.move_to_scratchpad(mut a, .Container(one))?
+    t.move_to_scratchpad(mut a, .Container(two))?
+    // A tiled window gets the default size, not its own.
+    assert queue(t) == "1 2" && shape(t, ws) == "H[3]" && focused(t) == "3" && boxes(t, one).0 == rect(315, 161, 639, 1085)
+    t.changes.clear()
+    for (want, focus) in [("1* 2", "1"), ("2 1", "3"), ("2* 1", "2")] {
+        t.scratchpad_toggle(mut a, .None)?
+        assert queue(t) == want && focused(t) == focus && t.check_invariants() is .None
+    }
+    assert t.changes.len() == 6 && t.changes[0] is .WindowFocus(_) && t.changes[1] is .WindowMove(k) && k == one
+    // One that is already here gets the focus first.
+    t.focus_mode(mut a, here(t), .Some(false))?
+    t.scratchpad_toggle(mut a, .None)?
+    assert queue(t) == "2* 1" && focused(t) == "2"
+    // Criteria pick the window, and a window inside a group means the group.
+    t.scratchpad_toggle(mut a, .Some(.Container(one)))?
+    t.split_node(mut a, .Container(one), .Some(.Vert))?
+    assert queue(t) == "2* V[1]*" && parent_con(t, one) is .Some(_)
+    t.scratchpad_toggle(mut a, .Some(.Container(one)))?
+    assert queue(t) == "2* V[1]" && focused(t) == "2"
+    assert (try { t.scratchpad_toggle(mut a, .Some(.Workspace(ws)))?; "" } catch { Refused.Failure(w) | Refused.Invalid(w) => w, _ => ? }) == "Container is not in scratchpad."
+    assert (try { t.floating_disable(mut a, .Container(one))?; "" } catch { Refused.Failure(w) | Refused.Invalid(w) => w, _ => ? }) == "Can't change floating on hidden scratchpad container"
+    // Tiling one takes it out. `split none` hands the place of the group to the window.
+    t.floating_toggle(mut a, .Container(two))?
+    t.focus_container(mut a, one)?
+    t.unsplit(mut a, .Container(one))?
+    assert queue(t) == "1*" && shape(t, ws) == "H[3 2]" && focused(t) == "1" && t.container_is_floating(one)
+    t.move_to_scratchpad(mut a, .Workspace(ws))?
+    assert queue(t) == "1* H[3 2]" && shape(t, ws) == "H[]" && focused(t) == "1" && t.check_invariants() is .None
+    assert (try { t.move_to_scratchpad(mut a, .Workspace(ws))?; "" } catch { Refused.Failure(w) | Refused.Invalid(w) => w, _ => ? }) == "Can't move an empty workspace to the scratchpad"
+}
+
+test "scratchpad windows keep their place between outputs and workspaces" {
+    let (t, a, one, two) = two_outputs()?
+    resize_second(mut t, mut a)
+    let k = open_sized(mut t, mut a, "c")?
+    t.floating_enable(mut a, .Container(k))?
+    t.floating_position(mut a, k, .{ n: 0 }, .{ n: 0 }, false)?
+    t.move_to_scratchpad(mut a, .Container(k))?
+    t.focus_output(mut a, "R")?
+    t.scratchpad_toggle(mut a, .None)?
+    assert ws_of(t, k) == .Some(two) && boxes(t, k).0 == rect(1105, -130, 700, 520) // the middle goes from 350, 260 to half of that
+    // Shown elsewhere, it comes here when it is its turn, and its old workspace goes.
+    let three = t.switch_workspace(mut a, .Named("3"), true)?
+    t.scratchpad_toggle(mut a, .None)?
+    assert ws_of(t, k) == .Some(three) && !t.workspaces_map.contains(two) && queue(t) == "c*"
+    // Swapping hands over the place in the queue, and a hidden partner stays hidden.
+    t.scratchpad_hide(mut a, k)?
+    t.focus_output(mut a, "L")?
+    let b = children_of_ws(t, one)[1]
+    t.swap(mut a, k, b)?
+    assert queue(t) == "b" && shape(t, one) == "H[a c]" && t.check_invariants() is .None
+    // A mark on a hidden window means the scratchpad; moving a hidden window shows it.
+    t.mark(b, "m", .{})?
+    t.move_container(mut a, .Container(k), .Mark("m"), true)?
+    assert queue(t) == "b c" && shape(t, one) == "H[a]" && focused(t) == "a"
+    t.move_container(mut a, .Container(k), .Workspace(.Named("3")), true)?
+    assert queue(t) == "b c*" && ws_of(t, k) == .Some(three) && focused(t) == "a" && t.check_invariants() is .None
+}
+// ref: sway/tree/container.c:container_replace
+test "splitting a shown scratchpad window uncovers and focuses it" {
+    let (t, a, one, two) = two_outputs()?
+    let b = children_of_ws(t, one)[1]
+    let k = open_sized(mut t, mut a, "c")?
+    t.move_to_scratchpad(mut a, .Container(k))?
+    t.scratchpad_toggle(mut a, .None)?
+    let home = boxes(t, k).0
+    t.fullscreen_enable(mut a, .Container(b), false)?
+    assert focused(t) == "b"
+    t.split_node(mut a, .Container(k), .Some(.Vert))?
+    assert fullscreen_of(t, b) == .None && t.seat_focus(t.default_seat) == .Some(.Container(top_of(t, k))) && queue(t) == "V[c]*" && boxes(t, top_of(t, k)).0 == home && t.check_invariants() is .None
+    // `split none` does the same.
+    t.fullscreen_enable(mut a, .Container(b), false)?
+    t.unsplit(mut a, .Container(k))?
+    assert fullscreen_of(t, b) == .None && focused(t) == "c" && queue(t) == "c*" && boxes(t, k).0 == home && t.check_invariants() is .None
+    // From another output, it is split where it was. The focus goes there, and the fullscreen window on this one makes way.
+    t.focus_output(mut a, "R")?
+    let d = open_view(mut t, mut a, "d")?
+    t.fullscreen_enable(mut a, .Container(d), false)?
+    t.split_node(mut a, .Container(k), .Some(.Horiz))?
+    assert fullscreen_of(t, d) == .None && t.seat_focus(t.default_seat) == .Some(.Container(top_of(t, k))) && ws_of(t, k) == .Some(one) && boxes(t, top_of(t, k)).0 == home && t.check_invariants() is .None
+    // A fullscreen window there stays in front, and then the focus does not go behind it.
+    t.fullscreen_enable(mut a, .Container(b), false)?
+    t.focus_output(mut a, "R")?
+    t.unsplit(mut a, .Container(k))?
+    assert fullscreen_of(t, b) == .Workspace && focused(t) == "d" && ws_of(t, k) == .Some(one) && t.check_invariants() is .None
+    // Alone on a workspace that is not shown, it comes here, because showing it ends that workspace.
+    t.move_container(mut a, .Container(k), .Workspace(.Named("3")), true)?
+    t.split_node(mut a, .Container(k), .Some(.Vert))?
+    assert named(t, "3") is .None && ws_of(t, k) == .Some(two) && t.seat_focus(t.default_seat) == .Some(.Container(top_of(t, k))) && t.check_invariants() is .None
+    // A hidden one stays hidden, with the mode that covers everything.
+    t.unsplit(mut a, .Container(k))?
+    t.scratchpad_hide(mut a, k)?
+    t.fullscreen_enable(mut a, .Container(k), true)?
+    t.split_node(mut a, .Container(k), .Some(.Vert))?
+    assert queue(t) == "V[c]" && t.fullscreen_global == .Some(top_of(t, k)) && focused(t) == "c" && t.check_invariants() is .None
+    t.fullscreen_disable(mut a, .Container(k))?
+    t.unsplit(mut a, .Container(k))?
+    assert queue(t) == "c" && focused(t) == "d" && t.check_invariants() is .None
+}
+
+// ref: sway/commands/move.c:container_move_to_workspace, sway/tree/arrange.c:arrange_workspace
+test "a shown scratchpad window comes back from an output with a bar to where it was" {
+    for shift in [0i32, 100] {
+        let (t, a, _, two) = two_outputs()?
+        let _ = try_upd<Output>(mut t.outputs_map, t.outputs[1]) { mut o => o.usable_area = rect(1280, 120, 1280, 600) }
+        t.arrange_root(mut a)
+        let k = open_sized(mut t, mut a, "c")?
+        t.floating_enable(mut a, .Container(k))?
+        t.move_to_scratchpad(mut a, .Container(k))?
+        t.scratchpad_toggle(mut a, .None)?
+        t.floating_position(mut a, k, .{ n: 0 }, .{ n: 0 }, false)?
+        assert boxes(t, k).0 == rect(0, 0, 700, 520)
+        t.move_container(mut a, .Container(k), .Output("R"), true)?
+        assert boxes(t, k).0 == rect(1280, 76, 700, 520) && ws_of(t, k) == .Some(two)
+        // Once its output has moved, places count from the whole output again.
+        let _ = try_upd<Output>(mut t.outputs_map, t.outputs[1]) { mut o => o.rect.x = 1280 + shift; o.usable_area.x = 1280 + shift }
+        t.arrange_root(mut a)
+        t.scratchpad_show(mut a, k)?
+        assert boxes(t, k).0 == rect(0, if shift == 0 { 0 } else { 76 }, 700, 520) && t.check_invariants() is .None
+    }
+}
+
+test "the audit finds bad scratchpad entries" {
+    let (t, _, one, _) = two_outputs()?
+    let (k, b) = (children_of_ws(t, one)[0], children_of_ws(t, one)[1])
+    t.add_floating(one, k)?
+    enlist(mut t, k)
+    assert t.check_invariants() is .None
+    t.scratchpad.push(k)
+    assert t.check_invariants() is .Some(_)
+    t.scratchpad = [k, b] // not a member
+    assert t.check_invariants() is .Some(_)
+    let gone = t.create_group(.Horiz)?
+    t.begin_destroy_container(gone)?
+    t.scratchpad = [k, gone]
+    assert t.check_invariants() == .Some("stale scratchpad entry")
+}
+/// Makes the right output half as large.
+priv fn resize_second(mut t: Tree, mut a: Arranger) {
+    let _ = try_upd<Output>(mut t.outputs_map, t.outputs[1]) { mut o => o.rect = rect(1280, 0, 640, 360); o.usable_area = o.rect }
+    t.arrange_root(mut a)
+}

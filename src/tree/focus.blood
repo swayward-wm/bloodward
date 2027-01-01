@@ -55,6 +55,8 @@ pub enum Change {
     WorkspaceUrgent(std.SlotMap.Key<Workspace>)
     WindowFocus(std.SlotMap.Key<Container>)
     WindowMove(std.SlotMap.Key<Container>)
+    WindowFloating(std.SlotMap.Key<Container>)
+    WindowFullscreen(std.SlotMap.Key<Container>)
     WindowMark(std.SlotMap.Key<Container>)
     WindowUrgent(std.SlotMap.Key<Container>)
     WindowTitle(std.SlotMap.Key<Container>)
@@ -251,24 +253,6 @@ priv fn last_workspace(t: Tree, seat: std.SlotMap.Key<Seat>) -> Option<std.SlotM
     .None
 }
 
-/// Makes `k` fullscreen. It takes the focus if its workspace has it; otherwise it only becomes
-/// what that workspace focuses next.
-/// ref: sway/tree/container.c:container_set_fullscreen, container_fullscreen_workspace, container_fullscreen_global
-priv fn fill_screen(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, mode: FullscreenMode) fails { TreeError } {
-    if fullscreen_of(t, k) == mode { return }
-    t.set_fullscreen(k, mode)?
-    for seat in t.seats_map.keys_view().to_vec() {
-        match mode {
-            .None => (),
-            .Global => if t.seat_focus(seat) is .Some(.Container(_)) { t.set_focus(mut a, seat, .Container(k))? },
-            .Workspace => if ws_of(t, k) is .Some(ws) {
-                if current_workspace(t, seat) == .Some(ws) { t.set_focus(mut a, seat, .Container(k))? }
-                else if last_focus(t, seat, .Root) is .Some(keep) { t.seat_set_raw_focus(seat, .Container(k))?; t.seat_set_raw_focus(seat, keep)? }
-            },
-        }
-    }
-}
-
 // ---- outputs by direction
 
 /// The output beside `from`, measured from a point on it: the nearest one that way, or the
@@ -317,12 +301,12 @@ priv fn output_named(t: Tree, name: str) -> Option<std.SlotMap.Key<Output>> {
 
 // ---- focus commands
 
-/// `focus` with criteria. A fullscreen container in the way loses its mode. Show a hidden
-/// scratchpad window before you call this.
+/// `focus` with criteria. It shows a hidden scratchpad window, and a fullscreen container in the
+/// way loses its mode.
 /// ref: sway/commands/focus.c:cmd_focus
 pub fn Tree.focus_container(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) fails { TreeError } {
-    if t.container_is_scratchpad_hidden(top_of(t, k)) { fail TreeError.InvalidTarget {} }
-    if obstructing(t, k) is .Some(fs) { t.set_fullscreen(fs, .None)?; t.arrange_root(mut a) }
+    if t.container_is_scratchpad_hidden(top_of(t, k)) { t.scratchpad_show(mut a, k)? }
+    if obstructing(t, k) is .Some(fs) { fill_screen(mut t, mut a, fs, .None)?; t.arrange_root(mut a) }
     t.set_focus(mut a, t.default_seat, .Container(k))?
     raise_top(mut t, k)?
 }
