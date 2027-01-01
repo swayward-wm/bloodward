@@ -1,0 +1,89 @@
+namespace bloodward.ffi
+
+pub const EV_REQUEST: u32 = 0
+pub const EV_BIND: u32 = 1
+pub const EV_SYNC: u32 = 2
+pub const EV_GONE: u32 = 3
+pub const EV_CLIENT: u32 = 4
+pub const EV_CLIENT_GONE: u32 = 5
+
+/// One callback, flattened. `args`/`bytes` are ranges into the batch's shared arenas.
+@derive(Copy)
+pub struct Event {
+    pub kind: u32
+    pub iface: u32
+    pub op: u32
+    pub client: u64
+    pub target: u64
+    priv arg_at: u64
+    priv arg_len: u64
+    priv byte_at: u64
+    priv byte_len: u64
+}
+
+/// The queue half behind `std.hot`: C appends here while Blood drains the other half.
+pub struct Batch {
+    pub events: Vec<Event>
+    priv args: Vec<u64>
+    priv bytes: Vec<u8>
+}
+
+pub fn Batch.new() -> Batch {
+    Batch { events: Vec.with_capacity(512), args: Vec.with_capacity(2048), bytes: Vec.with_capacity(4096) }
+}
+pub fn Batch.args_of(b: Batch, e: Event) -> [u64] { b.args.view_of()[e.arg_at..e.arg_at + e.arg_len] }
+pub fn Batch.bytes_of(b: Batch, e: Event) -> [u8] { b.bytes.view_of()[e.byte_at..e.byte_at + e.byte_len] }
+pub fn Batch.clear(mut b: Batch) {
+    b.events.clear()
+    b.args.clear()
+    b.bytes.clear()
+}
+pub fn Batch.push(mut b: Batch, kind: u32, iface: u32, op: u32, client: u64, target: u64, args: [u64], bytes: [u8]) {
+    b.events.push(Event {
+        kind, iface, op, client, target
+        arg_at: b.args.len(), arg_len: args.len()
+        byte_at: b.bytes.len(), byte_len: bytes.len()
+    })
+    for a in args { b.args.push(a) }
+    for x in bytes { b.bytes.push(x) }
+}
+
+/// Copy callback slices before C returns. `bw_flush`, `bw_error` and shutdown can
+/// also call this synchronously: never call the shim with the queue box borrowed.
+@c_fn("bw_on_event")
+pub fn on_event(q: u64, kind: u32, iface: u32, op: u32, client: u64, target: u64, args: [u64], bytes: [u8]) {
+    std.hot.with_box_mut<Batch, ()>(q) { (mut b: Batch) -> () => b.push(kind, iface, op, client, target, args, bytes) }
+}
+
+pub fn queue_new() -> u64 { std.hot.box_new<Batch>(Batch.new()) }
+
+/// Swaps the filled half out for the drained `spare`. No C runs between the two calls.
+pub fn queue_swap(q: u64, move spare: Batch) -> Batch {
+    spare.clear()
+    let full = std.hot.box_take<Batch>(q)
+    std.hot.box_put<Batch>(q, move spare)
+    full
+}
+
+namespace bloodward.ffi.tests
+
+test "queue_swap" {
+    let q = bloodward.ffi.queue_new()
+    bloodward.ffi.on_event(q, bloodward.ffi.EV_REQUEST, 5, 3, 1, 2, [7, 8], std.bytes.of_str("ab"))
+    bloodward.ffi.on_event(q, bloodward.ffi.EV_GONE, 5, 0, 1, 2, [], [])
+    let first = bloodward.ffi.queue_swap(q, bloodward.ffi.Batch.new())
+    bloodward.ffi.on_event(q, bloodward.ffi.EV_BIND, 9, 0, 1, 4, [12, 2], [])
+    assert first.events.len() == 2
+    let request = first.events[0]
+    assert request.kind == bloodward.ffi.EV_REQUEST && request.iface == 5 && request.op == 3
+    assert request.client == 1 && request.target == 2
+    assert first.args_of(request).len() == 2 && first.args_of(request)[1] == 8
+    assert first.bytes_of(request).len() == 2 && first.bytes_of(request)[0] == 97
+    assert first.events[1].kind == bloodward.ffi.EV_GONE && first.args_of(first.events[1]).is_empty()
+    let second = bloodward.ffi.queue_swap(q, move first)
+    assert second.events.len() == 1 && second.events[0].kind == bloodward.ffi.EV_BIND
+    assert second.args_of(second.events[0])[0] == 12
+    let empty = bloodward.ffi.queue_swap(q, move second)
+    assert empty.events.is_empty()
+    std.hot.box_drop<bloodward.ffi.Batch>(q)
+}
