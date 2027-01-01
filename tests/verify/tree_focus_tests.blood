@@ -1,0 +1,50 @@
+// Parent focus x seat isolation (Spec 04 §1). Histories are latest first, of 0=group, 1 and 2=its leaves, 3=split around 1, 4=workspace.
+namespace bloodward.verify_tests
+@derive(Eq, Hash) priv struct FocusState { h: Vec<Vec<u8>>, split: bool, swapped: bool, lost: bool }
+@derive(Copy, Eq) priv enum FocusAct { Pick(u64, u8), Up(u64), Down(u64), Swap, Split, Unsplit }
+// mutant: 1=parent focus forgets a leaf, 2=seats share a history, 3=a new split goes last, 4=a dead split stays.
+@derive(Copy) priv struct FocusModel { mutant: u8 = 0u8 }
+priv fn over(n: u8, split: bool) -> u8 { if n == 0u8 { 4u8 } else if n == 1u8 && split { 3u8 } else { 0u8 } }
+priv fn front(mut h: Vec<u8>, n: u8) { h.retain { x => x != n }; h.push(n); for i in 1..h.len() { h.swap(0, i) } }
+priv fn select(mut h: Vec<u8>, n: u8, split: bool) { if h[0] == n { return }; let at = n; while at != 4u8 { at = over(at, split); front(mut h, at) }; front(mut h, n) }
+priv fn leaves(h: Vec<u8>) -> Vec<u8> { h.filter { x => x == 1u8 || x == 2u8 } }
+impl verify.Named<FocusAct> for FocusModel { fn action_name(_m: Self, a: FocusAct) -> str { match a { .Pick(s, n) => "pick_${s}_${n}", .Up(s) => "up_$s", .Down(s) => "down_$s", .Swap => "swap", .Split => "split", .Unsplit => "unsplit" } } }
+impl verify.Model<FocusState, FocusAct> for FocusModel {
+    fn init(_m: Self, mut out: Vec<FocusState>) { out.push(FocusState { h: [[4u8, 1u8, 2u8, 0u8], [4u8, 1u8, 2u8, 0u8]], split: false, swapped: false, lost: false }) }
+    fn actions(_m: Self, s: FocusState, mut out: Vec<FocusAct>) { for i in 0u64..2u64 { out.push(.Pick(i, 1u8)); out.push(.Pick(i, 2u8)); out.push(.Down(i)); if s.h[i][0] != 4u8 { out.push(.Up(i)) } }; out.push(.Swap); out.push(if s.split { .Unsplit } else { .Split }) }
+    fn step(m: Self, s: FocusState, act: FocusAct) -> Option<FocusState> {
+        let (n, who) = (s.clone(), match act { .Pick(i, _) | .Up(i) | .Down(i) => i, _ => 2u64 })
+        match act {
+            .Pick(i, k) => select(mut n.h[i], k, s.split), .Swap => n.swapped = !s.swapped,
+            .Up(i) => { select(mut n.h[i], over(s.h[i][0], s.split), s.split); if m.mutant == 1u8 { n.h[i].retain { x => x != 2u8 }; n.h[i].push(2u8) } },
+            .Down(i) => { let kid = s.h[i].find_index { x => x != 4u8 && over(x, s.split) == s.h[i][0] }; if kid is .Some(at) { select(mut n.h[i], s.h[i][at], s.split) } },
+            .Split => { n.split = true; for i in 0u64..2u64 { n.h[i].push(3u8) }; if s.h[0][0] == 1u8 && m.mutant != 3u8 { front(mut n.h[0], 3u8); front(mut n.h[0], 1u8) } },
+            .Unsplit => { n.split = false; for i in 0u64..2u64 { if m.mutant != 4u8 { n.h[i].retain { x => x != 3u8 } }; if s.h[i][0] == 3u8 { select(mut n.h[i], leaves(s.h[i])[0], false) } } },
+        }
+        if m.mutant == 2u8 && who < 2u64 { n.h[1u64 - who] = n.h[who].clone() }; n.lost = (who < 2u64 && n.h[1u64 - who] != s.h[1u64 - who]) || (act is .Up(_) && leaves(n.h[who]) != leaves(s.h[who])); .Some(n)
+    }
+    fn check(_m: Self, s: FocusState, mut broken: Vec<verify.FailureId>) {
+        for h in s.h { if h.contains(3u8) != s.split || h.len() != (if s.split { 5u64 } else { 4u64 }) { broken.push(verify.FailureId.invariant("seat", .Custom("stale_focus"))) } }; if s.lost { broken.push(verify.FailureId.invariant("seat", .Custom("lost_history"))) }
+        let ahead = s.h[0].filter({ x => x == 2u8 || x == 3u8 }); if s.split && s.h[0][0] == 1u8 && ahead[0] != 3u8 { broken.push(verify.FailureId.invariant("seat", .Custom("split_order"))) }
+    }
+}
+priv struct FocusSut { t: bloodward.tree.Tree, a: bloodward.tree.Arranger, seats: Vec<std.SlotMap.Key<bloodward.tree.Seat>>, nodes: Vec<bloodward.tree.NodeRef> }
+priv fn FocusSut.new() -> FocusSut { let s = FocusSut { t: bloodward.tree.Tree.new(), a: bloodward.tree.Arranger.new(27), seats: [], nodes: [] }; try { focus_setup(mut s)? } catch { e => assert "$e" == "" }; s }
+priv fn focus_setup(mut s: FocusSut) fails { bloodward.tree.TreeError } { s.seats = [s.t.default_seat, s.t.seats_map.insert(bloodward.tree.Seat { name: "seat1" })]; let out = s.t.add_output("O", .{ width: 1280, height: 720 }, true)?; let ws = s.t.create_workspace(out, "1")?
+    let (a, b) = (s.t.create_view(1, "a", "a")?, s.t.create_view(2, "b", "b")?); s.t.insert_tiling(ws, a, 0)?; s.t.insert_tiling(ws, b, 1)?; let g = s.t.workspace_wrap_children(ws)?; s.nodes = [.Container(g), .Container(a), .Container(b), .Root, .Workspace(ws)] }
+priv fn focus_step(mut s: FocusSut, act: FocusAct) fails { bloodward.tree.TreeError, bloodward.tree.Refused } {
+    s.t.default_seat = s.seats[if act is .Up(1) | .Down(1) { 1 } else { 0 }]; let head = s.t.seat_focus(s.t.default_seat) ?? .Root; let (.Container(a), .Container(b)) = (s.nodes[1], s.nodes[2]) else { return }
+    match act {
+        .Pick(i, k) => s.t.set_focus(mut s.a, s.seats[i], s.nodes[k.to_u64()])?, .Up(_) => if head is .Container(k) { s.t.focus_parent(mut s.a, k)? }, .Down(_) => s.t.focus_child(mut s.a, head)?,
+        .Swap => s.t.swap(mut s.a, if s.nodes[3] is .Container(w) { w } else { a }, b)?, .Unsplit => { s.t.unsplit(mut s.a, s.nodes[1])?; s.nodes[3] = .Root },
+        .Split => { s.t.split_node(mut s.a, s.nodes[1], .Some(.Vert))?; if s.t.containers_map.get_view(a) is .Some(c) && c.pending.parent is .Some(w) { s.nodes[3] = .Container(w) } },
+    }
+}
+impl verify.Sut<FocusState, FocusAct> for FocusSut {
+    fn reset(mut s: Self) { s = FocusSut.new() } fn apply(mut s: Self, act: FocusAct) fails { verify.Refused } { try { focus_step(mut s, act)? } catch { _ => fail verify.Refused {} }; if s.t.check_invariants().is_some() { fail verify.Refused {} } }
+    fn observe(s: Self) -> FocusState { FocusState { h: s.seats.map { k => match s.t.seats_map.get_view(k) { .Some(x) => x.focus_stack.map { n => (s.nodes.find_index { m => m == n } ?? 9).to_u8() }, .None => [] } }, split: s.nodes[3] != .Root, swapped: s.nodes[2] is .Container(b) && s.t.sibling_index(b) == .Some(0), lost: false } }
+}
+test "tree_focus proved and conforms" {
+    let sp = verify.spec<FocusModel, FocusState, FocusAct>(FocusModel {}); let space = prove_graph<FocusModel, FocusState, FocusAct>(sp, "tree_focus"); assert space.states_len() > 100; let sut = FocusSut.new(); sp.conform(space, mut sut, name: "tree_focus_sut")
+    let breaks: Vec<verify.BreakVerdict> = []; for (m, kind) in [(1u8, "lost_history"), (2u8, "lost_history"), (3u8, "split_order"), (4u8, "stale_focus")] { breaks.push(mutant_caught<FocusModel, FocusState, FocusAct>("mutant_$m", verify.spec<FocusModel, FocusState, FocusAct>(FocusModel { mutant: m }), "seat", kind)) }; verify.assert_all_break(breaks)
+}

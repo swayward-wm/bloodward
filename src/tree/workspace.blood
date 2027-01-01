@@ -1,0 +1,446 @@
+// Workspaces: finding, making, switching, moving and dropping them.
+// ref: sway/tree/workspace.c, sway/commands/{workspace,rename}.c (88869399)
+namespace bloodward.tree
+
+/// `workspace NAME output ...` and `workspace NAME gaps ...`. A gap without a value keeps the
+/// global one.
+/// ref: include/sway/config.h:workspace_config
+pub struct WorkspaceRule {
+    pub name: str
+    /// Most wanted first.
+    pub outputs: Vec<str> = []
+    pub inner: Option<i32> = .None
+    pub top: Option<i32> = .None
+    pub right: Option<i32> = .None
+    pub bottom: Option<i32> = .None
+    pub left: Option<i32> = .None
+}
+
+/// How a command names a workspace. `Number` keeps the whole text after `number`: a workspace
+/// that has to be made gets it as its name.
+@derive(Eq) pub enum WorkspaceRef { Named(str), Number(str), Next, Prev, NextOnOutput, PrevOnOutput, Current, BackAndForth }
+
+// ---- names
+
+/// ref: sway/tree/workspace.c:workspace_get_number
+priv fn number_of(name: str) -> Option<i64> {
+    let end = digits_end(name)
+    if end == 0 { return .None }
+    let n = std.num.parse_i64(name[0..end]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if n > std.i32.MAX.to_i64() { .None } else { .Some(n) }
+}
+priv fn digits_end(s: str) -> u64 { let i = 0u64; while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i = i + 1 }; i }
+priv fn ws_number(t: Tree, k: std.SlotMap.Key<Workspace>) -> Option<i64> { if t.workspaces_map.get_view(k) is .Some(w) { number_of(w.name) } else { .None } }
+
+/// Every workspace on an enabled output, in the order that `next` and `prev` walk.
+priv fn all_workspaces(t: Tree) -> Vec<std.SlotMap.Key<Workspace>> {
+    let all: Vec<std.SlotMap.Key<Workspace>> = []
+    for o in t.outputs { if t.outputs_map.get_view(o) is .Some(out) { for k in out.workspaces { all.push(k) } } }
+    all
+}
+/// Names match in any case. Numbers match when the leading digits do.
+/// ref: sway/tree/workspace.c:workspace_by_name, workspace_by_number
+priv fn named(t: Tree, name: str) -> Option<std.SlotMap.Key<Workspace>> {
+    for k in all_workspaces(t) { if t.workspaces_map.get_view(k) is .Some(w) && std.text.eq_ignore_ascii_case(w.name, name) { return .Some(k) } }
+    .None
+}
+priv fn numbered(t: Tree, name: str) -> Option<std.SlotMap.Key<Workspace>> {
+    let digits = name[0..digits_end(name)]
+    for k in all_workspaces(t) { if t.workspaces_map.get_view(k) is .Some(w) && w.name[0..digits_end(w.name)] == digits { return .Some(k) } }
+    .None
+}
+
+/// The workspace a command means, if it exists.
+pub fn Tree.find_workspace(t: Tree, which: WorkspaceRef) -> Option<std.SlotMap.Key<Workspace>> {
+    match which {
+        .Named(name) => return named(t, name),
+        .Number(name) => return numbered(t, name),
+        .BackAndForth => return if previous_name(t) is .Some(name) { named(t, name) } else { .None },
+        _ => (),
+    }
+    let .Some(here) = current_workspace(t, t.default_seat) else { return .None }
+    match which {
+        .Next => step(t, here, true),
+        .Prev => step(t, here, false),
+        .NextOnOutput | .PrevOnOutput => {
+            let .Some(k) = output_of(t, .Workspace(here)) else { return .None }
+            let .Some(o) = t.outputs_map.get_view(k) else { return .None }
+            let (n, i) = (o.workspaces.len(), vec_index_of<std.SlotMap.Key<Workspace>>(o.workspaces, here) ?? 0)
+            o.workspaces.get_cloned((if which is .NextOnOutput { i + 1 } else { i + n - 1 }) % n)
+        },
+        _ => .Some(here),
+    }
+}
+priv fn previous_name(t: Tree) -> Option<str> { if t.seats_map.get_view(t.default_seat) is .Some(s) { s.prev_workspace_name.clone() } else { .None } }
+
+/// The next workspace of the same kind, numbered or named. After the last one comes the first
+/// of the other kind, and if there is none, the first of this kind. But `next` goes from the last
+/// name to the very first workspace if that has a name too, even when others have numbers.
+/// ref: sway/tree/workspace.c:workspace_next, workspace_prev
+priv fn step(t: Tree, from: std.SlotMap.Key<Workspace>, next: bool) -> Option<std.SlotMap.Key<Workspace>> {
+    let all = all_workspaces(t)
+    if !next { all.reverse() }
+    let (here, past) = (ws_number(t, from), false)
+    // `best` is the closest number beyond ours, `end` the extreme number, `name` the first named one.
+    let (best, end, name) = (Option<(std.SlotMap.Key<Workspace>, i64)>.None, Option<(std.SlotMap.Key<Workspace>, i64)>.None, Option<std.SlotMap.Key<Workspace>>.None)
+    for k in all {
+        let .Some(n) = ws_number(t, k) else {
+            if here is .None && past { return .Some(k) }
+            if name is .None { name = .Some(k) }
+            past = past || k == from
+            continue
+        }
+        if !(end is .Some((_, e)) && !ahead(next, n, e)) { end = .Some((k, n)) }
+        if here is .Some(h) && ahead(next, h, n) && !(best is .Some((_, b)) && !ahead(next, n, b)) { best = .Some((k, n)) }
+    }
+    if best is .Some((k, _)) { return .Some(k) }
+    let first = end.map { move e => e.0 }
+    if here is .None && next && name is .Some(_) && name == all.get_cloned(0) { return name }
+    if here is .Some(_) { if name is .Some(_) { name } else { first } } else { if first is .Some(_) { first } else { name } }
+}
+
+priv fn ahead(next: bool, a: i64, b: i64) -> bool { if next { a < b } else { a > b } }
+
+// ---- making and dropping
+
+/// The first output its rule names, else the one with the focus, else any.
+/// ref: sway/tree/workspace.c:workspace_get_initial_output
+priv fn initial_output(t: Tree, name: str) -> std.SlotMap.Key<Output> {
+    if rule_output(t, name) is .Some(k) { return k }
+    if current_workspace(t, t.default_seat) is .Some(ws) && output_of(t, .Workspace(ws)) is .Some(k) { return k }
+    t.outputs.get_cloned(0) ?? t.fallback_output
+}
+priv fn rule_output(t: Tree, name: str) -> Option<std.SlotMap.Key<Output>> {
+    for r in t.policy.workspaces { if r.name == name { for o in r.outputs { if output_named(t, o) is .Some(k) { return .Some(k) } } } }
+    .None
+}
+/// ref: sway/tree/output.c:output_get_default_layout
+priv fn default_split(t: Tree, out: Option<std.SlotMap.Key<Output>>) -> Layout {
+    if t.policy.default_orientation != .None { return t.policy.default_orientation }
+    if out is .Some(k) && t.outputs_map.get_view(k) is .Some(o) && o.rect.height > o.rect.width { .Vert } else { .Horiz }
+}
+
+/// Makes a workspace on `out`, or where the config and the focus put it. Arrange it before you
+/// read its box.
+/// ref: sway/tree/workspace.c:workspace_create
+pub fn Tree.open_workspace(mut t: Tree, out: Option<std.SlotMap.Key<Output>>, name: str) -> std.SlotMap.Key<Workspace> fails { TreeError } {
+    let ok = out ?? initial_output(t, name)
+    let k = t.create_workspace(ok, name)?
+    let (layout, inner, outer) = (default_split(t, .Some(ok)), t.policy.gaps_inner, t.policy.gaps_outer)
+    let wanted: Vec<str> = []
+    for r in t.policy.workspaces {
+        if r.name != name { continue }
+        inner = r.inner ?? inner
+        outer = .{ top: r.top ?? outer.top, right: r.right ?? outer.right, bottom: r.bottom ?? outer.bottom, left: r.left ?? outer.left }
+        for o in r.outputs { if o != "*" { wanted.push(o.clone()) } }
+        break
+    }
+    // The output it starts on is the one it wants least.
+    let own = output_name(t, ok)
+    if !wanted.contains(own) { wanted.push(own) }
+    edit_ws(mut t, k) { mut w => w.layout = layout; w.prev_split_layout = .None; w.gaps_inner = inner; w.gaps_outer = outer; w.output_priority = wanted.clone() }
+    t.sort_workspaces(ok)
+    t.changes.push(.WorkspaceInit(k))
+    sync_active(mut t)
+    k
+}
+priv fn output_name(t: Tree, k: std.SlotMap.Key<Output>) -> str { if t.outputs_map.get_view(k) is .Some(o) { o.name.clone() } else { "" } }
+
+/// Numbers first, in order; then names, in the order they came.
+/// ref: sway/tree/output.c:output_sort_workspaces
+priv fn Tree.sort_workspaces(mut t: Tree, out: std.SlotMap.Key<Output>) {
+    let .Some(o) = t.outputs_map.get_view(out) else { return }
+    let sorted = o.workspaces.clone()
+    sorted.sort_by_key { k => if ws_number(t, k) is .Some(n) { n } else { std.i64.MAX } }
+    let _ = try_upd<Output>(mut t.outputs_map, out) { mut o => o.workspaces = sorted.clone() }
+    t.mark_dirty(.Output(out))
+}
+
+/// A name for the workspace that a bare output starts with: one that the config assigns to this
+/// output, else one from a binding, else the first free number.
+/// ref: sway/tree/workspace.c:workspace_next_name
+pub fn Tree.next_name(t: Tree, out: std.SlotMap.Key<Output>) -> str {
+    for r in t.policy.workspaces { if named(t, r.name) is .None && rule_output(t, r.name) == .Some(out) { return r.name.clone() } }
+    for b in t.policy.bound {
+        let name = match b {
+            .Named(n) => n.clone(),
+            .Number(n) => if numbered(t, n) is .Some(_) { continue } else { n.clone() },
+            _ => continue,
+        }
+        let ruled = t.policy.workspaces.find_index { r => r.name == name } is .Some(_)
+        if named(t, name) is .None && (!ruled || rule_output(t, name) == .Some(out)) { return name }
+    }
+    let n = 1u64
+    while numbered(t, "$n") is .Some(_) { n = n + 1 }
+    "$n"
+}
+
+/// Whether its output shows it.
+pub fn Tree.is_visible(t: Tree, k: std.SlotMap.Key<Workspace>) -> bool { output_of(t, .Workspace(k)) is .Some(o) && shown_by(t, o) == .Some(k) }
+
+/// Drops a workspace that has no windows, is not shown, and would not get the focus.
+/// ref: sway/tree/workspace.c:workspace_consider_destroy, workspace_begin_destroy
+pub fn Tree.consider_destroy(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Workspace>) fails { TreeError } {
+    let .Some(w) = t.workspaces_map.get_view(k) else { return }
+    if w.destroying || w.tiling.len() > 0 || w.floating.len() > 0 || t.is_visible(k) { return }
+    let seats = t.seats_map.keys_view().to_vec()
+    for s in seats { if last_focus(t, s, .Root) == .Some(.Workspace(k)) { return } }
+    t.changes.push(.WorkspaceEmpty(w.to_owned()))
+    t.seat_remove_all_of(k)
+    // ref: sway/input/seat.c:handle_seat_node_destroy
+    for s in seats { if t.seats_map.get_view(s) is .Some(seat) && seat.workspace == .Some(k) && last_focus(t, s, .Root) is .Some(n) { refocus(mut t, mut a, s, n)? } }
+    t.begin_destroy_workspace(k)?
+    a.forget(.Workspace(k))
+    sync_active(mut t)
+}
+priv fn Tree.seat_remove_all_of(mut t: Tree, k: std.SlotMap.Key<Workspace>) {
+    for s in t.seats_map.keys_view().to_vec() { let _ = try_upd<Seat>(mut t.seats_map, s) { mut seat => let _ = vec_remove_item<NodeRef>(mut seat.focus_stack, .Workspace(k)) } }
+}
+
+// ---- commands
+
+/// `workspace ...`. Without `auto`, naming the current workspace never goes back to the last
+/// one. Returns the workspace it shows.
+/// ref: sway/commands/workspace.c:cmd_workspace, sway/tree/workspace.c:workspace_switch
+pub fn Tree.switch_workspace(mut t: Tree, mut a: Arranger, to: WorkspaceRef, auto: bool) -> std.SlotMap.Key<Workspace> fails { TreeError, Refused } {
+    if t.fullscreen_global is .Some(_) { fail Refused.Failure("Can't switch workspaces while fullscreen global") }
+    let found = t.find_workspace(to)
+    let k = match to {
+        .Named(name) | .Number(name) => {
+            if to is .Number(n) && digits_end(n) == 0 { fail Refused.Invalid("Invalid workspace number '$n'") }
+            let k = if found is .Some(x) { x } else { t.open_workspace(.None, name)? }
+            if auto { t.auto_back(k)? } else { k }
+        },
+        .BackAndForth => {
+            let .Some(name) = previous_name(t) else { fail Refused.Invalid("There is no previous workspace") }
+            if found is .Some(x) { x } else { t.open_workspace(.None, name)? }
+        },
+        _ => if found is .Some(x) { x } else { fail Refused.Failure("No workspace to switch to") },
+    }
+    t.set_focus(mut a, t.default_seat, last_focus(t, t.default_seat, .Workspace(k)) ?? .Workspace(k))?
+    t.arrange_workspace(mut a, k)
+    k
+}
+/// ref: sway/tree/workspace.c:workspace_auto_back_and_forth
+priv fn Tree.auto_back(mut t: Tree, k: std.SlotMap.Key<Workspace>) -> std.SlotMap.Key<Workspace> fails { TreeError } {
+    if !t.policy.auto_back_and_forth || current_workspace(t, t.default_seat) != .Some(k) { return k }
+    let .Some(name) = previous_name(t) else { return k }
+    if named(t, name) is .Some(x) { x } else { t.open_workspace(.None, name)? }
+}
+
+/// `rename workspace ... to NAME`.
+/// ref: sway/commands/rename.c:cmd_rename
+pub fn Tree.rename_workspace(mut t: Tree, k: std.SlotMap.Key<Workspace>, name: str) fails { Refused } {
+    match std.text.ascii_lower_str(name) {
+        "next" | "prev" | "next_on_output" | "prev_on_output" | "back_and_forth" | "current" | "number" => fail Refused.Invalid("Cannot use special workspace name '$name'"),
+        _ => (),
+    }
+    if named(t, name) is .Some(other) { if other == k { return } else { fail Refused.Invalid("Workspace already exists") } }
+    edit_ws(mut t, k) { mut w => w.name = name.clone() }
+    if output_of(t, .Workspace(k)) is .Some(o) { t.sort_workspaces(o) }
+    t.changes.push(.WorkspaceRename(k))
+}
+
+/// `move workspace to output NAME|DIRECTION|current`. The focus goes along.
+/// ref: sway/commands/move.c:cmd_move_workspace
+pub fn Tree.move_workspace(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Workspace>, word: str) fails { TreeError, Refused } {
+    let .Some(w) = t.workspaces_map.get_view(k) else { fail TreeError.NotFound {} }
+    let (from, r) = (w.output, w.rect)
+    let .Some(to) = target_output(t, word, from, (r.x + r.width / 2).to_f64(), (r.y + r.height / 2).to_f64()) else { fail Refused.Failure("Can't find output with name/direction '$word'") }
+    t.workspace_to_output(mut a, k, to)?
+    if from is .Some(o) { t.arrange_output(mut a, o) }
+    t.arrange_output(mut a, to)
+    t.set_focus(mut a, t.default_seat, last_focus(t, t.default_seat, .Workspace(k)) ?? .Workspace(k))?
+}
+/// ref: sway/commands/move.c:output_in_direction
+priv fn target_output(t: Tree, word: str, from: Option<std.SlotMap.Key<Output>>, x: f64, y: f64) -> Option<std.SlotMap.Key<Output>> {
+    if !std.text.eq_ignore_ascii_case(word, "current") { return output_called(t, word, from, x, y) }
+    if current_workspace(t, t.default_seat) is .Some(ws) { output_of(t, .Workspace(ws)) } else { .None }
+}
+/// Moves a workspace and shows it there. An output that this leaves bare gets a new one.
+/// ref: sway/tree/workspace.c:workspace_move_to_output
+pub fn Tree.workspace_to_output(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Workspace>, to: std.SlotMap.Key<Output>) fails { TreeError } {
+    let from = output_of(t, .Workspace(k))
+    if from == .Some(to) { return }
+    t.detach_workspace(k)?
+    let hides = shown_by(t, to)
+    upd_req<Output>(mut t.outputs_map, to) { mut o => o.workspaces.push(k) }?
+    edit_ws(mut t, k) { mut w => w.output = .Some(to) }
+    t.mark_dirty(.Output(to))
+    if from is .Some(old) {
+        if t.outputs_map.get_view(old) is .Some(o) && o.workspaces.is_empty() {
+            let fresh = t.open_workspace(.Some(old), t.next_name(old))?
+            t.seat_set_raw_focus(t.default_seat, .Workspace(fresh))?
+        }
+        t.raise_priority(k, output_name(t, old), output_name(t, to))
+    }
+    if hides is .Some(h) { t.consider_destroy(mut a, h)? }
+    t.sort_workspaces(to)
+    sync_active(mut t)
+    t.changes.push(.WorkspaceMove(k))
+}
+/// The user chose `to` over `from`, so it wants `to` at least as much.
+/// ref: sway/tree/workspace.c:workspace_output_raise_priority
+priv fn Tree.raise_priority(mut t: Tree, k: std.SlotMap.Key<Workspace>, from: str, to: str) {
+    edit_ws(mut t, k) { mut w =>
+        let .Some(old) = vec_index_of<str>(w.output_priority, from) else { return }
+        let new = vec_index_of<str>(w.output_priority, to)
+        if new is .Some(n) { if n <= old { return }; let _ = w.output_priority.try_remove(n) }
+        vec_insert_clamped<str>(mut w.output_priority, old, to.clone())
+    }
+}
+
+// ---- contents
+
+/// Whether only sticky windows are on it. They follow the output, not the workspace.
+/// ref: sway/tree/workspace.c:workspace_is_empty
+priv fn is_empty(t: Tree, k: std.SlotMap.Key<Workspace>) -> bool {
+    let .Some(w) = t.workspaces_map.get_view(k) else { return true }
+    for f in w.floating { if !(t.containers_map.get_view(f) is .Some(c) && c.is_sticky) { return false } }
+    w.tiling.is_empty()
+}
+
+/// Splits the whole workspace: what it has goes into a group with its old layout.
+/// ref: sway/tree/workspace.c:workspace_split
+priv fn split_workspace(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Workspace>, layout: Layout) fails { TreeError } {
+    let .Some(w) = t.workspaces_map.get_view(k) else { fail TreeError.NotFound {} }
+    if w.tiling.is_empty() { edit_ws(mut t, k) { mut w => w.prev_split_layout = w.layout; w.layout = layout }; return }
+    let group = t.workspace_wrap_children(k)?
+    edit_ws(mut t, k) { mut w => w.layout = layout }
+    for s in t.seats_map.keys_view().to_vec() { if t.seat_focus(s) == .Some(.Workspace(k)) { t.set_focus(mut a, s, .Container(group))? } }
+}
+
+/// Puts a container at `at` among the tiled ones, in a wrapper if `workspace_layout` asks for
+/// one. Returns what it put there.
+/// ref: sway/tree/workspace.c:workspace_insert_tiling, workspace_add_tiling
+pub fn Tree.add_tiling(mut t: Tree, k: std.SlotMap.Key<Workspace>, con: std.SlotMap.Key<Container>, at: u64) -> std.SlotMap.Key<Container> fails { TreeError } {
+    t.detach_container(con)?
+    let layout = t.policy.default_layout
+    let top = if layout == .None { con } else { t.split_container(con, layout)? }
+    t.insert_tiling(k, top, at)?
+    top
+}
+
+/// Sets whether a window wants attention. The focused one never does.
+/// ref: sway/tree/view.c:view_set_urgent
+pub fn Tree.set_urgent(mut t: Tree, k: std.SlotMap.Key<Container>, on: bool) {
+    let .Some(c) = t.containers_map.get_view(k) else { return }
+    if c.view_id is .None || c.urgent == on || (on && t.seat_focus(t.default_seat) == .Some(.Container(k))) { return }
+    edit(mut t, k) { mut c => c.urgent = on; c.urgent_timer = false }
+    t.changes.push(.WindowUrgent(k))
+    if ws_of(t, k) is .Some(ws) { t.detect_urgent(ws) }
+}
+/// ref: sway/tree/workspace.c:workspace_detect_urgent
+pub fn Tree.detect_urgent(mut t: Tree, k: std.SlotMap.Key<Workspace>) {
+    let .Some(w) = t.workspaces_map.get_view(k) else { return }
+    let (was, now) = (w.urgent, false)
+    for c in t.containers_map.values_view() { if c.urgent && !c.destroying && c.pending.workspace == .Some(k) { now = true } }
+    if was != now { edit_ws(mut t, k) { mut w => w.urgent = now }; t.changes.push(.WorkspaceUrgent(k)) }
+}
+
+// ---- tests
+
+/// The names of an output's workspaces, in order, with `*` on the one it shows.
+priv fn names(t: Tree, out: std.SlotMap.Key<Output>) -> str {
+    let all: Vec<str> = []
+    if t.outputs_map.get_view(out) is .Some(o) {
+        for k in o.workspaces { if t.workspaces_map.get_view(k) is .Some(w) { all.push("${w.name}${if o.active_workspace == .Some(k) { "*" } else { "" }}") } }
+    }
+    std.text.join(all, " ")
+}
+
+test "workspaces sort and step by number, then by name" {
+    let (t, a, one) = fixture_tree()?
+    let out = t.outputs[0]
+    for name in ["b", "10", "a", "3:web"] { let _ = t.open_workspace(.Some(out), name)? }
+    assert names(t, out) == "1* 3:web 10 b a"
+    for (from, prev, next) in [("1", "a", "3:web"), ("3:web", "1", "10"), ("10", "3:web", "b"), ("b", "10", "a"), ("a", "b", "1")] {
+        let k = named(t, from) ?? one
+        assert step(t, k, true) == named(t, next) && step(t, k, false) == named(t, prev)
+    }
+    assert t.find_workspace(.Number("3 x")) == named(t, "3:WEB") && t.find_workspace(.Number("1")) == .Some(one)
+    assert t.find_workspace(.PrevOnOutput) == named(t, "a") && t.find_workspace(.NextOnOutput) == named(t, "3:web") && t.find_workspace(.BackAndForth) is .None
+}
+
+// Sway's `next` takes the very first workspace for the lowest number unless that one has a number.
+test "named workspaces wrap across outputs" {
+    let (t, _, alpha, two) = two_outputs()?
+    t.rename_workspace(alpha, "alpha")?
+    assert step(t, alpha, true) == .Some(alpha) && step(t, alpha, false) == .Some(two)
+    let b = t.open_workspace(.Some(t.outputs[1]), "b")?
+    for (from, prev, next) in [(alpha, two, b), (two, b, alpha), (b, alpha, alpha)] { assert step(t, from, true) == .Some(next) && step(t, from, false) == .Some(prev) }
+    t.rename_workspace(alpha, "3")? // now a number comes first, so the lowest one counts
+    assert step(t, b, true) == .Some(two) && step(t, b, false) == .Some(alpha)
+}
+
+test "workspaces come and go as the focus moves" {
+    let (t, a, _) = fixture_tree()?
+    let out = t.outputs[0]
+    let _ = open_view(mut t, mut a, "x")?
+    assert (try { t.switch_workspace(mut a, .BackAndForth, true)?; "" } catch { Refused.Failure(w) | Refused.Invalid(w) => w, _ => ? }) == "There is no previous workspace"
+    t.changes.clear()
+    let two = t.switch_workspace(mut a, .Named("2"), true)?
+    assert t.changes.len() == 2 && t.changes[0] is .WorkspaceInit(made) && made == two
+    assert t.changes[1] is .WorkspaceFocus { old, new } && old is .Some(w) && w.name == "1" && new == .Some(two)
+    assert names(t, out) == "1 2*"
+    let _ = t.switch_workspace(mut a, .BackAndForth, true)?
+    assert names(t, out) == "1*" && focused(t) == "x" && !t.workspaces_map.contains(two)
+    assert t.changes[t.changes.len() - 1] is .WorkspaceEmpty(gone) && gone.name == "2"
+    // Naming the current one goes back, and makes the last one again.
+    t.policy.auto_back_and_forth = true
+    let _ = t.switch_workspace(mut a, .Number("1"), false)?
+    assert names(t, out) == "1*"
+    let _ = t.switch_workspace(mut a, .Number("1"), true)?
+    assert names(t, out) == "1 2*"
+    let k = named(t, "2") ?? two
+    assert (try t.rename_workspace(k, "Next")) == .Err(Refused.Invalid("Cannot use special workspace name 'Next'"))
+    assert (try t.rename_workspace(k, "1")) == .Err(Refused.Invalid("Workspace already exists"))
+    t.rename_workspace(k, "0")?
+    assert names(t, out) == "0* 1"
+    assert (try { t.switch_workspace(mut a, .Number("x"), true)?; "" } catch { Refused.Failure(w) | Refused.Invalid(w) => w, _ => ? }) == "Invalid workspace number 'x'"
+}
+
+test "workspaces follow their rules between outputs" {
+    let (t, a, one, two) = two_outputs()?
+    let (l, r) = (t.outputs[0], t.outputs[1])
+    t.policy.workspaces = [.{ name: "mail", outputs: ["nope", "R"], inner: .Some(4), left: .Some(9) }, .{ name: "www", outputs: ["L"] }]
+    t.policy.bound = [.Named("mail"), .Number("1"), .Named("7")]
+    assert t.next_name(r) == "mail" && t.next_name(l) == "www"
+    let mail = t.switch_workspace(mut a, .Named("mail"), true)?
+    assert names(t, l) == "1*" && names(t, r) == "mail*" && !t.workspaces_map.contains(two)
+    assert t.workspaces_map.get_view(mail) is .Some(w) && w.gaps_inner == 4 && w.gaps_outer == .{ left: 9 } && w.output_priority == ["nope", "R"]
+    t.policy.workspaces.clear()
+    // `R` is left bare, so it gets a new workspace.
+    t.move_workspace(mut a, mail, "left")?
+    assert names(t, l) == "1 mail*" && names(t, r) == "7*" && focused(t) == "#mail"
+    assert t.workspaces_map.get_view(mail) is .Some(w) && w.output_priority == ["nope", "L", "R"] && w.rect.x < 1280
+    t.move_workspace(mut a, one, "R")?
+    assert names(t, l) == "mail*" && names(t, r) == "1*" && focused(t) == "b"
+    assert (try { t.move_workspace(mut a, one, "X")?; "" } catch { Refused.Failure(w) | Refused.Invalid(w) => w, _ => ? }) == "Can't find output with name/direction 'X'"
+    assert t.check_invariants() is .None
+}
+
+test "urgent windows mark their workspace until they get the focus" {
+    let (t, a, one) = fixture_tree()?
+    let k = open_view(mut t, mut a, "x")?
+    t.set_urgent(k, true)
+    assert t.workspaces_map.get_view(one) is .Some(w) && !w.urgent // it has the focus
+    let _ = t.switch_workspace(mut a, .Named("2"), true)?
+    t.set_urgent(k, true)
+    assert t.workspaces_map.get_view(one) is .Some(w) && w.urgent
+    t.changes.clear()
+    let _ = t.switch_workspace(mut a, .Named("1"), true)?
+    assert t.changes.find_index { c => c is .UrgencyExpires(_) } is .Some(_) && t.workspaces_map.get_view(one) is .Some(w) && w.urgent
+    // The timer that runs already decides, however often the focus comes back.
+    t.changes.clear()
+    let _ = open_view(mut t, mut a, "y")?
+    t.set_focus(mut a, t.default_seat, .Container(k))?
+    assert t.containers_map.get_view(k) is .Some(c) && c.urgent && t.changes.find_index { c => c is .UrgencyExpires(_) || c is .WindowUrgent(_) } is .None
+    t.set_urgent(k, false)
+    assert t.workspaces_map.get_view(one) is .Some(w) && !w.urgent
+    // That one is over, so the next urgency starts afresh.
+    let _ = open_view(mut t, mut a, "z")?
+    t.set_urgent(k, true)
+    t.set_focus(mut a, t.default_seat, .Container(k))?
+    assert t.containers_map.get_view(k) is .Some(c) && !c.urgent
+}

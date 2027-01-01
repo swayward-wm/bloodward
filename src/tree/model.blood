@@ -55,16 +55,19 @@ pub struct ContainerState {
     pub border_top: bool = true, pub border_bottom: bool = true, pub border_left: bool = true, pub border_right: bool = true,
 }
 pub struct Container {
-    pub id: u64, pub view_id: Option<u64> = .None, pub title: str = "", pub app_id: str = "", pub pid: i32 = 0,
+    pub id: u64, pub view_id: Option<u64> = .None, pub title: str = "", pub title_format: Option<str> = .None, pub app_id: str = "", pub pid: i32 = 0,
     pub pending: ContainerState = ContainerState {}, pub current: ContainerState = ContainerState {},
+    /// The client draws its own frame. `saved_border` is what it gets back when it stops, or tiles.
+    pub using_csd: bool = false, pub saved_border: Border = .None,
     pub prev_split_layout: Layout = .None, pub is_sticky: bool = false, pub scratchpad: bool = false,
     pub saved_geom: FRect = FRect {}, pub width_fraction: f64 = 0.0, pub height_fraction: f64 = 0.0,
-    pub alpha: f64 = 1.0, pub urgent: bool = false, pub marks: Vec<str> = [],
+    pub alpha: f64 = 1.0, pub urgent: bool = false, pub urgent_timer: bool = false, pub marks: Vec<str> = [],
     pub dirty: bool = false, pub destroying: bool = false, pub txn_refs: u32 = 0u32,
 }
 
 // ref: include/sway/input/seat.h:sway_seat
-pub struct Seat { pub name: str, pub focus_stack: Vec<NodeRef> = [], pub prev_workspace_name: Option<str> = .None }
+/// `focus_stack` holds containers and workspaces, latest first. `workspace` is where the seat last set its focus.
+pub struct Seat { pub name: str, pub focus_stack: Vec<NodeRef> = [], pub workspace: Option<std.SlotMap.Key<Workspace>> = .None, pub prev_workspace_name: Option<str> = .None }
 
 // ref: include/sway/tree/root.h:sway_root
 pub struct Tree {
@@ -75,7 +78,9 @@ pub struct Tree {
     pub fallback_output: std.SlotMap.Key<Output>, pub scratchpad: Vec<std.SlotMap.Key<Container>>,
     pub fullscreen_global: Option<std.SlotMap.Key<Container>>, pub default_seat: std.SlotMap.Key<Seat>,
     pub id_to_node: std.Map<u64, NodeRef>, pub mark_owner: std.Map<str, std.SlotMap.Key<Container>>,
-    pub dirty_nodes: Vec<NodeRef>,
+    pub dirty_nodes: Vec<NodeRef>, pub policy: Policy = .{},
+    /// What IPC has to announce, in order. The command layer takes it after every command.
+    pub changes: Vec<Change> = [],
 }
 
 priv fn vec_index_of<T: std.Eq>(v: Vec<T>, item: T) -> Option<u64> { try { .Some(v.index_of(item)?) } catch { std.NotFound {} => .None } }
@@ -370,9 +375,13 @@ pub fn Tree.split_container(mut t: Tree, child: std.SlotMap.Key<Container>, layo
             }
         },
     }
+    // A tiled window never has the border `.Csd`.
+    if floats(t, child) && cv.view_id.is_some() && cv.using_csd { let _ = try_upd<Container>(mut t.containers_map, child) { mut c => c.pending.border = c.saved_border } }
     let wrap = t.create_group(layout)?
     let _ = try_upd<Container>(mut t.containers_map, wrap) { mut c => c.pending.geom = geom; c.width_fraction = wf; c.height_fraction = hf }
-    t.replace_container(child, wrap)?; t.insert_child(wrap, child, 0u64)?; wrap
+    let focused = t.seat_focus(t.default_seat) == .Some(.Container(child))
+    t.replace_container(child, wrap)?; t.insert_child(wrap, child, 0u64)?
+    if focused { t.seat_set_raw_focus(t.default_seat, .Container(wrap))?; t.seat_set_raw_focus(t.default_seat, .Container(child))? }; wrap
 }
 
 pub fn Tree.pin_container(mut t: Tree, k: std.SlotMap.Key<Container>) fails { TreeError } { upd_req<Container>(mut t.containers_map, k) { mut c => c.txn_refs = c.txn_refs + 1u32 }? }
@@ -460,6 +469,7 @@ priv fn Tree.is_live_node(t: Tree, n: NodeRef) -> bool {
 priv fn Tree.seat_append_all(mut t: Tree, target: NodeRef) { for sk in t.seats_map.keys_view().to_vec() { let _ = try_upd<Seat>(mut t.seats_map, sk) { mut s => if !s.focus_stack.contains(target) { s.focus_stack.push(target) } } } }
 priv fn Tree.seat_remove_all(mut t: Tree, target: NodeRef) { for sk in t.seats_map.keys_view().to_vec() { let _ = try_upd<Seat>(mut t.seats_map, sk) { mut s => let _ = vec_remove_item<NodeRef>(mut s.focus_stack, target) } } }
 
+// Only reorders the history. Commands use `set_focus` in focus.blood, which follows all of Sway's rules.
 // ref: sway/input/seat.c:seat_set_focus
 pub fn Tree.seat_set_focus(mut t: Tree, seat_k: std.SlotMap.Key<Seat>, target: NodeRef) fails { TreeError } {
     if !t.is_live_node(target) { fail TreeError.NotFound {} }

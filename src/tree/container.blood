@@ -1,0 +1,861 @@
+// What commands do to containers: move, split, lay out, resize, swap, mark and decorate them.
+// ref: sway/tree/container.c, sway/commands/{move,layout,split,resize,swap,mark,border}.c (88869399)
+namespace bloodward.tree
+
+/// Where `move container to ...` goes. `output` takes a name or a direction.
+pub enum MoveTarget { Workspace(WorkspaceRef), Output(str), Mark(str) }
+
+// ---- leaving the tree
+
+/// Destroys a container and hands its focus on.
+/// ref: sway/tree/container.c:container_begin_destroy
+pub fn Tree.destroy_container(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) fails { TreeError } {
+    let ws = ws_of(t, k)
+    // Its workspace must not count as covered while the focus looks for a new place.
+    if fullscreen_of(t, k) == .Workspace || floats(t, k) { t.set_fullscreen(k, .None)? }
+    drop_focus(mut t, mut a, k)?
+    t.begin_destroy_container(k)?
+    a.forget(.Container(k))
+    if ws is .Some(w) { t.detect_urgent(w) }
+}
+/// Destroys a group without children, then the parents and the workspace that this empties.
+/// ref: sway/tree/container.c:container_reap_empty
+pub fn Tree.reap(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) fails { TreeError } {
+    if !t.is_live_container(k) || t.container_is_view(k) { return }
+    let (ws, at) = (ws_of(t, k), Option.Some(k))
+    while at is .Some(x) {
+        if children(t, x).len() > 0 { return }
+        at = parent_con(t, x)
+        t.destroy_container(mut a, x)?
+    }
+    if ws is .Some(w) { t.consider_destroy(mut a, w)? }
+}
+/// Cleans up where a container used to be.
+priv fn tidy(mut t: Tree, mut a: Arranger, parent: Option<std.SlotMap.Key<Container>>, ws: Option<std.SlotMap.Key<Workspace>>) fails { TreeError } {
+    if parent is .Some(p) { t.reap(mut a, p)? } else if ws is .Some(w) { t.consider_destroy(mut a, w)? }
+}
+/// Replaces groups that have one child with that child, from `k` up.
+/// ref: sway/tree/container.c:container_flatten
+priv fn flatten(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) fails { TreeError } {
+    let at = Option.Some(k)
+    while at is .Some(x) {
+        let kids = children(t, x)
+        if kids.len() != 1 { return }
+        at = parent_con(t, x)
+        unwrap_one(mut t, mut a, x, kids[0])?
+    }
+}
+priv fn unwrap_one(mut t: Tree, mut a: Arranger, group: std.SlotMap.Key<Container>, child: std.SlotMap.Key<Container>) fails { TreeError } {
+    let (mode, hides) = (fullscreen_of(t, group), leave_scratchpad(mut t, group))
+    t.set_fullscreen(group, .None)?
+    t.replace_container(group, child)?
+    fill_screen(mut t, mut a, child, mode)?
+    t.destroy_container(mut a, group)?
+    if hides { join_scratchpad(mut t, child) }
+}
+
+/// Gives every changed part of the tree its new boxes.
+priv fn arrange_all(mut t: Tree, mut a: Arranger, nodes: [Option<NodeRef>]) {
+    if t.fullscreen_global is .Some(_) { t.arrange_root(mut a); return }
+    for n in nodes {
+        match n {
+            .Some(.Container(k)) => t.arrange_container(mut a, k),
+            .Some(.Workspace(k)) => t.arrange_workspace(mut a, k),
+            .Some(.Output(k)) => t.arrange_output(mut a, k),
+            .Some(.Root) => t.arrange_root(mut a),
+            .None => (),
+        }
+    }
+}
+priv fn ws_node(ws: Option<std.SlotMap.Key<Workspace>>) -> Option<NodeRef> { ws.map { move k => NodeRef.Workspace(k) } }
+priv fn no_size(mut t: Tree, k: std.SlotMap.Key<Container>) {
+    edit(mut t, k) { mut c => c.pending.geom.width = 0.0; c.pending.geom.height = 0.0; c.width_fraction = 0.0; c.height_fraction = 0.0 }
+}
+priv fn moved(mut t: Tree, k: std.SlotMap.Key<Container>) { if t.container_is_view(k) { t.changes.push(.WindowMove(k)) } }
+
+// ---- split and layout
+
+/// `split`, `splith`, `splitv` and `splitt`, which takes `.None`.
+/// ref: sway/commands/split.c:do_split, cmd_splitt
+pub fn Tree.split_node(mut t: Tree, mut a: Arranger, n: NodeRef, layout: Option<Layout>) fails { TreeError, Refused } {
+    let to = layout ?? (if n is .Container(k) && parent_layout(t, k) == .Vert { Layout.Horiz } else { .Vert })
+    match n {
+        .Container(k) => {
+            if t.container_is_scratchpad_hidden(top_of(t, k)) && fullscreen_of(t, k) != .Global { fail Refused.Failure("Cannot split a hidden scratchpad container") }
+            let mode = fullscreen_of(t, k)
+            let wrap = t.split_container(k, to)?
+            if wrap != k {
+                // The group takes over the window's place on the screen and in the scratchpad.
+                if mode != .None && t.seat_focus(t.default_seat) != .Some(.Container(k)) { t.set_fullscreen(wrap, .None)?; fill_screen(mut t, mut a, wrap, mode)? }
+                if leave_scratchpad(mut t, k) { join_scratchpad(mut t, wrap) }
+            }
+            arrange_all(mut t, mut a, [ws_node(ws_of(t, k))])
+        },
+        .Workspace(k) => { split_workspace(mut t, mut a, k, to)?; arrange_all(mut t, mut a, [.Some(n)]) },
+        _ => fail TreeError.InvalidTarget {},
+    }
+}
+/// `split none`.
+/// ref: sway/commands/split.c:do_unsplit
+pub fn Tree.unsplit(mut t: Tree, mut a: Arranger, n: NodeRef) fails { TreeError, Refused } {
+    if n is .Container(k) && parent_con(t, k) is .Some(p) && children(t, p).len() == 1 { flatten(mut t, mut a, p)?; arrange_all(mut t, mut a, [ws_node(ws_of(t, k))]); return }
+    fail Refused.Failure("Can only flatten a child container with no siblings")
+}
+
+/// `layout ARGS`. It changes the parent of a container, as in i3.
+/// ref: sway/commands/layout.c:cmd_layout
+pub fn Tree.change_layout(mut t: Tree, mut a: Arranger, n: NodeRef, args: [str]) fails { TreeError, Refused } {
+    let (ws, group) = match n {
+        .Workspace(k) => (k, Option<std.SlotMap.Key<Container>>.None),
+        .Container(k) => {
+            if floats(t, k) { fail Refused.Failure("Unable to change layout of floating windows") }
+            let .Some(ws) = ws_of(t, k) else { fail TreeError.InvalidTarget {} }
+            (ws, parent_con(t, k))
+        },
+        _ => fail TreeError.InvalidTarget {},
+    }
+    // An only child of an only child loses one of its wrappers.
+    if group is .Some(g) && children(t, g).len() == 1 && parent_con(t, g) is .Some(outer) && children(t, outer).len() == 1 {
+        unwrap_one(mut t, mut a, g, children(t, g)[0])?
+        group = .Some(outer)
+    }
+    let (old, prev) = if group is .Some(g) && t.containers_map.get_view(g) is .Some(c) { (c.pending.layout, c.prev_split_layout) }
+        else if t.workspaces_map.get_view(ws) is .Some(w) { (w.layout, w.prev_split_layout) } else { fail TreeError.NotFound {} }
+    let toggled = if old == .Horiz { Layout.Vert } else if old == .Vert { Layout.Horiz } else if prev != .None { prev } else { default_split(t, output_of(t, .Workspace(ws))) }
+    let new = pick_layout(args, old, prev, toggled)
+    if new == .None {
+        fail Refused.Invalid("Expected 'layout default|tabbed|stacking|splitv|splith' or 'layout toggle [split|all]' or 'layout toggle [split|tabbed|stacking|splitv|splith] [split|tabbed|stacking|splitv|splith]...'")
+    }
+    if new == old { return }
+    let split = old != .Tabbed && old != .Stacked
+    if group is .Some(g) { edit(mut t, g) { mut c => if split { c.prev_split_layout = old }; c.pending.layout = new } }
+    else if n is .Container(_) { let g = t.workspace_wrap_children(ws)?; edit(mut t, g) { mut c => c.pending.layout = new } }
+    else { edit_ws(mut t, ws) { mut w => if split { w.prev_split_layout = old }; w.layout = new } }
+    arrange_all(mut t, mut a, [.Some(.Workspace(ws))])
+}
+/// `.None` for arguments that name no layout. `toggled` is what `split` means here.
+/// ref: sway/commands/layout.c:get_layout, get_layout_toggle
+priv fn pick_layout(args: [str], old: Layout, prev: Layout, toggled: Layout) -> Layout {
+    if args.is_empty() { return .None }
+    let direct = layout_word(args[0], .None)
+    if direct != .None { return direct }
+    if std.text.eq_ignore_ascii_case(args[0], "default") { return prev }
+    if !std.text.eq_ignore_ascii_case(args[0], "toggle") { return .None }
+    let choices = args[1..args.len()]
+    if choices.is_empty() { return toggled }
+    if choices.len() == 1 {
+        return match std.text.ascii_lower_str(choices[0]) {
+            "split" => toggled,
+            "all" => match old { .Horiz => .Vert, .Vert => .Stacked, .Stacked => .Tabbed, _ => .Horiz },
+            _ => .None,
+        }
+    }
+    let n = choices.len()
+    let at = choices.to_vec().find_index { c => layout_word(c, .None) == old || (c == "split" && (old == .Vert || old == .Horiz)) } ?? n
+    // From the one after the current layout, round to it. Words that are no layout are skipped.
+    for i in 1..=n {
+        let j = if at == n { i - 1 } else { (at + i) % n }
+        let found = layout_word(choices[j], toggled)
+        if found != .None && j != at { return found }
+    }
+    .None
+}
+priv fn layout_word(word: str, split: Layout) -> Layout {
+    if word == "split" { return split }
+    match std.text.ascii_lower_str(word) { "splith" => .Horiz, "splitv" => .Vert, "tabbed" => .Tabbed, "stacking" => .Stacked, _ => .None }
+}
+
+// ---- move by direction
+
+/// `move left|right|up|down` for a tiled container. Returns whether it moved. Floating ones
+/// move by pixels instead, which is not done here.
+/// ref: sway/commands/move.c:cmd_move_in_direction
+pub fn Tree.move_direction(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, d: Direction) -> bool fails { TreeError } {
+    if floats(t, k) { fail TreeError.InvalidTarget {} }
+    let (ws, parent) = (ws_of(t, k), parent_con(t, k))
+    if !move_toward(mut t, mut a, k, d)? { return false }
+    tidy(mut t, mut a, parent, ws)?
+    sync_active(mut t)
+    let now = ws_of(t, k)
+    arrange_all(mut t, mut a, [ws_node(ws), if now != ws { ws_node(now) } else { .None }])
+    moved(mut t, k)
+    true
+}
+/// ref: sway/commands/move.c:container_move_in_direction
+priv fn move_toward(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, d: Direction) -> bool fails { TreeError } {
+    if fullscreen_of(t, k) != .None { return move_past_edge(mut t, mut a, k, d)? }
+    let (at, wrapped) = (k, false)
+    let (target, index) = loop {
+        // Nothing leaves a fullscreen or floating parent.
+        if fullscreen_of(t, at) != .None || floats(t, at) { return false }
+        if !parent_layout(t, at).runs_along(d) {
+            if parent_con(t, at) is .Some(p) { at = p; continue }
+            // No parent runs that way, so the workspace turns.
+            let .Some(ws) = ws_of(t, at) else { return false }
+            at = t.workspace_wrap_children(ws)?
+            edit_ws(mut t, ws) { mut w => w.layout = if d.is_horizontal() { .Horiz } else { .Vert } }
+            no_size(mut t, k)
+            wrapped = true
+            continue
+        }
+        let (kin, i) = (siblings(t, at), t.sibling_index(at) ?? 0)
+        let next: Option<std.SlotMap.Key<Container>> = if d.is_forward() { kin.get_cloned(i + 1) } else if i > 0 { kin.get_cloned(i - 1) } else { .None }
+        if at == k && next is .None {
+            // It is at the end of its own group, so it has to leave that.
+            let .Some(p) = parent_con(t, k) else { return move_past_edge(mut t, mut a, k, d)? }
+            at = p
+            continue
+        }
+        break (next, i)
+    }
+    if target is .Some(next) { move_into(mut t, mut a, k, next, d)?; return true }
+    let .Some(parent) = parent_con(t, k) else { return false }
+    // As in i3, an only child counts as if it were on the workspace itself.
+    if !wrapped && parent_con(t, parent) is .None && children(t, parent).len() == 1 { return move_past_edge(mut t, mut a, k, d)? }
+    let slot = if d.is_forward() { index + 1 } else { index }
+    if parent_con(t, at) is .Some(p) { t.insert_child(p, k, slot)? } else if ws_of(t, at) is .Some(ws) { let _ = t.add_tiling(ws, k, slot)? }
+    no_size(mut t, at)
+    t.reap(mut a, parent)?
+    if ws_of(t, k) is .Some(ws) { squash_workspace(mut t, mut a, ws)? }
+    true
+}
+/// Moves `k` to the workspace that the next output shows.
+/// ref: sway/commands/move.c:container_move_to_next_output, container_move_to_workspace_from_direction
+priv fn move_past_edge(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, d: Direction) -> bool fails { TreeError } {
+    let next = output_of(t, .Container(k)).and_then { move o => output_beside(t, o, d) }
+    let .Some(ws) = next.and_then { move o => shown_by(t, o) } else { return false }
+    match fullscreen_of(t, k) { .Global => return false, .Workspace => { move_to_ws(mut t, mut a, k, ws)?; return true }, .None => () }
+    no_size(mut t, k)
+    let .Some(w) = t.workspaces_map.get_view(ws) else { return false }
+    let (along, end) = (w.layout.runs_along(d), w.tiling.len())
+    if along { let _ = t.add_tiling(ws, k, if d.is_forward() { 0 } else { end })? }
+    else if last_in_layer(t, ws, false) is .Some(near) { move_into(mut t, mut a, k, top_of(t, near), d)? }
+    else { let _ = t.add_tiling(ws, k, end)? }
+    true
+}
+/// Moves `k` next to a window, past it if they are siblings, or into a group.
+/// ref: sway/commands/move.c:container_move_to_container_from_direction
+priv fn move_into(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, next: std.SlotMap.Key<Container>, d: Direction) fails { TreeError } {
+    let to = next
+    while !t.container_is_view(to) {
+        let (along, end) = if t.containers_map.get_view(to) is .Some(c) { (c.pending.layout.runs_along(d), c.pending.children.len()) } else { fail TreeError.NotFound {} }
+        if along {
+            t.insert_child(to, k, if d.is_forward() { 0 } else { end })?
+            no_size(mut t, k)
+            if ws_of(t, to) is .Some(ws) { squash_workspace(mut t, mut a, ws)? }
+            return
+        }
+        let .Some(kid) = active_child(t, .Container(to)) else { t.insert_child(to, k, end)?; return }
+        to = kid
+    }
+    let (ws, parent, i) = (ws_of(t, to), parent_con(t, to), t.sibling_index(to) ?? 0)
+    if parent == parent_con(t, k) && ws == ws_of(t, k) {
+        let j = t.sibling_index(k) ?? 0
+        if parent is .Some(p) { edit(mut t, p) { mut c => c.pending.children.swap(i, j) } } else if ws is .Some(w) { edit_ws(mut t, w) { mut w => w.tiling.swap(i, j) } }
+        return
+    }
+    let slot = if d.is_forward() { i } else { i + 1 }
+    if parent is .Some(p) { t.insert_child(p, k, slot)? } else if ws is .Some(w) { let _ = t.add_tiling(w, k, slot)? }
+    no_size(mut t, k)
+    if ws is .Some(w) { squash_workspace(mut t, mut a, w)? }
+}
+
+/// Removes pairs of nested splits that cancel out, which moves leave behind.
+/// ref: sway/tree/workspace.c:workspace_squash, sway/tree/container.c:container_squash, container_squash_children
+priv fn squash_workspace(mut t: Tree, mut a: Arranger, ws: std.SlotMap.Key<Workspace>) fails { TreeError } {
+    let i = 0i64
+    loop {
+        let next: Option<std.SlotMap.Key<Container>> = if t.workspaces_map.get_view(ws) is .Some(w) { w.tiling.get_cloned(i.to_u64()) } else { .None }
+        let .Some(k) = next else { return }
+        i = i + squash(mut t, mut a, k)? + 1
+    }
+}
+/// Returns how many siblings `k` gained by going away.
+priv fn squash(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) -> i64 fails { TreeError } {
+    let kids = children(t, k)
+    if kids.len() == 1 && t.containers_map.get_view(k) is .Some(c) && t.containers_map.get_view(kids[0]) is .Some(only) {
+        let (outer, inner, above) = (c.pending.layout, only.pending.layout, parent_layout(t, k))
+        let turned = (outer == .Horiz && inner == .Vert) || (outer == .Vert && inner == .Horiz)
+        if turned && above.runs_along(if inner == .Horiz { .Right } else { .Down }) {
+            let (parent, ws, i, grandkids) = (c.pending.parent, c.pending.workspace, t.sibling_index(k) ?? 0, only.pending.children.clone())
+            // Each goes in front of the one before it, as in Sway.
+            for g in grandkids { if parent is .Some(p) { t.insert_child(p, g, i)? } else if ws is .Some(w) { t.insert_tiling(w, g, i)? } }
+            t.reap(mut a, kids[0])?
+            return grandkids.len().to_i64() - 1
+        }
+    }
+    let i = 0i64
+    loop {
+        let now = children(t, k)
+        if i >= now.len().to_i64() { break 0 }
+        i = i + squash(mut t, mut a, now[i.to_u64()])? + 1
+    }
+}
+
+// ---- move to a place
+
+/// `move container to workspace|output|mark ...`. On a workspace, it moves all that is tiled
+/// there. The focus stays behind. Without `auto`, naming the current workspace never means the
+/// last one. Fails with `InvalidTarget` when either end is hidden in the scratchpad: show it,
+/// or move to the scratchpad, instead.
+/// ref: sway/commands/move.c:cmd_move_container
+pub fn Tree.move_container(mut t: Tree, mut a: Arranger, n: NodeRef, to: MoveTarget, auto: bool) fails { TreeError, Refused } {
+    let k = match n {
+        .Container(k) => k,
+        .Workspace(ws) => {
+            if t.workspaces_map.get_view(ws) is .Some(w) && w.tiling.is_empty() { fail Refused.Failure("Can't move an empty workspace") }
+            t.workspace_wrap_children(ws)?
+        },
+        _ => fail TreeError.InvalidTarget {},
+    }
+    if fullscreen_of(t, k) == .Global { fail Refused.Failure("Can't move fullscreen global container") }
+    if t.container_is_scratchpad_hidden(top_of(t, k)) { fail TreeError.InvalidTarget {} }
+    let (seat, parent, old_ws, old_out) = (t.default_seat, parent_con(t, k), ws_of(t, k), output_of(t, .Container(k)))
+    let sticky = t.containers_map.get_view(top_of(t, k)) is .Some(c) && c.is_sticky && in_floating(t, k)
+    let dest: NodeRef = match to {
+        .Workspace(which) => {
+            let ws = find_or_open(mut t, mut a, which, old_ws, auto, if sticky { old_out } else { .None })?
+            if last_in_layer(t, ws, false) is .Some(c) { .Container(c) } else { .Workspace(ws) }
+        },
+        .Output(word) => {
+            let g = if t.containers_map.get_view(k) is .Some(c) { c.pending.geom } else { FRect {} }
+            // Sway passes the corner as integers.
+            let out = target_output(t, word, old_out, g.x.trunc(), g.y.trunc())
+            let .Some(at) = out.and_then { move o => last_focus(t, seat, .Output(o)) } else { fail Refused.Failure("Can't find output with name/direction '$word'") }
+            at
+        },
+        .Mark(mark) => { let .Some(c) = t.container_by_mark(mark) else { fail Refused.Failure("Mark '$mark' not found") }; .Container(c) },
+    }
+    if dest is .Container(c) && t.container_is_scratchpad_hidden(c) { fail TreeError.InvalidTarget {} }
+    let new_out = output_of(t, dest)
+    if sticky && old_out is .Some(_) && new_out == old_out { fail stay_sticky() }
+    let shown: Option<std.SlotMap.Key<Workspace>> = if new_out != old_out { new_out.and_then { move o => shown_by(t, o) } } else { .None }
+    let focus = t.seat_focus(seat)
+    match dest { .Workspace(ws) => move_to_ws(mut t, mut a, k, ws)?, .Container(c) => move_beside(mut t, mut a, k, c)?, _ => () }
+    // The other output goes on showing what it showed.
+    let now = new_out.and_then { move o => shown_by(t, o) }
+    if shown is .Some(ws) && now != shown && last_focus(t, seat, .Workspace(ws)) is .Some(x) { t.seat_set_raw_focus(seat, x)? }
+    if focus == .Some(.Container(k)) {
+        focus = parent.and_then { move p => last_focus(t, seat, .Container(p)) }
+        if focus is .None { focus = old_ws.and_then { move ws => last_focus(t, seat, .Workspace(ws)) } }
+    }
+    if focus is .Some(f) { t.set_focus(mut a, seat, f)? }
+    tidy(mut t, mut a, parent, old_ws)?
+    sync_active(mut t)
+    arrange_all(mut t, mut a, [ws_node(old_ws), parent_of(t, dest)])
+}
+priv fn stay_sticky() -> Refused { Refused.Failure("Can't move sticky container to another workspace on the same output") }
+/// `stuck_on` is the output that a sticky container cannot move within.
+priv fn find_or_open(mut t: Tree, mut a: Arranger, which: WorkspaceRef, here: Option<std.SlotMap.Key<Workspace>>, auto: bool, stuck_on: Option<std.SlotMap.Key<Output>>) -> std.SlotMap.Key<Workspace> fails { TreeError, Refused } {
+    let (found, last) = (t.find_workspace(which), previous_name(t))
+    let name = match which {
+        .Named(name) | .Number(name) => {
+            if which is .Number(_) && digits_end(name) == 0 { fail Refused.Invalid("Invalid workspace number '$name'") }
+            let same = here is .Some(ws) && t.workspaces_map.get_view(ws) is .Some(w) && w.name == name
+            if auto && t.policy.auto_back_and_forth && same && last is .Some(back) { found = named(t, back); back.clone() } else { name.clone() }
+        },
+        _ => last ?? "",
+    }
+    if found is .Some(ws) { return ws }
+    if name.is_empty() { fail Refused.Failure("No workspace was previously active.") }
+    if stuck_on is .Some(o) && initial_output(t, name) == o { fail stay_sticky() }
+    let ws = t.open_workspace(.None, name)?
+    t.arrange_workspace(mut a, ws)
+    ws
+}
+
+/// ref: sway/commands/move.c:container_move_to_workspace
+priv fn move_to_ws(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, ws: std.SlotMap.Key<Workspace>) fails { TreeError } {
+    let old = ws_of(t, k)
+    if old == .Some(ws) { return }
+    if floats(t, k) {
+        let (from, to) = (box_of(t, old), box_of(t, .Some(ws)))
+        let crosses = old.and_then { move w => output_of(t, .Workspace(w)) } != output_of(t, .Workspace(ws))
+        t.add_floating(ws, k)?
+        if crosses && fullscreen_of(t, k) == .None { edit(mut t, k) { mut c => c.pending.geom = follow(c.pending.geom, from, to) } }
+    } else if is_empty(t, ws) && !t.container_is_view(k) {
+        // A group that lands on an empty workspace becomes that workspace.
+        t.detach_container(k)?
+        let layout: Layout = if t.containers_map.get_view(k) is .Some(c) { c.pending.layout } else { .Horiz }
+        edit_ws(mut t, ws) { mut w => w.layout = layout }
+        for kid in children(t, k) { t.insert_tiling(ws, kid, std.u64.MAX)? }
+        t.reap(mut a, k)?
+    } else { no_size(mut t, k); let _ = t.add_tiling(ws, k, std.u64.MAX)? }
+    after_move(mut t, k, old, .Some(ws))?
+}
+priv fn box_of(t: Tree, ws: Option<std.SlotMap.Key<Workspace>>) -> Rect { if ws is .Some(k) && t.workspaces_map.get_view(k) is .Some(w) { w.rect } else { .{} } }
+/// Puts `k` after a window, or last in a group.
+/// ref: sway/commands/move.c:container_move_to_container
+priv fn move_beside(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, to: std.SlotMap.Key<Container>) fails { TreeError } {
+    if k == to || t.has_ancestor(to, k) { return }
+    let (old, ws) = (ws_of(t, k), ws_of(t, to))
+    if floats(t, k) { if ws is .Some(w) { move_to_ws(mut t, mut a, k, w)? }; return }
+    t.detach_container(k)?
+    no_size(mut t, k)
+    if !t.container_is_view(to) { t.insert_child(to, k, std.u64.MAX)? }
+    else {
+        let at = (t.sibling_index(to) ?? 0) + 1
+        if parent_con(t, to) is .Some(p) { t.insert_child(p, k, at)? }
+        else if ws is .Some(w) {
+            if !t.container_is_floating(to) { t.insert_tiling(w, k, at)? }
+            else { t.add_floating(w, k)?; edit_ws(mut t, w) { mut w => if vec_remove_item<std.SlotMap.Key<Container>>(mut w.floating, k) { vec_insert_clamped<std.SlotMap.Key<Container>>(mut w.floating, at, k) } } }
+        }
+    }
+    after_move(mut t, k, old, ws)?
+}
+/// ref: sway/commands/move.c:workspace_focus_fullscreen
+priv fn after_move(mut t: Tree, k: std.SlotMap.Key<Container>, old: Option<std.SlotMap.Key<Workspace>>, new: Option<std.SlotMap.Key<Workspace>>) fails { TreeError } {
+    moved(mut t, k)
+    if old is .Some(w) { t.detect_urgent(w) }
+    let .Some(ws) = new else { return }
+    t.detect_urgent(ws)
+    let .Some(w) = t.workspaces_map.get_view(ws) else { return }
+    let .Some(fs) = w.fullscreen else { return }
+    for s in t.seats_map.keys_view().to_vec() {
+        if current_workspace(t, s) == .Some(ws) && last_focus(t, s, .Container(fs)) is .Some(n) { t.seat_set_raw_focus(s, n)? }
+    }
+}
+
+// ---- swap
+
+/// `swap container with ...`. Places, sizes, fullscreen modes and scratchpad membership trade
+/// owners; the focus stays at the place it was. Both must be on a workspace.
+/// ref: sway/commands/swap.c:cmd_swap, sway/tree/container.c:container_swap
+pub fn Tree.swap(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, other: std.SlotMap.Key<Container>) fails { TreeError, Refused } {
+    if k == other { fail Refused.Failure("Cannot swap a container with itself") }
+    if t.has_ancestor(k, other) || t.has_ancestor(other, k) { fail Refused.Failure("Cannot swap ancestor and descendant") }
+    let (.Some(ws1), .Some(ws2)) = (ws_of(t, k), ws_of(t, other)) else { fail TreeError.InvalidTarget {} }
+    let (seat, mode1, mode2) = (t.default_seat, fullscreen_of(t, k), fullscreen_of(t, other))
+    let (was, back) = (t.seat_focus(seat), previous_name(t))
+    let shown = [output_of(t, .Workspace(ws1)).and_then { move o => shown_by(t, o) }, output_of(t, .Workspace(ws2)).and_then { move o => shown_by(t, o) }]
+    let (pad1, pad2) = (leave_scratchpad(mut t, k), leave_scratchpad(mut t, other))
+    t.set_fullscreen(k, .None)?; t.set_fullscreen(other, .None)?
+    t.swap_containers(k, other)?
+    for ws in shown { if ws is .Some(w) && !t.is_visible(w) && last_focus(t, seat, .Workspace(w)) is .Some(n) { t.set_focus(mut a, seat, n)? } }
+    if was is .Some(.Container(f)) { swap_focus(mut t, mut a, k, other, f)? }
+    let _ = try_upd<Seat>(mut t.seats_map, seat) { mut s => s.prev_workspace_name = back.clone() }
+    if pad1 { join_scratchpad(mut t, other) }
+    if pad2 { join_scratchpad(mut t, k) }
+    fill_screen(mut t, mut a, other, mode1)?; fill_screen(mut t, mut a, k, mode2)?
+    sync_active(mut t)
+    let (p1, p2) = (parent_of(t, .Container(k)), parent_of(t, .Container(other)))
+    arrange_all(mut t, mut a, [p1, if p1 == p2 { .None } else { p2 }])
+}
+/// Returns whether `k` was a scratchpad window. Its partner then has to join.
+priv fn leave_scratchpad(mut t: Tree, k: std.SlotMap.Key<Container>) -> bool {
+    if !vec_remove_item<std.SlotMap.Key<Container>>(mut t.scratchpad, k) { return false }
+    edit(mut t, k) { mut c => c.scratchpad = false }
+    true
+}
+priv fn join_scratchpad(mut t: Tree, k: std.SlotMap.Key<Container>) { edit(mut t, k) { mut c => c.scratchpad = true }; t.scratchpad.push(k) }
+/// `one` and `two` have traded places; `focus` had the focus before that.
+/// ref: sway/tree/container.c:swap_focus
+priv fn swap_focus(mut t: Tree, mut a: Arranger, one: std.SlotMap.Key<Container>, two: std.SlotMap.Key<Container>, focus: std.SlotMap.Key<Container>) fails { TreeError } {
+    let (seat, to) = (t.default_seat, focus)
+    if focus == one || focus == two {
+        let (mine, theirs) = if focus == one { (one, two) } else { (two, one) }
+        let (layout, ws) = (parent_layout(t, theirs), ws_of(t, theirs))
+        // The tab that its partner came to should show the partner.
+        if (layout == .Tabbed || layout == .Stacked) && ws is .Some(w) && t.is_visible(w) { t.set_focus(mut a, seat, .Container(theirs))? }
+        to = if ws_of(t, mine) != ws { theirs } else { mine }
+    }
+    t.set_focus(mut a, seat, .Container(to))?
+    if t.fullscreen_global is .Some(fs) && last_focus(t, seat, .Container(fs)) is .Some(n) { t.set_focus(mut a, seat, n)? }
+}
+
+// ---- resize
+
+/// What `resize grow` and `resize shrink` move: both edges of an axis, or one edge.
+@derive(Copy, Eq) pub enum ResizeEdge { Width, Height, Edge(Direction) }
+priv fn ResizeEdge.is_horizontal(e: ResizeEdge) -> bool { match e { .Width => true, .Height => false, .Edge(d) => d.is_horizontal() } }
+pub fn ResizeEdge.parse(word: str) -> Option<ResizeEdge> {
+    match std.text.ascii_lower_str(word) { "width" | "horizontal" => .Some(.Width), "height" | "vertical" => .Some(.Height), _ => Direction.parse(word).map { move d => ResizeEdge.Edge(d) } }
+}
+/// ref: sway/commands.h:movement_unit
+@derive(Copy, Eq) pub enum Unit { Px, Ppt, Default }
+@derive(Copy, Eq) pub struct Amount { pub n: i32, pub unit: Unit = .Default }
+
+/// `resize grow EDGE AMOUNT [or AMOUNT]`. To shrink, negate the amounts. Floating containers
+/// take the one in pixels, tiled ones the one in percentage points.
+/// ref: sway/commands/resize.c:cmd_resize_adjust
+pub fn Tree.resize(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, edge: ResizeEdge, first: Amount, second: Option<Amount>) fails { Refused } {
+    let (best, other) = (if floats(t, k) { Unit.Px } else { Unit.Ppt }, second ?? first)
+    let by = if first.unit == best { first } else if other.unit == best { other } else if first.unit == .Default { first } else if other.unit == .Default { other } else { first }
+    if floats(t, k) {
+        if by.unit == .Ppt { fail Refused.Invalid("Floating containers cannot use ppt measurements") }
+        resize_floating(mut t, mut a, k, edge, by.n)?
+        return
+    }
+    if t.container_is_scratchpad_hidden(top_of(t, k)) { fail Refused.Failure("Cannot resize a hidden scratchpad container") }
+    let px = by.n
+    if by.unit != .Px {
+        // Sway works this out in single precision.
+        let pct = by.n.to_f32() / 100.0f32
+        px = (span_around(t, k, edge.is_horizontal()).to_f32() * pct).to_i32()
+    }
+    let before = fractions_of(t, k)
+    resize_tiled(mut t, mut a, k, edge, px)
+    if fractions_of(t, k) == before { fail Refused.Invalid("Cannot resize any further") }
+}
+priv fn fractions_of(t: Tree, k: std.SlotMap.Key<Container>) -> (f64, f64) { if t.containers_map.get_view(k) is .Some(c) { (c.width_fraction, c.height_fraction) } else { (0.0, 0.0) } }
+priv fn size_of(t: Tree, k: std.SlotMap.Key<Container>, horizontal: bool) -> f64 { if t.containers_map.get_view(k) is .Some(c) { if horizontal { c.pending.geom.width } else { c.pending.geom.height } } else { 0.0 } }
+/// The size that 100 ppt stands for: the nearest split along the axis, or the workspace.
+priv fn span_around(t: Tree, k: std.SlotMap.Key<Container>, horizontal: bool) -> f64 {
+    let (along, at) = (if horizontal { Layout.Horiz } else { Layout.Vert }, parent_con(t, k))
+    while at is .Some(p) { if t.containers_map.get_view(p) is .Some(c) && c.pending.layout == along { return size_of(t, p, horizontal) }; at = parent_con(t, p) }
+    let r = box_of(t, ws_of(t, k))
+    (if horizontal { r.width } else { r.height }).to_f64()
+}
+
+/// Takes the space from the siblings on the moving side, unless one would get too small.
+/// ref: sway/commands/resize.c:container_resize_tiled, container_find_resize_parent
+priv fn resize_tiled(mut t: Tree, mut a: Arranger, from: std.SlotMap.Key<Container>, edge: ResizeEdge, by: i32) {
+    let (horizontal, at) = (edge.is_horizontal(), Option.Some(from))
+    let (k, kin, lo, hi) = loop {
+        let .Some(k) = at else { return }
+        let (kin, i) = (siblings(t, k), t.sibling_index(k) ?? 0)
+        // `lo..hi` are the siblings that change.
+        let (lo, hi) = match edge { .Width | .Height => (0u64, kin.len()), .Edge(d) => if d.is_forward() { (i, i + 2) } else if i > 0 { (i - 1, i + 1) } else { (0u64, kin.len() + 1) } }
+        if parent_layout(t, k) == (if horizontal { Layout.Horiz } else { .Vert }) && kin.len() > 1 && hi <= kin.len() { break (k, kin, lo, hi) }
+        at = parent_con(t, k)
+    }
+    if t.container_is_scratchpad_hidden(top_of(t, k)) { return }
+    let (others, total) = ((hi - lo - 1).to_f64(), 0.0f64)
+    let give = (by.to_f64() / others).ceil()
+    for i in lo..hi { if size_of(t, kin[i], horizontal) + (if kin[i] == k { by.to_f64() } else { -give }) < (if horizontal { MIN_SANE_W } else { MIN_SANE_H }) { return } }
+    for s in kin { total = total + size_of(t, s, horizontal) }
+    if total <= 0.0 { return }
+    let share = by.to_f64() / total
+    for i in 0..kin.len() {
+        // Start from whole pixels, so that rounding cannot add up.
+        let f = size_of(t, kin[i], horizontal) / total
+        if i >= lo && i < hi { f = f + (if kin[i] == k { share } else { -share / others }) }
+        edit(mut t, kin[i]) { mut c => if horizontal { c.width_fraction = f } else { c.height_fraction = f } }
+    }
+    if parent_con(t, k) is .Some(p) { t.arrange_container(mut a, p) } else if ws_of(t, k) is .Some(ws) { t.arrange_workspace(mut a, ws) }
+}
+
+/// The smallest and largest size that the config allows a floating window.
+/// ref: sway/tree/container.c:floating_calculate_constraints
+priv fn floating_limits(t: Tree, horizontal: bool) -> (i32, i32) {
+    let p = t.policy
+    let (min, max, auto, all) = if horizontal { (p.floating_min_width, p.floating_max_width, 75i32, t.rect.width) } else { (p.floating_min_height, p.floating_max_height, 50i32, t.rect.height) }
+    (if min == -1 { 0 } else if min == 0 { auto } else { min }, if max == -1 { std.i32.MAX } else if max == 0 { all } else { max })
+}
+/// How much a side can grow by. A side that is out of bounds comes back in, even for a `by` of 0.
+priv fn bounded_growth(t: Tree, k: std.SlotMap.Key<Container>, horizontal: bool, by: i32) -> i32 {
+    let ((min, max), size) = (floating_limits(t, horizontal), size_of(t, k, horizontal))
+    let want = size + by.to_f64()
+    if want < min.to_f64() { (min.to_f64() - size).to_i32() } else if want > max.to_f64() { (max.to_f64() - size).to_i32() } else { by }
+}
+/// ref: sway/commands/resize.c:resize_adjust_floating
+priv fn resize_floating(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, edge: ResizeEdge, by: i32) fails { Refused } {
+    let along = edge.is_horizontal()
+    let (grow, across) = (bounded_growth(t, k, along, by), bounded_growth(t, k, !along, 0))
+    if grow == 0 && across == 0 { fail Refused.Invalid("Cannot resize any further") }
+    let shift = match edge { .Width | .Height => -grow / 2, .Edge(d) => if d.is_forward() { 0 } else { -grow } }
+    stretch(mut t, k, along, shift.to_f64(), size_of(t, k, along) + grow.to_f64())
+    stretch(mut t, k, !along, 0.0, size_of(t, k, !along) + across.to_f64())
+    t.arrange_container(mut a, k)
+}
+priv fn stretch(mut t: Tree, k: std.SlotMap.Key<Container>, horizontal: bool, shift: f64, size: f64) {
+    edit(mut t, k) { mut c => if horizontal { c.pending.geom.x = c.pending.geom.x + shift; c.pending.geom.width = size } else { c.pending.geom.y = c.pending.geom.y + shift; c.pending.geom.height = size } }
+}
+
+/// `resize set WIDTH HEIGHT`. An amount of 0 or less keeps that side.
+/// ref: sway/commands/resize.c:cmd_resize_set, resize_set_tiled, resize_set_floating
+pub fn Tree.resize_set(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, width: Amount, height: Amount) fails { Refused } {
+    let (floating, hidden) = (floats(t, k), t.container_is_scratchpad_hidden(top_of(t, k)))
+    if hidden && !floating { fail Refused.Failure("Cannot resize a hidden scratchpad container") }
+    for (horizontal, to) in [(true, width), (false, height)] {
+        if to.n <= 0 { continue }
+        let (px, size) = (to.n, size_of(t, k, horizontal))
+        if to.unit == .Ppt || (to.unit == .Default && !floating) {
+            if hidden { fail Refused.Failure("Cannot resize a hidden scratchpad container by ppt") }
+            px = (span_around(t, k, horizontal) * to.n.to_f64() / 100.0).to_i32()
+        }
+        if floating {
+            let (min, max) = floating_limits(t, horizontal)
+            px = std.num.max(min, std.num.min(px, max))
+            stretch(mut t, k, horizontal, -((px.to_f64() - size).to_i32() / 2).to_f64(), px.to_f64())
+        } else { resize_tiled(mut t, mut a, k, if horizontal { .Width } else { .Height }, (px.to_f64() - size).to_i32()) }
+    }
+    if floating { t.arrange_container(mut a, k) }
+}
+
+// ---- marks, borders and titles
+
+/// The flags of `mark`.
+@derive(Copy) pub struct MarkFlags { pub add: bool = false, pub toggle: bool = false }
+/// `mark [--add] [--toggle] MARK`. A mark has one owner, so this takes it from any other.
+/// ref: sway/commands/mark.c:cmd_mark
+pub fn Tree.mark(mut t: Tree, k: std.SlotMap.Key<Container>, mark: str, flags: MarkFlags) fails { TreeError } {
+    let had = t.container_by_mark(mark) == .Some(k)
+    if !flags.add { t.unmark(.Some(k), .None)? }
+    t.unmark(.None, .Some(mark.clone()))?
+    if !flags.toggle || !had { t.mark_add(k, mark)?; t.changes.push(.WindowMark(k)) }
+}
+/// `unmark [MARK]`: one mark or all of them, from one container or from any.
+/// ref: sway/commands/unmark.c:cmd_unmark
+pub fn Tree.unmark(mut t: Tree, from: Option<std.SlotMap.Key<Container>>, mark: Option<str>) fails { TreeError } {
+    if mark is .Some(m) {
+        if t.container_by_mark(m) is .Some(k) && (from ?? k) == k && t.mark_remove(k, m)? { t.changes.push(.WindowMark(k)) }
+        return
+    }
+    let all: Vec<std.SlotMap.Key<Container>> = if from is .Some(k) { [k] } else { t.containers_map.keys_view().to_vec() }
+    for k in all {
+        let .Some(c) = t.containers_map.get_view(k) else { continue }
+        if c.destroying { continue }
+        for m in c.marks.clone() { let _ = t.mark_remove(k, m)? }
+        t.changes.push(.WindowMark(k))
+    }
+}
+
+/// `border KIND [WIDTH]`. `can_csd` is whether the client has an xdg-decoration object, and so
+/// can be asked to draw its own frame. Tell it when `using_csd` changes.
+/// ref: sway/commands/border.c:cmd_border, border_toggle, set_border
+pub fn Tree.set_border(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, kind: str, width: Option<i32>, can_csd: bool) fails { Refused } {
+    let .Some(c) = t.containers_map.get_view(k) else { return }
+    if c.view_id is .None { fail Refused.Invalid("Only views can have borders") }
+    let border: Border = match kind {
+        "none" => .None, "normal" => .Normal, "pixel" => .Pixel,
+        "toggle" => if c.using_csd { .None } else { match c.pending.border { .None => .Pixel, .Pixel => .Normal, _ => if can_csd { .Csd } else { .None } } },
+        "csd" => if can_csd { .Csd } else { fail Refused.Invalid("This window doesn't support client side decorations") },
+        _ => fail Refused.Invalid("Expected 'border <none|normal|pixel|csd|toggle>' or 'border pixel <px>'"),
+    }
+    let (px, inner, full) = (width ?? c.pending.border_thickness, c.pending.content, c.pending.fullscreen_mode != .None)
+    let floating = floats(t, k)
+    edit(mut t, k) { mut c =>
+        if border == .Csd && !c.using_csd { c.saved_border = c.pending.border }
+        c.using_csd = border == .Csd
+        // A tiled window keeps its border while the client draws one too.
+        if border != .Csd || floating { c.pending.border = border }
+        c.pending.border_thickness = px
+    }
+    if floating {
+        // The client keeps its box, and the frame grows around it.
+        // ref: sway/tree/container.c:container_set_geometry_from_content
+        let edge = if border == .None || border == .Csd || full { 0.0 } else { px.to_f64() }
+        let top = if border == .Normal && !full { a.titlebar_height.to_f64() } else { edge }
+        edit(mut t, k) { mut c => c.pending.geom = .{ x: inner.x - edge, y: inner.y - top, width: inner.width + edge * 2.0, height: inner.height + top + edge } }
+    }
+    t.arrange_container(mut a, k)
+}
+
+/// `title_format FORMAT`. An empty one leaves the title bar empty.
+/// ref: sway/commands/title_format.c:cmd_title_format, sway/tree/view.c:view_update_title
+pub fn Tree.set_title_format(mut t: Tree, k: std.SlotMap.Key<Container>, format: str) {
+    edit(mut t, k) { mut c => c.title_format = .Some(format.clone()) }
+    if t.container_is_view(k) { t.changes.push(.WindowTitle(k)) }
+}
+/// The text of a title bar. A group is named after its layout and what it holds: `H[foot foot]`.
+/// ref: sway/tree/container.c:parse_title_format, container_build_representation
+pub fn Tree.title_text(t: Tree, k: std.SlotMap.Key<Container>) -> str {
+    let .Some(c) = t.containers_map.get_view(k) else { return "" }
+    let (view, out, rest) = (c.view_id is .Some(_), "", c.title_format.clone() ?? "%title")
+    let fields: Vec<(str, str)> = [("%title", c.title.clone()), ("%app_id", c.app_id.clone()), ("%class", ""), ("%instance", ""), ("%shell", "xdg_shell"), ("%sandbox_engine", ""), ("%sandbox_app_id", ""), ("%sandbox_instance_id", "")]
+    if !view { fields = [("%title", group_text(t, c.pending.layout, c.pending.children))] }
+    while rest.len() > 0 {
+        let at = rest.find("%") catch { std.NotFound {} => rest.len() }
+        out.push(rest[0..at])
+        rest = rest[at..rest.len()].clone()
+        if rest.is_empty() { break }
+        let hit = fields.find_index { f => rest.starts_with(f.0) }
+        if hit is .Some(i) {
+            out.push(if view && t.policy.pango_markup { escape(fields[i].1) } else { fields[i].1.clone() })
+            rest = rest[fields[i].0.len()..rest.len()].clone()
+        } else { out.push("%"); rest = rest[1..rest.len()].clone() }
+    }
+    out
+}
+priv fn group_text(t: Tree, layout: Layout, kids: Vec<std.SlotMap.Key<Container>>) -> str {
+    let parts: Vec<str> = []
+    for k in kids { parts.push(if t.containers_map.get_view(k) is .Some(c) && c.view_id is .Some(_) { c.app_id.clone() } else { t.title_text(k) }) }
+    let kind = match layout { .Horiz => "H", .Vert => "V", .Tabbed => "T", .Stacked => "S", .None => "D" }
+    "$kind[${std.text.join(parts, " ")}]"
+}
+/// ref: common/pango.c:escape_markup_text
+priv fn escape(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "&apos;").replace("\"", "&quot;") }
+
+// ---- tests
+
+/// The tiled part of a workspace, like `H[a V[b c]]`.
+priv fn shape(t: Tree, ws: std.SlotMap.Key<Workspace>) -> str { if t.workspaces_map.get_view(ws) is .Some(w) { group_text(t, w.layout, w.tiling) } else { "gone" } }
+priv fn widths(t: Tree, ks: [std.SlotMap.Key<Container>]) -> Vec<f64> { ks.to_vec().map { k => size_of(t, k, true) } }
+
+test "moves swap, enter and leave groups" {
+    let (t, a, ws) = fixture_tree()?
+    let (one, two, three) = (open_view(mut t, mut a, "1")?, open_view(mut t, mut a, "2")?, open_view(mut t, mut a, "3")?)
+    for (k, d, moves, want) in [
+        (three, Direction.Left, true, "H[1 3 2]"), (three, .Right, true, "H[1 2 3]"), (three, .Right, false, "H[1 2 3]")
+        // No split runs that way, so the workspace turns and the old one becomes a group.
+        (three, .Down, true, "V[H[1 2] 3]"), (three, .Up, true, "V[H[1 2 3]]"), (two, .Up, true, "V[2 H[1 3]]")
+        (two, .Down, true, "V[H[1 2 3]]"), (one, .Right, true, "V[H[2 1 3]]"), (three, .Right, true, "H[1 2 3]")
+    ] {
+        assert t.move_direction(mut a, k, d)? == moves && shape(t, ws) == want
+        assert t.check_invariants() is .None
+    }
+    assert focused(t) == "3" && widths(t, [one, two, three]) == [423.0, 423.0, 424.0]
+    t.add_floating(ws, one)?
+    assert (try t.move_direction(mut a, one, .Left)) == .Err(TreeError.InvalidTarget)
+}
+
+test "moves between workspaces, marks and outputs leave the focus behind" {
+    let (t, a, one, two) = two_outputs()?
+    let (k, seat) = (open_view(mut t, mut a, "c")?, t.default_seat)
+    assert t.move_direction(mut a, k, .Right)? && shape(t, one) == "H[a b]" && shape(t, two) == "H[c]"
+    t.set_focus(mut a, seat, .Container(k))?
+    t.move_container(mut a, .Container(k), .Output("left"), true)?
+    // It lands after the window that the other output focused last, and its own output keeps the focus.
+    assert shape(t, one) == "H[a b c]" && focused(t) == "#2"
+    t.mark(k, "m", .{})?
+    t.focus_output(mut a, "L")?
+    assert focused(t) == "c"
+    let b = children_of_ws(t, one)[1]
+    t.split_node(mut a, .Container(b), .Some(.Tabbed))?
+    t.move_container(mut a, .Container(k), .Workspace(.Named("3")), true)?
+    let three = named(t, "3") ?? two
+    assert shape(t, one) == "H[a T[b]]" && shape(t, three) == "H[c]"
+    t.move_container(mut a, .Container(b), .Mark("m"), true)?
+    assert shape(t, three) == "H[c b]" && shape(t, one) == "H[a]" && focused(t) == "a"
+    // A workspace moves as one group, which an empty workspace takes apart again.
+    t.move_container(mut a, .Workspace(three), .Workspace(.Named("4")), true)?
+    let four = named(t, "4") ?? two
+    assert named(t, "3") is .None && shape(t, four) == "H[c b]"
+    t.move_container(mut a, .Workspace(four), .Workspace(.Named("1")), true)?
+    assert shape(t, one) == "H[a H[c b]]"
+    for (to, why) in [(MoveTarget.Mark("x"), "Mark 'x' not found"), (.Output("X"), "Can't find output with name/direction 'X'")] {
+        assert (try { t.move_container(mut a, .Container(k), to, true)?; "" } catch { Refused.Failure(w) | Refused.Invalid(w) => w, _ => ? }) == why
+    }
+    assert (try { t.move_container(mut a, .Workspace(two), .Mark("m"), true)?; "" } catch { Refused.Failure(w) | Refused.Invalid(w) => w, _ => ? }) == "Can't move an empty workspace"
+    assert t.check_invariants() is .None
+}
+
+test "layouts change the parent and cycle" {
+    let (t, a, ws) = fixture_tree()?
+    let one = open_view(mut t, mut a, "1")?
+    let _ = open_view(mut t, mut a, "2")?
+    t.change_layout(mut a, .Container(one), ["tabbed"])?
+    assert shape(t, ws) == "H[T[1 2]]"
+    t.change_layout(mut a, .Container(one), ["toggle", "split"])? // back to the axis it had, or the output's
+    assert shape(t, ws) == "H[V[1 2]]"
+    t.change_layout(mut a, .Workspace(ws), ["stacking"])?
+    t.change_layout(mut a, .Workspace(ws), ["default"])?
+    assert shape(t, ws) == "H[V[1 2]]"
+    assert (try { t.unsplit(mut a, .Container(one))?; "" } catch { Refused.Failure(w) | Refused.Invalid(w) => w, _ => ? }) == "Can only flatten a child container with no siblings"
+    assert (try { t.change_layout(mut a, .Container(one), ["stacked"])?; "" } catch { Refused.Invalid(w) => w, _ => ? }).starts_with("Expected 'layout default|")
+    t.split_node(mut a, .Container(one), .Some(.Horiz))?
+    assert shape(t, ws) == "H[V[H[1] 2]]"
+    t.split_node(mut a, .Container(one), .None)? // an only child turns its parent instead
+    assert shape(t, ws) == "H[V[V[1] 2]]"
+    t.unsplit(mut a, .Container(one))?
+    assert shape(t, ws) == "H[V[1 2]]"
+    for (args, old, want) in [
+        ("toggle all", Layout.Vert, Layout.Stacked), ("toggle all", .Tabbed, .Horiz), ("toggle tabbed", .Horiz, .None)
+        ("toggle split tabbed stacking", .Horiz, .Tabbed), ("toggle split tabbed stacking", .Stacked, .Vert)
+        ("toggle tabbed nope splith", .Vert, .Tabbed), ("toggle tabbed nope splith", .Tabbed, .Horiz)
+    ] { assert pick_layout(args.split(" "), old, .None, .Vert) == want }
+}
+
+// ref: oracle/sway-ipc/scenarios.toml:resize_snaps_fractions_before_new_view
+test "resize takes space from the siblings" {
+    let (t, a, one, _) = two_outputs()?
+    let c = open_view(mut t, mut a, "c")?
+    let all = children_of_ws(t, one)
+    assert widths(t, all) == [427.0, 427.0, 426.0]
+    t.resize(mut a, c, .Width, .{ n: 10, unit: .Px }, .None)?
+    assert widths(t, all) == [422.0, 422.0, 436.0]
+    t.resize(mut a, all[1], .Edge(.Left), .{ n: 20, unit: .Px }, .Some(.{ n: 10 }))? // ppt by default, and that wins
+    assert widths(t, all) == [294.0, 550.0, 436.0]
+    for edge in [ResizeEdge.Edge(.Right), .Height] { assert (try t.resize(mut a, c, edge, .{ n: 10 }, .None)) == .Err(Refused.Invalid("Cannot resize any further")) }
+    assert (try t.resize(mut a, all[0], .Width, .{ n: -300, unit: .Px }, .None)) is .Err(_)
+    t.resize_set(mut a, c, .{ n: 50, unit: .Ppt }, .{ n: 0 })?
+    assert widths(t, all) == [192.0, 448.0, 640.0]
+    t.add_floating(one, c)?
+    edit(mut t, c) { mut c => c.pending.geom = .{ x: 100.0, y: 100.0, width: 200.0, height: 100.0 } }
+    t.resize(mut a, c, .Width, .{ n: 50 }, .None)?
+    t.resize(mut a, c, .Edge(.Up), .{ n: -80 }, .None)? // down to the smallest height
+    assert boxes(t, c).0 == rect(75, 150, 250, 50)
+    t.resize_set(mut a, c, .{ n: 50, unit: .Ppt }, .{ n: 0 })?
+    assert boxes(t, c).0 == rect(-120, 150, 640, 50)
+    // A side that is out of bounds comes back in when the other one changes, and its edge stays put.
+    edit(mut t, c) { mut c => c.pending.geom = .{ x: 100.0, y: 100.0, width: 200.0, height: 100.0 } }
+    t.policy.floating_max_height = 80
+    t.resize(mut a, c, .Width, .{ n: 30 }, .None)?
+    assert boxes(t, c).0 == rect(85, 100, 230, 80)
+    t.policy.floating_min_width = 240
+    t.resize(mut a, c, .Edge(.Up), .{ n: 5 }, .None)? // only the width can change
+    assert boxes(t, c).0 == rect(85, 100, 240, 80)
+    assert (try t.resize(mut a, c, .Edge(.Up), .{ n: 5 }, .None)) == .Err(Refused.Invalid("Cannot resize any further"))
+}
+priv fn children_of_ws(t: Tree, ws: std.SlotMap.Key<Workspace>) -> Vec<std.SlotMap.Key<Container>> { if t.workspaces_map.get_view(ws) is .Some(w) { w.tiling.clone() } else { [] } }
+
+test "swap trades places and keeps the focus where it was" {
+    let (t, a, one, two) = two_outputs()?
+    let (here_k, seat) = (children_of_ws(t, one), t.default_seat)
+    t.focus_output(mut a, "R")?
+    let c = open_view(mut t, mut a, "c")?
+    t.add_floating(two, c)?
+    join_scratchpad(mut t, c)
+    fill_screen(mut t, mut a, c, .Workspace)?
+    t.swap(mut a, c, here_k[0])?
+    assert shape(t, one) == "H[c b]" && shape(t, two) == "H[]" && t.container_is_floating(here_k[0]) && focused(t) == "a"
+    assert t.scratchpad == [here_k[0]] && fullscreen_of(t, here_k[0]) == .Workspace && fullscreen_of(t, c) == .None
+    assert (try { t.swap(mut a, c, c)?; "" } catch { Refused.Failure(w) | Refused.Invalid(w) => w, _ => ? }) == "Cannot swap a container with itself"
+    t.split_node(mut a, .Container(c), .Some(.Vert))?
+    assert parent_con(t, c) is .Some(p) && (try { t.swap(mut a, c, p)?; "" } catch { Refused.Failure(w) | Refused.Invalid(w) => w, _ => ? }) == "Cannot swap ancestor and descendant"
+    assert t.seat_focus(seat) == .Some(.Container(here_k[0])) && t.check_invariants() is .None
+}
+
+test "marks, borders and titles" {
+    let (t, a, ws) = fixture_tree()?
+    let (one, two) = (open_view(mut t, mut a, "<1>")?, open_view(mut t, mut a, "2")?)
+    t.mark(one, "m", .{})?
+    t.mark(one, "n", add: true)?
+    t.mark(two, "m", .{})?
+    assert t.container_by_mark("m") == .Some(two) && t.containers_map.get_view(one) is .Some(c) && c.marks == ["n"]
+    t.mark(two, "m", add: true, toggle: true)?
+    assert t.container_by_mark("m") is .None
+    t.unmark(.Some(two), .Some("n"))? // it is not there
+    assert t.container_by_mark("n") == .Some(one)
+    t.unmark(.None, .None)?
+    assert t.mark_owner.is_empty()
+    t.set_border(mut a, two, "toggle", .None, false)?
+    assert t.containers_map.get_view(two) is .Some(c) && c.pending.border == .None
+    t.set_border(mut a, two, "pixel", .Some(5), false)?
+    assert boxes(t, two) == (rect(635, 0, 635, 1408), rect(640, 5, 625, 1398))
+    t.set_border(mut a, two, "csd", .None, true)?
+    assert t.containers_map.get_view(two) is .Some(c) && c.using_csd && c.pending.border == .Pixel
+    assert (try t.set_border(mut a, two, "csd", .None, false)) is .Err(Refused.Invalid(_))
+    t.add_floating(ws, two)?
+    edit(mut t, two) { mut c => c.pending.geom = .{ x: 100.0, y: 100.0, width: 210.0, height: 110.0 } }
+    t.arrange_container(mut a, two)
+    t.set_border(mut a, two, "normal", .Some(2), true)? // the client stays where it is
+    assert boxes(t, two) == (rect(103, 78, 204, 129), rect(105, 105, 200, 100))
+    t.policy.pango_markup = true
+    t.set_title_format(one, "%title 100% [%app_id] %shell%")
+    assert t.title_text(one) == "&lt;1&gt; 100% [&lt;1&gt;] xdg_shell%"
+    t.changes.clear()
+    t.set_title_format(one, "")
+    assert t.title_text(one) == "" && t.changes.len() == 1 && t.changes[0] is .WindowTitle(k) && k == one
+    t.split_node(mut a, .Container(one), .Some(.Horiz))?
+    t.split_node(mut a, .Workspace(ws), .Some(.Tabbed))?
+    assert shape(t, ws) == "T[H[<1>]]"
+    t.changes.clear()
+    let .Some(group) = parent_con(t, one) else { fail TreeError.NotFound {} }
+    t.set_title_format(group, "<%title>")
+    assert t.title_text(group) == "<H[<1>]>" && t.changes.is_empty() // groups have no window events
+}
+
+// ref: sway/tree/container.c:container_split
+test "a split gives a floating window its own border back" {
+    let (t, a, ws) = fixture_tree()?
+    let two = open_view(mut t, mut a, "2")?
+    t.add_floating(ws, two)?
+    t.set_border(mut a, two, "pixel", .Some(3), true)?
+    t.set_border(mut a, two, "csd", .None, true)?
+    assert t.containers_map.get_view(two) is .Some(c) && c.pending.border == .Csd
+    t.split_node(mut a, .Container(two), .Some(.Vert))?
+    assert t.containers_map.get_view(two) is .Some(c) && c.pending.border == .Pixel && c.using_csd && parent_con(t, two) is .Some(wrap) && t.container_is_floating(wrap)
+    assert t.check_invariants() is .None
+}

@@ -1,0 +1,578 @@
+// Which node each seat focuses next, and the commands that move the focus.
+// Commands act for `Tree.default_seat`, as Sway's act for the current seat.
+// ref: sway/input/seat.c, sway/commands/focus.c, sway/tree/node.c (88869399)
+namespace bloodward.tree
+
+@derive(Copy, Eq, Show) pub enum Direction { Left, Right, Up, Down }
+pub fn Direction.is_horizontal(d: Direction) -> bool { d == .Left || d == .Right }
+/// Whether this direction goes to higher sibling indexes.
+pub fn Direction.is_forward(d: Direction) -> bool { d == .Right || d == .Down }
+pub fn Direction.opposite(d: Direction) -> Direction { match d { .Left => .Right, .Right => .Left, .Up => .Down, .Down => .Up } }
+pub fn Direction.parse(word: str) -> Option<Direction> {
+    match std.text.ascii_lower_str(word) { "left" => .Some(.Left), "right" => .Some(.Right), "up" => .Some(.Up), "down" => .Some(.Down), _ => .None }
+}
+/// ref: sway/tree/container.c:is_parallel, sway/commands/move.c:is_parallel
+pub fn Layout.runs_along(l: Layout, d: Direction) -> bool { if d.is_horizontal() { l == .Horiz || l == .Tabbed } else { l == .Vert || l == .Stacked } }
+
+/// ref: include/sway/config.h:focus_wrapping_mode
+@derive(Copy, Eq) pub enum Wrapping { No, Yes, Force, Workspace }
+
+/// The config that tree commands depend on. Layout's own is in `Arranger`.
+pub struct Policy {
+    pub focus_wrapping: Wrapping = .Yes
+    pub auto_back_and_forth: bool = false
+    /// `workspace_layout`: each window that joins a workspace gets a wrapper with this layout.
+    pub default_layout: Layout = .None
+    /// `.None` splits an output along its longer side.
+    pub default_orientation: Layout = .None
+    pub gaps_inner: i32 = 0
+    pub gaps_outer: SideGaps = .{}
+    pub workspaces: Vec<WorkspaceRule> = []
+    /// Targets of the current mode's `workspace` bindings, in config order. New outputs use them.
+    pub bound: Vec<WorkspaceRef> = []
+    /// -1 sets no limit; 0 picks the limit automatically.
+    pub floating_min_width: i32 = 75
+    pub floating_min_height: i32 = 50
+    pub floating_max_width: i32 = 0
+    pub floating_max_height: i32 = 0
+    /// `force_display_urgency_hint` in milliseconds.
+    pub urgent_timeout: i32 = 500
+    pub pango_markup: bool = false
+}
+
+/// Why a command did nothing, in Sway's words. `Invalid` also ends the command list.
+/// ref: include/sway/commands.h:CMD_FAILURE, CMD_INVALID
+@derive(Eq, Show) pub enum Refused { Failure(str), Invalid(str) }
+
+/// One IPC event. A workspace that may be gone by the time this is read comes as a copy.
+/// ref: sway/ipc-server.c:ipc_event_workspace, ipc_event_window
+pub enum Change {
+    WorkspaceInit(std.SlotMap.Key<Workspace>)
+    WorkspaceEmpty(Workspace)
+    WorkspaceFocus { old: Option<Workspace>, new: Option<std.SlotMap.Key<Workspace>> }
+    WorkspaceMove(std.SlotMap.Key<Workspace>)
+    WorkspaceRename(std.SlotMap.Key<Workspace>)
+    WorkspaceUrgent(std.SlotMap.Key<Workspace>)
+    WindowFocus(std.SlotMap.Key<Container>)
+    WindowMove(std.SlotMap.Key<Container>)
+    WindowMark(std.SlotMap.Key<Container>)
+    WindowUrgent(std.SlotMap.Key<Container>)
+    WindowTitle(std.SlotMap.Key<Container>)
+    /// Not an event: call `set_urgent(k, false)` once `Policy.urgent_timeout` has passed. A
+    /// `WindowUrgent(k)` before that cancels it.
+    UrgencyExpires(std.SlotMap.Key<Container>)
+}
+
+// ---- where a node is
+
+priv fn parent_con(t: Tree, k: std.SlotMap.Key<Container>) -> Option<std.SlotMap.Key<Container>> { if t.containers_map.get_view(k) is .Some(c) { c.pending.parent } else { .None } }
+priv fn ws_of(t: Tree, k: std.SlotMap.Key<Container>) -> Option<std.SlotMap.Key<Workspace>> { if t.containers_map.get_view(k) is .Some(c) { c.pending.workspace } else { .None } }
+priv fn output_of(t: Tree, n: NodeRef) -> Option<std.SlotMap.Key<Output>> {
+    let ws: Option<std.SlotMap.Key<Workspace>> = match n { .Output(k) => return .Some(k), .Root => .None, .Workspace(k) => .Some(k), .Container(k) => ws_of(t, k) }
+    if ws is .Some(k) && t.workspaces_map.get_view(k) is .Some(w) { w.output } else { .None }
+}
+/// ref: sway/tree/node.c:node_get_parent
+priv fn parent_of(t: Tree, n: NodeRef) -> Option<NodeRef> {
+    match n {
+        .Root => .None,
+        .Output(_) => .Some(.Root),
+        .Workspace(_) => if output_of(t, n) is .Some(o) { .Some(.Output(o)) } else { .None },
+        .Container(k) => if parent_con(t, k) is .Some(p) { .Some(.Container(p)) } else if ws_of(t, k) is .Some(w) { .Some(.Workspace(w)) } else { .None },
+    }
+}
+/// A container that covers every output is inside the root even while it has no workspace.
+/// ref: sway/tree/node.c:node_has_ancestor
+priv fn inside(t: Tree, n: NodeRef, outer: NodeRef) -> bool {
+    let at = Option.Some(n)
+    while at is .Some(x) {
+        if outer == .Root && x is .Container(k) && fullscreen_of(t, k) == .Global { return true }
+        at = parent_of(t, x)
+        if at == .Some(outer) { return true }
+    }
+    false
+}
+priv fn fullscreen_of(t: Tree, k: std.SlotMap.Key<Container>) -> FullscreenMode { if t.containers_map.get_view(k) is .Some(c) { c.pending.fullscreen_mode } else { .None } }
+/// ref: sway/tree/container.c:container_toplevel_ancestor
+priv fn top_of(t: Tree, k: std.SlotMap.Key<Container>) -> std.SlotMap.Key<Container> {
+    let at = k
+    while parent_con(t, at) is .Some(p) { at = p }
+    at
+}
+/// Scratchpad windows float even while they are hidden.
+/// ref: sway/tree/container.c:container_is_floating, container_is_floating_or_child
+priv fn floats(t: Tree, k: std.SlotMap.Key<Container>) -> bool { t.container_is_floating(k) || (t.containers_map.get_view(k) is .Some(c) && c.scratchpad) }
+priv fn in_floating(t: Tree, k: std.SlotMap.Key<Container>) -> bool { floats(t, top_of(t, k)) }
+/// ref: sway/tree/container.c:container_get_siblings
+priv fn siblings(t: Tree, k: std.SlotMap.Key<Container>) -> Vec<std.SlotMap.Key<Container>> {
+    if parent_con(t, k) is .Some(pk) { return children(t, pk) }
+    if ws_of(t, k) is .Some(wk) && t.workspaces_map.get_view(wk) is .Some(w) { if w.tiling.contains(k) { w.tiling.clone() } else { w.floating.clone() } } else { [] }
+}
+priv fn children(t: Tree, k: std.SlotMap.Key<Container>) -> Vec<std.SlotMap.Key<Container>> { if t.containers_map.get_view(k) is .Some(c) { c.pending.children.clone() } else { [] } }
+/// Changes one container and has the barrier publish it.
+priv fn edit(mut t: Tree, k: std.SlotMap.Key<Container>, f: |mut Container| -> ()) { let _ = try_upd<Container>(mut t.containers_map, k, f); t.mark_dirty(.Container(k)) }
+priv fn edit_ws(mut t: Tree, k: std.SlotMap.Key<Workspace>, f: |mut Workspace| -> ()) { let _ = try_upd<Workspace>(mut t.workspaces_map, k, f); t.mark_dirty(.Workspace(k)) }
+
+// ---- what a seat focused last
+
+/// A copy of the focus order, so the caller may change the tree while it walks.
+priv fn history(t: Tree, seat: std.SlotMap.Key<Seat>) -> Vec<NodeRef> { if t.seats_map.get_view(seat) is .Some(s) { s.focus_stack.clone() } else { [] } }
+
+/// The node that gets the focus when it returns to `n`.
+/// ref: sway/input/seat.c:seat_get_focus_inactive
+priv fn last_focus(t: Tree, seat: std.SlotMap.Key<Seat>, n: NodeRef) -> Option<NodeRef> {
+    if n is .Container(k) && t.container_is_view(k) { return .Some(n) }
+    for x in history(t, seat) { if !(x is .Output(_)) && inside(t, x, n) { return .Some(x) } }
+    if n is .Workspace(_) { .Some(n) } else { .None }
+}
+/// ref: sway/input/seat.c:seat_get_focus_inactive_view
+priv fn last_view(t: Tree, seat: std.SlotMap.Key<Seat>, n: NodeRef) -> Option<std.SlotMap.Key<Container>> {
+    if n is .Container(k) && t.container_is_view(k) { return .Some(k) }
+    for x in history(t, seat) { if x is .Container(k) && t.container_is_view(k) && inside(t, x, n) { return .Some(k) } }
+    .None
+}
+/// ref: sway/input/seat.c:seat_get_focus_inactive_tiling, seat_get_focus_inactive_floating
+priv fn last_in_layer(t: Tree, ws: std.SlotMap.Key<Workspace>, floating: bool) -> Option<std.SlotMap.Key<Container>> {
+    for x in history(t, t.default_seat) { if x is .Container(k) && ws_of(t, k) == .Some(ws) && in_floating(t, k) == floating { return .Some(k) } }
+    .None
+}
+/// The workspace with the focus, or the one it returns to from a layer surface.
+/// ref: sway/input/seat.c:seat_get_focused_workspace
+priv fn current_workspace(t: Tree, seat: std.SlotMap.Key<Seat>) -> Option<std.SlotMap.Key<Workspace>> {
+    match last_focus(t, seat, .Root) { .Some(.Container(k)) => ws_of(t, k), .Some(.Workspace(k)) => .Some(k), _ => .None }
+}
+/// The workspace an output shows: the one focused last. Sway keeps no other record of it.
+/// ref: sway/tree/output.c:output_get_active_workspace
+priv fn shown_by(t: Tree, out: std.SlotMap.Key<Output>) -> Option<std.SlotMap.Key<Workspace>> {
+    for x in history(t, t.default_seat) { if x is .Workspace(k) && output_of(t, x) == .Some(out) { return .Some(k) } }
+    if t.outputs_map.get_view(out) is .Some(o) { o.workspaces.get_cloned(0) } else { .None }
+}
+/// Copies that answer to `Output.active_workspace`, which layout, IPC and the barrier read.
+priv fn sync_active(mut t: Tree) {
+    for k in t.outputs.clone() {
+        let ws = shown_by(t, k)
+        if t.outputs_map.get_view(k) is .Some(o) && o.active_workspace == ws { continue }
+        let _ = try_upd<Output>(mut t.outputs_map, k) { mut o => o.active_workspace = ws }
+        t.mark_dirty(.Output(k))
+    }
+}
+/// The fullscreen container that hides `k`. Transient windows are not exempt yet: no protocol
+/// tells us a window's parent.
+/// ref: sway/tree/container.c:container_obstructing_fullscreen_container
+priv fn obstructing(t: Tree, k: std.SlotMap.Key<Container>) -> Option<std.SlotMap.Key<Container>> {
+    if ws_of(t, k) is .Some(wk) && t.workspaces_map.get_view(wk) is .Some(w) && w.fullscreen is .Some(fs) {
+        let at = Option.Some(k)
+        while at is .Some(x) { if fullscreen_of(t, x) != .None { break }; at = parent_con(t, x) }
+        if at is .None { return .Some(fs) }
+    }
+    if t.fullscreen_global is .Some(fs) && fs != k && !t.has_ancestor(k, fs) { .Some(fs) } else { .None }
+}
+
+// ---- moving the focus
+
+/// Focuses a container or a workspace, shows its workspace, and drops the one this hides if it
+/// is empty. Does nothing when a fullscreen container is in the way.
+/// ref: sway/input/seat.c:seat_set_focus, seat_set_workspace_focus
+pub fn Tree.set_focus(mut t: Tree, mut a: Arranger, seat: std.SlotMap.Key<Seat>, n: NodeRef) fails { TreeError } {
+    if t.seat_focus(seat) == .Some(n) { return }
+    refocus(mut t, mut a, seat, n)?
+}
+/// `set_focus` for a node that may already lead the focus order.
+priv fn refocus(mut t: Tree, mut a: Arranger, seat: std.SlotMap.Key<Seat>, n: NodeRef) fails { TreeError } {
+    let (con, ws) = match n {
+        .Container(k) => (Option.Some(k), ws_of(t, k)),
+        .Workspace(k) => (Option<std.SlotMap.Key<Container>>.None, Option.Some(k)),
+        .Output(_) | .Root => fail TreeError.InvalidTarget {},
+    }
+    if con is .Some(k) { if obstructing(t, k) is .Some(_) { return } } else if t.fullscreen_global is .Some(_) { return }
+    let hides = output_of(t, n).and_then { move out => shown_by(t, out) }
+    let was = focused_last(t, seat)
+    // Inner parents go to the front before outer ones, so they end up behind them.
+    let at = con
+    while at is .Some(k) { at = parent_con(t, k); if at is .Some(p) { t.seat_set_raw_focus(seat, .Container(p))? } }
+    if ws is .Some(w) { t.seat_set_raw_focus(seat, .Workspace(w))? }
+    t.seat_set_raw_focus(seat, n)?
+    if was != ws {
+        let old: Option<Workspace> = if was is .Some(k) && t.workspaces_map.get_view(k) is .Some(w) { .Some(w.to_owned()) } else { .None }
+        if old is .Some(w) { let _ = try_upd<Seat>(mut t.seats_map, seat) { mut s => s.prev_workspace_name = .Some(w.name.clone()) } }
+        t.changes.push(.WorkspaceFocus { old: move old, new: ws })
+    }
+    let _ = try_upd<Seat>(mut t.seats_map, seat) { mut s => s.workspace = ws }
+    sync_active(mut t)
+    if con is .Some(k) && t.container_is_view(k) { t.changes.push(.WindowFocus(k)) }
+    if ws is .Some(to) && hides is .Some(from) && from != to {
+        let floating = if t.workspaces_map.get_view(from) is .Some(w) { w.floating.clone() } else { [] }
+        for f in floating { if t.containers_map.get_view(f) is .Some(c) && c.is_sticky { t.add_floating(to, f)? } }
+    }
+    if con is .Some(k) && t.containers_map.get_view(k) is .Some(c) && c.urgent && !c.urgent_timer {
+        if hides is .Some(_) && hides != ws && t.policy.urgent_timeout > 0 { edit(mut t, k) { mut c => c.urgent_timer = true }; t.changes.push(.UrgencyExpires(k)) } else { t.set_urgent(k, false) }
+    }
+    if hides is .Some(h) { t.consider_destroy(mut a, h)? }
+    if a.smart_gaps != .Off && ws is .Some(k) { t.arrange_workspace(mut a, k) }
+}
+
+/// The workspace that the seat last set its focus on. Its focused container may have left it.
+priv fn focused_last(t: Tree, seat: std.SlotMap.Key<Seat>) -> Option<std.SlotMap.Key<Workspace>> {
+    let .Some(s) = t.seats_map.get_view(seat) else { return .None }
+    if s.workspace is .Some(_) { s.workspace } else { current_workspace(t, seat) }
+}
+
+/// Takes a container that is about to go out of every seat's focus order, and picks what gets
+/// the focus, or would get it next, in its place. Call this while it is still in the tree.
+/// ref: sway/input/seat.c:handle_seat_node_destroy
+priv fn drop_focus(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) fails { TreeError } {
+    let node = NodeRef.Container(k)
+    for seat in t.seats_map.keys_view().to_vec() {
+        let (focus, parent) = (t.seat_focus(seat), parent_of(t, node))
+        let lost = focus is .Some(f) && (f == node || inside(t, f, node))
+        let _ = try_upd<Seat>(mut t.seats_map, seat) { mut s => let _ = vec_remove_item<NodeRef>(mut s.focus_stack, node) }
+        if parent is .None && !lost { continue }
+        let (next, at) = (Option<NodeRef>.None, parent)
+        while at is .Some(p) {
+            if last_view(t, seat, p) is .Some(v) { next = .Some(.Container(v)); break }
+            if p is .Workspace(_) { next = .Some(p); break }
+            at = parent_of(t, p)
+        }
+        if next is .None && last_workspace(t, seat) is .Some(ws) { next = if last_view(t, seat, .Workspace(ws)) is .Some(v) { .Some(.Container(v)) } else { .Some(.Workspace(ws)) } }
+        let .Some(n) = next else { continue }
+        if n is .Workspace(w) && !t.is_visible(w) { continue }
+        if lost { if t.seat_focus(seat) != .Some(n) || floats(t, k) { refocus(mut t, mut a, seat, n)? } }
+        else if last_focus(t, seat, .Root) is .Some(keep) {
+            // It only changes where the focus goes when it comes back here.
+            t.seat_set_raw_focus(seat, n)?
+            if keep is .Container(c) && ws_of(t, c) is .Some(w) { t.seat_set_raw_focus(seat, .Workspace(w))? }
+            t.seat_set_raw_focus(seat, keep)?
+        }
+    }
+    sync_active(mut t)
+}
+/// ref: sway/input/seat.c:seat_get_last_known_workspace
+priv fn last_workspace(t: Tree, seat: std.SlotMap.Key<Seat>) -> Option<std.SlotMap.Key<Workspace>> {
+    for x in history(t, seat) { if x is .Workspace(k) { return .Some(k) }; if x is .Container(k) && ws_of(t, k) is .Some(w) { return .Some(w) } }
+    .None
+}
+
+/// Makes `k` fullscreen. It takes the focus if its workspace has it; otherwise it only becomes
+/// what that workspace focuses next.
+/// ref: sway/tree/container.c:container_set_fullscreen, container_fullscreen_workspace, container_fullscreen_global
+priv fn fill_screen(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, mode: FullscreenMode) fails { TreeError } {
+    if fullscreen_of(t, k) == mode { return }
+    t.set_fullscreen(k, mode)?
+    for seat in t.seats_map.keys_view().to_vec() {
+        match mode {
+            .None => (),
+            .Global => if t.seat_focus(seat) is .Some(.Container(_)) { t.set_focus(mut a, seat, .Container(k))? },
+            .Workspace => if ws_of(t, k) is .Some(ws) {
+                if current_workspace(t, seat) == .Some(ws) { t.set_focus(mut a, seat, .Container(k))? }
+                else if last_focus(t, seat, .Root) is .Some(keep) { t.seat_set_raw_focus(seat, .Container(k))?; t.seat_set_raw_focus(seat, keep)? }
+            },
+        }
+    }
+}
+
+// ---- outputs by direction
+
+/// The output beside `from`, measured from a point on it: the nearest one that way, or the
+/// farthest.
+/// ref: wlroots/types/wlr_output_layout.c:wlr_output_layout_output_in_direction
+priv fn output_toward(t: Tree, from: std.SlotMap.Key<Output>, d: Direction, x: f64, y: f64, farthest: bool) -> Option<std.SlotMap.Key<Output>> {
+    let .Some(o) = t.outputs_map.get_view(from) else { return .None }
+    let (r, best) = (o.rect, Option<(std.SlotMap.Key<Output>, f64)>.None)
+    for k in t.outputs {
+        let .Some(other) = t.outputs_map.get_view(k) else { continue }
+        let b = other.rect
+        let there = match d { .Left => b.x + b.width <= r.x, .Right => b.x >= r.x + r.width, .Up => b.y + b.height <= r.y, .Down => b.y >= r.y + r.height }
+        if k == from || !there { continue }
+        let gap = distance(b, x, y)
+        if best is .Some((_, least)) && (if farthest { gap <= least } else { gap >= least }) { continue }
+        best = .Some((k, gap))
+    }
+    if best is .Some((k, _)) { .Some(k) } else { .None }
+}
+/// The squared distance from a point to a box, whose right and bottom edges are outside it.
+/// ref: wlroots/util/box.c:wlr_box_closest_point
+priv fn distance(b: Rect, x: f64, y: f64) -> f64 {
+    let (r, edge) = (to_frect(b), 1.0f64 / 256.0)
+    let (dx, dy) = (std.f64.max(r.x, std.f64.min(x, r.x + r.width - edge)) - x, std.f64.max(r.y, std.f64.min(y, r.y + r.height - edge)) - y)
+    dx * dx + dy * dy
+}
+/// ref: sway/tree/output.c:output_get_in_direction
+priv fn output_beside(t: Tree, from: std.SlotMap.Key<Output>, d: Direction) -> Option<std.SlotMap.Key<Output>> {
+    let .Some(o) = t.outputs_map.get_view(from) else { return .None }
+    output_toward(t, from, d, (o.rect.x + o.rect.width / 2).to_f64(), (o.rect.y + o.rect.height / 2).to_f64(), false)
+}
+/// An output by name, or by direction from a point on `from`, going round at the edge.
+/// ref: sway/commands/move.c:output_in_direction, sway/desktop/output.c:output_by_name_or_id
+priv fn output_called(t: Tree, word: str, from: Option<std.SlotMap.Key<Output>>, x: f64, y: f64) -> Option<std.SlotMap.Key<Output>> {
+    if from is .Some(f) && Direction.parse(word) is .Some(d) {
+        let hit = output_toward(t, f, d, x, y, false)
+        if hit is .None { hit = output_toward(t, f, d.opposite(), x, y, true) }
+        if hit is .Some(_) { return hit }
+    }
+    output_named(t, word)
+}
+priv fn output_named(t: Tree, name: str) -> Option<std.SlotMap.Key<Output>> {
+    for k in t.outputs { if t.outputs_map.get_view(k) is .Some(o) && (name == "*" || std.text.eq_ignore_ascii_case(o.name, name)) { return .Some(k) } }
+    .None
+}
+
+// ---- focus commands
+
+/// `focus` with criteria. A fullscreen container in the way loses its mode. Show a hidden
+/// scratchpad window before you call this.
+/// ref: sway/commands/focus.c:cmd_focus
+pub fn Tree.focus_container(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) fails { TreeError } {
+    if t.container_is_scratchpad_hidden(top_of(t, k)) { fail TreeError.InvalidTarget {} }
+    if obstructing(t, k) is .Some(fs) { t.set_fullscreen(fs, .None)?; t.arrange_root(mut a) }
+    t.set_focus(mut a, t.default_seat, .Container(k))?
+    raise_top(mut t, k)?
+}
+/// ref: sway/tree/container.c:container_raise_floating
+priv fn raise_top(mut t: Tree, k: std.SlotMap.Key<Container>) fails { TreeError } {
+    let top = top_of(t, k)
+    if t.container_is_floating(top) { t.raise_floating(top)? }
+}
+
+/// `focus parent` and `focus child`. A fullscreen container has no parent to go to, and a window
+/// counts as its own child.
+/// ref: sway/commands/focus.c:focus_parent, focus_child, sway/input/seat.c:seat_get_active_tiling_child
+pub fn Tree.focus_parent(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) fails { TreeError } {
+    if fullscreen_of(t, k) == .None && parent_of(t, .Container(k)) is .Some(p) { t.set_focus(mut a, t.default_seat, p)? }
+}
+pub fn Tree.focus_child(mut t: Tree, mut a: Arranger, n: NodeRef) fails { TreeError } {
+    let kid = if n is .Container(k) && t.container_is_view(k) { Option.Some(k) } else { active_child(t, n) }
+    if kid is .Some(k) { t.set_focus(mut a, t.default_seat, .Container(k))? }
+}
+
+/// `focus floating`, `focus tiling`, and `focus mode_toggle`, which takes `.None`.
+/// ref: sway/commands/focus.c:focus_mode
+pub fn Tree.focus_mode(mut t: Tree, mut a: Arranger, n: NodeRef, floating: Option<bool>) fails { TreeError, Refused } {
+    let (ws, on_floating) = match n { .Container(k) => (ws_of(t, k), in_floating(t, k)), .Workspace(k) => (Option.Some(k), false), _ => fail TreeError.InvalidTarget {} }
+    let to = floating ?? !on_floating
+    let .Some(k) = ws.and_then { move w => last_in_layer(t, w, to) } else { fail Refused.Failure("Failed to find a ${if to { "floating" } else { "tiling" }} container in workspace.") }
+    t.set_focus(mut a, t.default_seat, .Container(last_view(t, t.default_seat, .Container(k)) ?? k))?
+}
+
+/// `focus output NAME|DIRECTION`.
+/// ref: sway/commands/focus.c:focus_output
+pub fn Tree.focus_output(mut t: Tree, mut a: Arranger, word: str) fails { TreeError, Refused } {
+    let to = output_named(t, word)
+    if to is .None {
+        if Direction.parse(word) is .None { fail Refused.Invalid("There is no output with that name.") }
+        let .Some(ws) = current_workspace(t, t.default_seat) else { fail Refused.Failure("No focused workspace to base directions off of.") }
+        let from = output_of(t, .Workspace(ws))
+        let r = if from is .Some(k) && t.outputs_map.get_view(k) is .Some(o) { o.rect } else { Rect {} }
+        to = output_called(t, word, from, (r.x + r.width / 2).to_f64(), (r.y + r.height / 2).to_f64())
+    }
+    if to is .Some(k) && last_focus(t, t.default_seat, .Output(k)) is .Some(n) { t.set_focus(mut a, t.default_seat, n)? }
+}
+
+/// The direction of `focus next` or `focus prev`. `.None` where the command does nothing.
+/// ref: sway/commands/focus.c:get_direction_from_next_prev
+pub fn Tree.sibling_direction(t: Tree, n: NodeRef, next: bool) -> Option<Direction> {
+    let .Container(k) = n else { return .None }
+    match parent_layout(t, k) {
+        .Horiz | .Tabbed => .Some(if next { .Right } else { .Left }),
+        .Vert | .Stacked => .Some(if next { .Down } else { .Up }),
+        .None => .None,
+    }
+}
+
+/// `focus left|right|up|down`. With `descend` the focus goes to the window last used in the
+/// group it reaches, not to the group.
+/// ref: sway/commands/focus.c:cmd_focus
+pub fn Tree.focus_direction(mut t: Tree, mut a: Arranger, n: NodeRef, d: Direction, descend: bool) fails { TreeError } {
+    let to: Option<NodeRef> = match n {
+        .Workspace(_) => if output_of(t, n) is .Some(o) && output_beside(t, o, d) is .Some(next) { entry(t, next, d) } else { .None },
+        .Container(k) => if floats(t, k) && fullscreen_of(t, k) == .None { floating_beside(t, k, d) } else { tiling_beside(t, k, d, descend) },
+        _ => fail TreeError.InvalidTarget {},
+    }
+    let .Some(next) = to else { return }
+    t.set_focus(mut a, t.default_seat, next)?
+    if next is .Container(k) { raise_top(mut t, k)? }
+}
+
+/// What the focus lands on when it enters an output.
+/// ref: sway/commands/focus.c:get_node_in_output_direction
+priv fn entry(t: Tree, out: std.SlotMap.Key<Output>, d: Direction) -> Option<NodeRef> {
+    let .Some(wk) = shown_by(t, out) else { return .None }
+    let .Some(w) = t.workspaces_map.get_view(wk) else { return .None }
+    if w.fullscreen is .Some(fs) { return last_focus(t, t.default_seat, .Container(fs)) }
+    if w.tiling.is_empty() { return .Some(.Workspace(wk)) }
+    let near = if w.layout.runs_along(d) { Option.Some(w.tiling[if d.is_forward() { 0 } else { w.tiling.len() - 1 }]) } else { last_in_layer(t, wk, false) }
+    if near is .Some(k) && last_view(t, t.default_seat, .Container(k)) is .Some(v) { .Some(.Container(v)) } else { .Some(.Workspace(wk)) }
+}
+
+/// ref: sway/commands/focus.c:node_get_in_direction_tiling
+priv fn tiling_beside(t: Tree, from: std.SlotMap.Key<Container>, d: Direction, descend: bool) -> Option<NodeRef> {
+    let (wrap, at, policy) = (Option<std.SlotMap.Key<Container>>.None, Option.Some(from), t.policy.focus_wrapping)
+    let beside = output_of(t, .Container(from)).and_then { move o => output_beside(t, o, d) }
+    while at is .Some(k) {
+        match fullscreen_of(t, k) {
+            .Workspace => return if beside is .Some(o) { entry(t, o, d) } else { .None },
+            .Global => return .None,
+            .None => (),
+        }
+        if parent_layout(t, k).runs_along(d) {
+            let (kin, i) = (siblings(t, k), t.sibling_index(k) ?? 0)
+            let edge = if d.is_forward() { i + 1 >= kin.len() } else { i == 0 }
+            if !edge {
+                let next = kin[if d.is_forward() { i + 1 } else { i - 1 }]
+                return if descend { view_in(t, next) } else { .Some(.Container(next)) }
+            }
+            if policy != .No && wrap is .None && kin.len() > 1 {
+                let far = kin[if d.is_forward() { 0 } else { kin.len() - 1 }]
+                if policy == .Force { return view_in(t, far) }
+                wrap = .Some(far)
+            }
+        }
+        at = parent_con(t, k)
+    }
+    if policy != .Workspace && beside is .Some(o) { return entry(t, o, d) }
+    if wrap is .Some(k) { view_in(t, k) } else { .None }
+}
+priv fn view_in(t: Tree, k: std.SlotMap.Key<Container>) -> Option<NodeRef> { if last_view(t, t.default_seat, .Container(k)) is .Some(v) { .Some(.Container(v)) } else { .None } }
+
+/// The floating window whose centre is closest in that direction. Sideways distance is ignored.
+/// ref: sway/commands/focus.c:node_get_in_direction_floating
+priv fn floating_beside(t: Tree, from: std.SlotMap.Key<Container>, d: Direction) -> Option<NodeRef> {
+    let (start, best) = (centre(t, from, d), Option<(std.SlotMap.Key<Container>, f64)>.None)
+    for k in (if ws_of(t, from) is .Some(_) { siblings(t, from) } else { [] }) {
+        let away = (centre(t, k, d) - start) * (if d.is_forward() { 1.0 } else { -1.0 })
+        if k == from || away < 0.0 { continue }
+        if best is .Some((_, least)) && away >= least { continue }
+        best = .Some((k, away))
+    }
+    if best is .Some((k, _)) { .Some(.Container(k)) } else { .None }
+}
+priv fn centre(t: Tree, k: std.SlotMap.Key<Container>, d: Direction) -> f64 {
+    let .Some(c) = t.containers_map.get_view(k) else { return 0.0 }
+    let g = c.pending.geom
+    if d.is_horizontal() { g.x + g.width / 2.0 } else { g.y + g.height / 2.0 }
+}
+
+// ---- tests
+
+/// Maps a window the way the shell does: after the one that the workspace focused last.
+/// ref: sway/tree/view.c:view_map
+priv fn open_view(mut t: Tree, mut a: Arranger, name: str) -> std.SlotMap.Key<Container> fails { TreeError } {
+    let k = t.create_view(1, name, name)?
+    let .Some(ws) = current_workspace(t, t.default_seat) else { fail TreeError.NotFound {} }
+    let near = last_in_layer(t, ws, false)
+    if near is .Some(n) {
+        let at = (t.sibling_index(n) ?? 0) + 1
+        if parent_con(t, n) is .Some(p) { t.insert_child(p, k, at)? } else { t.insert_tiling(ws, k, at)? }
+    } else { let _ = t.add_tiling(ws, k, 0)? }
+    t.arrange_workspace(mut a, ws)
+    t.set_focus(mut a, t.default_seat, .Container(k))?
+    k
+}
+/// What has the focus: a window's name, a group's text, or `#` and a workspace's name.
+priv fn focused(t: Tree) -> str {
+    match t.seat_focus(t.default_seat) {
+        .Some(.Container(k)) => t.title_text(k),
+        .Some(.Workspace(k)) => if t.workspaces_map.get_view(k) is .Some(w) { "#${w.name}" } else { "gone" },
+        _ => "none",
+    }
+}
+priv fn here(t: Tree) -> NodeRef { t.seat_focus(t.default_seat) ?? .Root }
+
+test "focus moves by direction and remembers groups" {
+    let (t, a, _) = fixture_tree()?
+    for name in ["a", "b", "c"] { let _ = open_view(mut t, mut a, name)? }
+    t.split_node(mut a, here(t), .Some(.Vert))?
+    let _ = open_view(mut t, mut a, "d")?
+    for (d, want) in [(Direction.Up, "c"), (.Left, "b"), (.Right, "c"), (.Right, "a"), (.Left, "c"), (.Down, "d"), (.Down, "c")] {
+        t.focus_direction(mut a, here(t), d, true)?
+        assert focused(t) == want
+    }
+    t.focus_parent(mut a, t.containers_map.keys_view()[2])?
+    assert focused(t) == "V[c d]" && t.sibling_direction(here(t), false) == .Some(.Left)
+    t.focus_direction(mut a, here(t), .Left, true)?
+    t.focus_direction(mut a, here(t), .Right, false)?
+    assert focused(t) == "V[c d]" // without `descend`
+    t.focus_child(mut a, here(t))?
+    assert focused(t) == "c"
+    t.policy.focus_wrapping = .No
+    t.focus_direction(mut a, here(t), .Right, true)?
+    assert focused(t) == "c"
+    t.policy.focus_wrapping = .Force // wraps inside the inner group instead of leaving it
+    t.focus_direction(mut a, here(t), .Up, true)?
+    assert focused(t) == "d"
+}
+
+test "focus child of a window is that window" {
+    let (t, a, ws) = fixture_tree()?
+    let (x, _) = (open_view(mut t, mut a, "x")?, open_view(mut t, mut a, "y")?)
+    t.focus_child(mut a, .Container(x))?
+    assert focused(t) == "x"
+    t.focus_child(mut a, .Workspace(ws))?
+    assert focused(t) == "x" && t.check_invariants() is .None
+}
+
+test "focus returns to a sibling when a window goes" {
+    let (t, a, ws) = fixture_tree()?
+    let (one, two, three) = (open_view(mut t, mut a, "1")?, open_view(mut t, mut a, "2")?, open_view(mut t, mut a, "3")?)
+    t.split_node(mut a, .Container(three), .Some(.Vert))?
+    // The split is next in line right after the window it wraps.
+    let wrap = parent_con(t, three) ?? three
+    assert history(t, t.default_seat)[0..2] == [.Container(three), .Container(wrap)]
+    t.set_focus(mut a, t.default_seat, .Container(one))?
+    t.destroy_container(mut a, three)?
+    t.reap(mut a, wrap)?
+    assert focused(t) == "1" && !t.is_live_container(wrap) && history(t, t.default_seat) == [.Container(one), .Workspace(ws), .Container(two)]
+    t.destroy_container(mut a, one)?
+    assert focused(t) == "2"
+    t.destroy_container(mut a, two)?
+    assert focused(t) == "#1" && t.check_invariants() is .None
+}
+
+test "focus and fullscreen, floating and sticky windows" {
+    let (t, a, ws) = fixture_tree()?
+    let (tiled, float) = (open_view(mut t, mut a, "tiled")?, open_view(mut t, mut a, "float")?)
+    t.add_floating(ws, float)?
+    t.focus_mode(mut a, .Container(float), .None)?
+    assert focused(t) == "tiled"
+    t.focus_mode(mut a, .Workspace(ws), .Some(true))?
+    assert focused(t) == "float"
+    fill_screen(mut t, mut a, tiled, .Workspace)?
+    assert focused(t) == "tiled"
+    t.set_focus(mut a, t.default_seat, .Container(float))? // it is covered
+    t.focus_parent(mut a, tiled)?
+    assert focused(t) == "tiled"
+    t.focus_container(mut a, float)?
+    assert focused(t) == "float" && fullscreen_of(t, tiled) == .None
+    edit(mut t, float) { mut c => c.is_sticky = true }
+    let other = t.switch_workspace(mut a, .Named("2"), true)?
+    assert ws_of(t, float) == .Some(other) && is_empty(t, other) && focused(t) == "#2"
+    assert (try { t.focus_mode(mut a, .Workspace(other), .Some(false))?; "" } catch { Refused.Failure(w) | Refused.Invalid(w) => w, _ => ? }) == "Failed to find a tiling container in workspace."
+}
+
+/// Two outputs side by side: `L` shows workspace 1 with windows `a` and `b`, and `R` shows 2.
+priv fn two_outputs() -> (Tree, Arranger, std.SlotMap.Key<Workspace>, std.SlotMap.Key<Workspace>) fails { TreeError } {
+    let (t, a) = (Tree.new(), Arranger.new(27))
+    let (l, r) = (t.add_output("L", .{ width: 1280, height: 720 }, true)?, t.add_output("R", .{ x: 1280, width: 1280, height: 720 }, true)?)
+    let (one, two) = (t.open_workspace(.Some(l), "1")?, t.open_workspace(.Some(r), "2")?)
+    t.set_focus(mut a, t.default_seat, .Workspace(one))?
+    t.arrange_root(mut a)
+    for name in ["a", "b"] { let _ = open_view(mut t, mut a, name)? }
+    (move t, move a, one, two)
+}
+
+test "focus crosses outputs" {
+    let (t, a, _, two) = two_outputs()?
+    t.focus_direction(mut a, here(t), .Right, true)?
+    assert focused(t) == "#2"
+    for name in ["c", "d"] { let _ = open_view(mut t, mut a, name)? }
+    t.focus_output(mut a, "left")?
+    assert focused(t) == "b"
+    t.focus_direction(mut a, here(t), .Right, true)? // it enters at the near side
+    assert focused(t) == "c"
+    t.focus_output(mut a, "right")? // no output there, so it goes round
+    assert focused(t) == "b"
+    t.focus_output(mut a, "r")?
+    assert focused(t) == "c" && current_workspace(t, t.default_seat) == .Some(two)
+    t.policy.focus_wrapping = .Workspace
+    t.focus_direction(mut a, here(t), .Left, true)?
+    assert focused(t) == "d"
+    assert (try { t.focus_output(mut a, "X")?; "" } catch { Refused.Failure(w) | Refused.Invalid(w) => w, _ => ? }) == "There is no output with that name."
+}
