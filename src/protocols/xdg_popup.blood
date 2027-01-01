@@ -1,0 +1,9 @@
+namespace bloodward.protocols.xdg_popup
+
+@derive(Copy)
+pub struct State {}
+pub fn State.new() -> State { State {} }
+
+pub fn on_positioner(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.XdgPositioner, move req: bloodward.wl.XdgPositionerRequest) needs { bloodward.wl.Shim } {}
+pub fn on_popup(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.XdgPopup, move req: bloodward.wl.XdgPopupRequest) needs { bloodward.wl.Shim } {}
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}

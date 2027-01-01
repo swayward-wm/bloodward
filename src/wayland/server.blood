@@ -1,0 +1,125 @@
+namespace bloodward.wayland
+
+/// All compositor state. Each field belongs to the file that defines its type.
+pub struct State {
+    pub trace: bool
+    /// Clients we hung up on. Their queued requests are skipped until EV_CLIENT_GONE.
+    dead: Set<u64>
+    pub surfaces: compositor.State
+    pub subsurfaces: subcompositor.State
+    pub shm: shm.State
+    pub data: data_device.State
+    pub seat: seat.State
+    pub outputs: output.State
+    pub shell: bloodward.protocols.xdg_shell.State
+    pub popups: bloodward.protocols.xdg_popup.State
+}
+
+pub fn State.new(trace: bool) -> State {
+    State {
+        trace, dead: Set.new<u64>()
+        surfaces: compositor.State.new(), subsurfaces: subcompositor.State.new(), shm: shm.State.new()
+        data: data_device.State.new(), seat: seat.State.new(), outputs: output.State.new()
+        shell: bloodward.protocols.xdg_shell.State.new(), popups: bloodward.protocols.xdg_popup.State.new()
+    }
+}
+
+/// Publishes the protocol tables, then each global in the order of docs/specs/01 §7.1.
+pub fn start(mut s: State, outputs: Option<str>) needs { bloodward.wl.Shim, xkb.Xkb, std.os.Libc } {
+    bloodward.wl.register()
+    compositor.advertise()
+    subcompositor.advertise()
+    shm.advertise()
+    data_device.advertise()
+    seat.advertise(mut s)
+    bloodward.protocols.xdg_shell.advertise()
+    bloodward.backend.headless.advertise(mut s, outputs)
+}
+
+/// Posts a protocol error and hangs up. `target` may be any object of `client`; if it is
+/// already gone there is no one to tell, and no EV_CLIENT_GONE would clear `dead`.
+pub fn reject(mut s: State, client: u64, target: u64, code: u32, msg: std.ffi.CStr) needs { bloodward.wl.Shim } {
+    if bloodward.wl.Shim.version(target) == 0 { return }
+    let _ = s.dead.insert(client)
+    bloodward.wl.Shim.error(target, code, msg)
+}
+
+pub fn handle(mut s: State, e: bloodward.ffi.Event, batch: bloodward.ffi.Batch) needs { bloodward.wl.Shim, std.os.Libc, std.sys.Stdio } {
+    let a = batch.args_of(e)
+    if s.trace { std.sys.Stdio.eprintln("ev kind=${e.kind} iface=${e.iface} op=${e.op} args=${a.len()}") }
+    if e.kind == bloodward.ffi.EV_GONE {
+        gone(mut s, e.iface, e.target)
+    } else if e.kind == bloodward.ffi.EV_CLIENT_GONE {
+        let _ = s.dead.remove(e.client)
+    } else if s.dead.contains(e.client) {
+        if e.kind == bloodward.ffi.EV_REQUEST { bloodward.wl.close_fds(e.iface, e.op, a) }
+    } else if e.kind == bloodward.ffi.EV_BIND {
+        bind(mut s, e, a[0])
+    } else if e.kind == bloodward.ffi.EV_SYNC {
+        bloodward.wl.WlCallback { raw: e.target }.send_done(bloodward.wl.Shim.serial())
+        bloodward.wl.Shim.destroy(e.target)
+    } else if e.kind == bloodward.ffi.EV_REQUEST {
+        try { request(mut s, e, a, batch.bytes_of(e))? } catch {
+            std.Malformed { .. } => {
+                bloodward.wl.close_fds(e.iface, e.op, a)
+                reject(mut s, e.client, e.target, 1, c"malformed request")
+            }
+        }
+    }
+}
+
+// Routes. Each file owns its interfaces: fill in the handlers there, not here.
+
+priv fn bind(mut s: State, e: bloodward.ffi.Event, token: u64) needs { bloodward.wl.Shim } {
+    let (c, h) = (e.client, e.target)
+    match e.iface {
+        bloodward.wl.WL_SHM => shm.bind(mut s, c, .{ raw: h }),
+        bloodward.wl.WL_SEAT => seat.bind(mut s, c, .{ raw: h }),
+        bloodward.wl.WL_OUTPUT => output.bind(mut s, c, .{ raw: h }, token),
+        bloodward.wl.XDG_WM_BASE => bloodward.protocols.xdg_shell.bind(mut s, c, .{ raw: h }),
+        _ => {} // wl_compositor, wl_subcompositor and wl_data_device_manager have no events
+    }
+}
+
+priv fn request(mut s: State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs { bloodward.wl.Shim, std.os.Libc } fails { std.Malformed } {
+    let (c, h, op) = (e.client, e.target, e.op)
+    match e.iface {
+        bloodward.wl.WL_COMPOSITOR => compositor.on_compositor(mut s, c, .{ raw: h }, bloodward.wl.WlCompositor.decode(op, a, b)?),
+        bloodward.wl.WL_SURFACE => compositor.on_surface(mut s, c, .{ raw: h }, bloodward.wl.WlSurface.decode(op, a, b)?),
+        bloodward.wl.WL_REGION => compositor.on_region(mut s, c, .{ raw: h }, bloodward.wl.WlRegion.decode(op, a, b)?),
+        bloodward.wl.WL_SUBCOMPOSITOR => subcompositor.on_subcompositor(mut s, c, .{ raw: h }, bloodward.wl.WlSubcompositor.decode(op, a, b)?),
+        bloodward.wl.WL_SUBSURFACE => subcompositor.on_subsurface(mut s, c, .{ raw: h }, bloodward.wl.WlSubsurface.decode(op, a, b)?),
+        bloodward.wl.WL_SHM => shm.on_shm(mut s, c, .{ raw: h }, bloodward.wl.WlShm.decode(op, a, b)?),
+        bloodward.wl.WL_SHM_POOL => shm.on_pool(mut s, c, .{ raw: h }, bloodward.wl.WlShmPool.decode(op, a, b)?),
+        bloodward.wl.WL_BUFFER => shm.on_buffer(mut s, c, .{ raw: h }, bloodward.wl.WlBuffer.decode(op, a, b)?),
+        bloodward.wl.WL_DATA_DEVICE_MANAGER => data_device.on_manager(mut s, c, .{ raw: h }, bloodward.wl.WlDataDeviceManager.decode(op, a, b)?),
+        bloodward.wl.WL_DATA_DEVICE => data_device.on_device(mut s, c, .{ raw: h }, bloodward.wl.WlDataDevice.decode(op, a, b)?),
+        bloodward.wl.WL_DATA_SOURCE => data_device.on_source(mut s, c, .{ raw: h }, bloodward.wl.WlDataSource.decode(op, a, b)?),
+        bloodward.wl.WL_DATA_OFFER => data_device.on_offer(mut s, c, .{ raw: h }, bloodward.wl.WlDataOffer.decode(op, a, b)?),
+        bloodward.wl.WL_SEAT => seat.on_seat(mut s, c, .{ raw: h }, bloodward.wl.WlSeat.decode(op, a, b)?),
+        bloodward.wl.WL_POINTER => seat.on_pointer(mut s, c, .{ raw: h }, bloodward.wl.WlPointer.decode(op, a, b)?),
+        bloodward.wl.WL_KEYBOARD => seat.on_keyboard(mut s, c, .{ raw: h }, bloodward.wl.WlKeyboard.decode(op, a, b)?),
+        bloodward.wl.WL_TOUCH => seat.on_touch(mut s, c, .{ raw: h }, bloodward.wl.WlTouch.decode(op, a, b)?),
+        bloodward.wl.WL_OUTPUT => output.on_output(mut s, c, .{ raw: h }, bloodward.wl.WlOutput.decode(op, a, b)?),
+        bloodward.wl.XDG_WM_BASE => bloodward.protocols.xdg_shell.on_wm_base(mut s, c, .{ raw: h }, bloodward.wl.XdgWmBase.decode(op, a, b)?),
+        bloodward.wl.XDG_SURFACE => bloodward.protocols.xdg_shell.on_surface(mut s, c, .{ raw: h }, bloodward.wl.XdgSurface.decode(op, a, b)?),
+        bloodward.wl.XDG_TOPLEVEL => bloodward.protocols.xdg_shell.on_toplevel(mut s, c, .{ raw: h }, bloodward.wl.XdgToplevel.decode(op, a, b)?),
+        bloodward.wl.XDG_POSITIONER => bloodward.protocols.xdg_popup.on_positioner(mut s, c, .{ raw: h }, bloodward.wl.XdgPositioner.decode(op, a, b)?),
+        bloodward.wl.XDG_POPUP => bloodward.protocols.xdg_popup.on_popup(mut s, c, .{ raw: h }, bloodward.wl.XdgPopup.decode(op, a, b)?),
+        _ => bloodward.wl.close_fds(e.iface, e.op, a), // never advertised
+    }
+}
+
+priv fn gone(mut s: State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
+    match iface {
+        bloodward.wl.WL_COMPOSITOR | bloodward.wl.WL_SURFACE | bloodward.wl.WL_REGION => compositor.gone(mut s, iface, raw),
+        bloodward.wl.WL_SUBCOMPOSITOR | bloodward.wl.WL_SUBSURFACE => subcompositor.gone(mut s, iface, raw),
+        bloodward.wl.WL_SHM | bloodward.wl.WL_SHM_POOL | bloodward.wl.WL_BUFFER => shm.gone(mut s, iface, raw),
+        bloodward.wl.WL_DATA_DEVICE_MANAGER | bloodward.wl.WL_DATA_DEVICE | bloodward.wl.WL_DATA_SOURCE | bloodward.wl.WL_DATA_OFFER => data_device.gone(mut s, iface, raw),
+        bloodward.wl.WL_SEAT | bloodward.wl.WL_POINTER | bloodward.wl.WL_KEYBOARD | bloodward.wl.WL_TOUCH => seat.gone(mut s, iface, raw),
+        bloodward.wl.WL_OUTPUT => output.gone(mut s, iface, raw),
+        bloodward.wl.XDG_WM_BASE | bloodward.wl.XDG_SURFACE | bloodward.wl.XDG_TOPLEVEL => bloodward.protocols.xdg_shell.gone(mut s, iface, raw),
+        bloodward.wl.XDG_POSITIONER | bloodward.wl.XDG_POPUP => bloodward.protocols.xdg_popup.gone(mut s, iface, raw),
+        _ => {}
+    }
+}

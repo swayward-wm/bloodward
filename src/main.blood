@@ -1,12 +1,76 @@
 namespace bloodward
-extern service Shim {
-    fn open(queue: u64) -> i32 = "bw_open"
-    fn close() = "bw_close"
+
+const FD_WAYLAND: u64 = 1
+const FD_SIGNAL: u64 = 2
+const SLOT_FRAME: u64 = 0
+const FRAME_NS: u64 = 16_000_000
+
+/// Handles queued events, and whatever handling and flushing them queues, until none are
+/// left. The poller must never wait with events queued: a flush that hits a dead socket
+/// destroys its client and removes the fd that would have woken us.
+priv fn drain(q: u64, mut s: wayland.State, move spare: ffi.Batch) -> ffi.Batch needs { wl.Shim, std.os.Libc, std.sys.Stdio } {
+    let batch = ffi.queue_swap(q, move spare)
+    while true {
+        if batch.events.is_empty() {
+            protocols.xdg_shell.flush_configures(mut s)
+            wl.Shim.flush()
+            batch = ffi.queue_swap(q, move batch)
+            if batch.events.is_empty() { break }
+        }
+        for e in batch.events { wayland.handle(mut s, e, batch) }
+        batch = ffi.queue_swap(q, move batch)
+    }
+    batch
 }
-fn boot() -> u8 needs { Shim } {
-    if Shim.open(0) < 0 { return 1 }
-    Shim.close()
+
+priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayland.State) needs { wl.Shim, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller)?
+    std.sys.Poll.register(mut poller, wayland_fd, .{ raw: FD_WAYLAND }, std.sys.Interest.of(.Readable))?
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut poller, fd, .{ raw: FD_SIGNAL }, std.sys.Interest.of(.Readable))?
+    }
+    let timers = std.sys.TimerHeap.new()
+    let ready: Vec<std.sys.PollEvent> = []
+    let batch = ffi.Batch.new()
+    let running = true
+    while running {
+        batch = drain(q, mut s, move batch)
+        if timers.due_of(SLOT_FRAME) is .None && wayland.compositor.wants_frame(s) {
+            timers.set(SLOT_FRAME, .Some(std.sys.Clock.now() + FRAME_NS))
+        }
+        let _ = std.sys.Poll.wait_timers(mut poller, mut timers, mut ready, .None)?
+        for ev in ready {
+            if ev.token.raw == FD_WAYLAND { let _ = wl.Shim.dispatch() }
+            if ev.token.raw == FD_SIGNAL { running = false }
+        }
+        if timers.take_fired(SLOT_FRAME) { wayland.compositor.tick(mut s, (std.sys.Clock.now() / 1_000_000 & 0xffff_ffff).to_u32()) }
+    }
+}
+
+priv fn boot(listen: bool) -> u8 needs { wl.Shim, wayland.xkb.Xkb, std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
+    // Opened first, so closed last: a signal at any point while the socket exists ends in bw_close.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move signals)?
+    let q = ffi.queue_new()
+    defer std.hot.box_drop<ffi.Batch>(q)
+    let fd = wl.Shim.open(q)
+    if fd < 0 { return 1 }
+    defer wl.Shim.close()
+    let s = wayland.State.new(std.sys.Env.var("BLOODWARD_TRACE") is .Some(_))
+    wayland.start(mut s, std.sys.Env.var("WLR_HEADLESS_OUTPUTS"))
+    if !listen { return 0 }
+    let n = wl.Shim.socket()
+    if n < 0 { std.sys.Stdio.eprintln("bloodward: no free wayland-1..32 in XDG_RUNTIME_DIR"); return 1 }
+    std.sys.Stdio.eprintln("bloodward: WAYLAND_DISPLAY=wayland-$n")
+    run(q, fd, signals, mut s)?
     0
 }
-pub fn main() -> u8 { provide { Shim } { boot() } }
-test "bootstrap" { provide { Shim } { assert boot() == 0 } }
+
+pub fn main() -> u8 {
+    provide { wl.Shim, wayland.xkb.Xkb, std.os.Libc, std.sys.Host } {
+        try { boot(true)? } catch { e => { std.sys.Stdio.eprintln("bloodward: $e"); 1 } }
+    }
+}
+
+test "bootstrap" { provide { wl.Shim, wayland.xkb.Xkb, std.os.Libc, std.sys.Host } { assert boot(false)? == 0 } }

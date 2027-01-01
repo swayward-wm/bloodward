@@ -1,0 +1,14 @@
+namespace bloodward.wayland.shm
+
+@derive(Copy)
+pub struct State {}
+pub fn State.new() -> State { State {} }
+
+pub fn advertise() needs { bloodward.wl.Shim } {}
+pub fn bind(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlShm) needs { bloodward.wl.Shim } {}
+pub fn on_shm(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlShm, move req: bloodward.wl.WlShmRequest) needs { bloodward.wl.Shim, std.os.Libc } {
+    if req is .CreatePool { fd, .. } { std.os.close_quiet(std.os.from_raw(fd)) }
+}
+pub fn on_pool(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlShmPool, move req: bloodward.wl.WlShmPoolRequest) needs { bloodward.wl.Shim } {}
+pub fn on_buffer(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlBuffer, move req: bloodward.wl.WlBufferRequest) needs { bloodward.wl.Shim } {}
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}

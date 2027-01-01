@@ -1,0 +1,15 @@
+namespace bloodward.wayland.compositor
+
+@derive(Copy)
+pub struct State {}
+pub fn State.new() -> State { State {} }
+
+pub fn advertise() needs { bloodward.wl.Shim } { let _ = bloodward.wl.Shim.global(bloodward.wl.WL_COMPOSITOR, 4, 0) }
+pub fn on_compositor(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlCompositor, move req: bloodward.wl.WlCompositorRequest) needs { bloodward.wl.Shim } {}
+pub fn on_surface(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlSurface, move req: bloodward.wl.WlSurfaceRequest) needs { bloodward.wl.Shim } {}
+pub fn on_region(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlRegion, move req: bloodward.wl.WlRegionRequest) needs { bloodward.wl.Shim } {}
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+
+/// True while a frame callback is pending; `tick` answers them about 16 ms later.
+pub fn wants_frame(s: bloodward.wayland.State) -> bool { false }
+pub fn tick(mut s: bloodward.wayland.State, ms: u32) needs { bloodward.wl.Shim } {}

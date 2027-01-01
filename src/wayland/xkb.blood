@@ -1,0 +1,5 @@
+namespace bloodward.wayland.xkb
+
+pub extern service Xkb {
+    fn context_new(flags: i32) -> Option<std.ffi.Ptr<u8>> = "xkb_context_new"
+}

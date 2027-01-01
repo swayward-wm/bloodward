@@ -1,0 +1,14 @@
+namespace bloodward.wayland.data_device
+
+@derive(Copy)
+pub struct State {}
+pub fn State.new() -> State { State {} }
+
+pub fn advertise() needs { bloodward.wl.Shim } {}
+pub fn on_manager(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlDataDeviceManager, move req: bloodward.wl.WlDataDeviceManagerRequest) needs { bloodward.wl.Shim } {}
+pub fn on_device(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlDataDevice, move req: bloodward.wl.WlDataDeviceRequest) needs { bloodward.wl.Shim } {}
+pub fn on_source(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlDataSource, move req: bloodward.wl.WlDataSourceRequest) needs { bloodward.wl.Shim } {}
+pub fn on_offer(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlDataOffer, move req: bloodward.wl.WlDataOfferRequest) needs { bloodward.wl.Shim, std.os.Libc } {
+    if req is .Receive { fd, .. } { std.os.close_quiet(std.os.from_raw(fd)) }
+}
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}

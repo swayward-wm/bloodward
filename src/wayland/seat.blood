@@ -1,0 +1,14 @@
+namespace bloodward.wayland.seat
+
+@derive(Copy)
+pub struct State {}
+pub fn State.new() -> State { State {} }
+
+/// Also the place to build the keymap memfd, once, for every client.
+pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.os.Libc } {}
+pub fn bind(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlSeat) needs { bloodward.wl.Shim } {}
+pub fn on_seat(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlSeat, move req: bloodward.wl.WlSeatRequest) needs { bloodward.wl.Shim } {}
+pub fn on_pointer(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlPointer, move req: bloodward.wl.WlPointerRequest) needs { bloodward.wl.Shim } {}
+pub fn on_keyboard(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlKeyboard, move req: bloodward.wl.WlKeyboardRequest) needs { bloodward.wl.Shim } {}
+pub fn on_touch(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlTouch, move req: bloodward.wl.WlTouchRequest) needs { bloodward.wl.Shim } {}
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}

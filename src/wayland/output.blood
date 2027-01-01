@@ -1,0 +1,9 @@
+namespace bloodward.wayland.output
+
+@derive(Copy)
+pub struct State {}
+pub fn State.new() -> State { State {} }
+
+pub fn bind(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlOutput, token: u64) needs { bloodward.wl.Shim } {}
+pub fn on_output(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlOutput, move req: bloodward.wl.WlOutputRequest) needs { bloodward.wl.Shim } {}
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}

@@ -1,0 +1,10 @@
+namespace bloodward.wayland.subcompositor
+
+@derive(Copy)
+pub struct State {}
+pub fn State.new() -> State { State {} }
+
+pub fn advertise() needs { bloodward.wl.Shim } {}
+pub fn on_subcompositor(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlSubcompositor, move req: bloodward.wl.WlSubcompositorRequest) needs { bloodward.wl.Shim } {}
+pub fn on_subsurface(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlSubsurface, move req: bloodward.wl.WlSubsurfaceRequest) needs { bloodward.wl.Shim } {}
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}

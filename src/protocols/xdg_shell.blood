@@ -1,0 +1,15 @@
+namespace bloodward.protocols.xdg_shell
+
+@derive(Copy)
+pub struct State {}
+pub fn State.new() -> State { State {} }
+
+pub fn advertise() needs { bloodward.wl.Shim } { let _ = bloodward.wl.Shim.global(bloodward.wl.XDG_WM_BASE, 5, 0) }
+pub fn bind(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.XdgWmBase) needs { bloodward.wl.Shim } {}
+pub fn on_wm_base(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.XdgWmBase, move req: bloodward.wl.XdgWmBaseRequest) needs { bloodward.wl.Shim } {}
+pub fn on_surface(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.XdgSurface, move req: bloodward.wl.XdgSurfaceRequest) needs { bloodward.wl.Shim } {}
+pub fn on_toplevel(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.XdgToplevel, move req: bloodward.wl.XdgToplevelRequest) needs { bloodward.wl.Shim } {}
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+
+/// Sends every scheduled configure. Runs once per turn, after the queue is drained.
+pub fn flush_configures(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {}

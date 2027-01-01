@@ -1,0 +1,4 @@
+namespace bloodward.backend.headless
+
+/// `count` is the raw WLR_HEADLESS_OUTPUTS value.
+pub fn advertise(mut s: bloodward.wayland.State, count: Option<str>) needs { bloodward.wl.Shim } {}
