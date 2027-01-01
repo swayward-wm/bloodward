@@ -1,0 +1,511 @@
+namespace bloodward.command
+
+pub struct BindingMode {
+    pub name: str
+    pub pango: bool = false
+    pub bindings: Vec<str> = []
+}
+pub struct BarConfig {
+    pub id: str
+    // ref: sway/config/bar.c:default_bar_config; absent optional settings inherit at use time.
+    pub settings: Vec<(str, str)> = bar_defaults()
+}
+priv fn bar_defaults() -> Vec<(str, str)> {
+    [
+        ("position", "bottom"), ("mode", "dock"), ("hidden_state", "hide"), ("modifier", "Mod4"),
+        ("height", "0"), ("workspace_min_width", "0"), ("workspace_buttons", "yes"), ("wrap_scroll", "no"),
+        ("binding_mode_indicator", "yes"), ("strip_workspace_numbers", "no"), ("strip_workspace_name", "no"),
+        ("status_padding", "1"), ("status_edge_padding", "3"), ("tray_padding", "2"),
+        ("background", "#000000ff"), ("statusline", "#ffffffff"), ("separator", "#666666ff"),
+        ("focused_workspace", "#4c7899ff #285577ff #ffffffff"), ("active_workspace", "#333333ff #5f676aff #ffffffff"),
+        ("inactive_workspace", "#333333ff #222222ff #888888ff"), ("urgent_workspace", "#2f343aff #900000ff #ffffffff"),
+    ]
+}
+pub struct OutputConfig {
+    pub selector: str
+    pub mode: Option<(i32, i32, i32)> = .None
+    pub position: Option<(i32, i32)> = .None
+    pub scale: Option<f64> = .None
+    pub transform: Option<str> = .None
+    pub background: Option<str> = .None
+}
+// Bar settings are retained for later bar IPC/process support.
+pub struct SessionConfig {
+    pub raw: str = ""
+    pub symbols: Vec<(str, str)> = []
+    pub modes: Vec<BindingMode> = [BindingMode { name: "default" }]
+    pub bars: Vec<BarConfig> = []
+    pub outputs: Vec<OutputConfig> = []
+    pub font: str = "monospace 10"
+    pub pango_markup: bool = false
+    pub border: (bloodward.tree.Border, i32) = normal_border()
+    pub floating_border: (bloodward.tree.Border, i32) = normal_border()
+    pub gaps_inner: i32 = 0
+    pub gaps_outer: bloodward.tree.SideGaps = .{}
+    pub layout: bloodward.tree.Layout = .None
+    pub deferred: Vec<str> = []
+}
+priv fn normal_border() -> (bloodward.tree.Border, i32) { (.Normal, 2) }
+
+// ref: sway/config/output.c:store_output_config; a later wildcard supersedes matching fields.
+// The wire output carries physical mode and integer scale; rotation affects the logical rect only.
+priv fn apply_output(c: SessionConfig, mut o: bloodward.wayland.output.Output, right: i32) -> (bloodward.tree.Rect, f64) {
+    let (scale, rotate, x, y) = (o.scale.to_f64(), false, right, 0i32)
+    for rule in c.outputs {
+        if rule.selector != "*" && rule.selector != o.name && rule.selector != o.description { continue }
+        if rule.mode is .Some((w, h, hz)) { o.width = w; o.height = h; o.refresh_mhz = hz }
+        if rule.position is .Some((px, py)) { x = px; y = py }
+        if rule.scale is .Some(f) { scale = f }
+        if rule.transform is .Some(t) { rotate = t == "90" || t == "270" || t == "flipped-90" || t == "flipped-270" }
+    }
+    o.scale = std.num.min(scale.ceil(), 2147483647.0).to_i32()
+    let (w, h) = if rotate { (o.height, o.width) } else { (o.width, o.height) }
+    (bloodward.tree.Rect { x, y, width: logical_dimension(w, scale), height: logical_dimension(h, scale) }, scale)
+}
+priv fn logical_dimension(n: i32, scale: f64) -> i32 {
+    std.num.min(std.num.max(n.to_f64() / scale, 1.0), 2147483647.0).to_i32()
+}
+
+priv struct Load {
+    config: SessionConfig = .{}
+    seen: std.Set<str> = std.Set.new<str>()
+    remaining: u64 = MAX_CONFIG_BYTES
+}
+
+pub fn SessionConfig.load(path: str) -> SessionConfig needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let l = Load {}
+    l.file(path, 0)?
+    move l.config
+}
+priv fn Load.file(mut l: Load, path: str, depth: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let canonical = std.sys.Fs.resolve(path)?
+    if l.seen.contains(canonical) { return }
+    if depth >= 32 { fail std.sys.IoError { kind: .Invalid, path: "include depth exceeds 32: $path" } }
+    let bytes = std.sys.Fs.read_regular_bounded(canonical, l.remaining)?
+    l.remaining = l.remaining - bytes.len()
+    let text = std.text.from_utf8_slice(bytes.view_of())?
+    if text.contains("\0") { fail std.Malformed { at: 0 } }
+    l.seen.insert(canonical.clone())
+    if depth == 0 { l.config.raw = text.clone() }
+    l.parse(text, canonical, depth)
+}
+
+// ref: sway/config.c:read_config, detect_brace; a block prefix is just raw words.
+priv fn Load.parse(mut l: Load, text: str, path: str, depth: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let (stack, at, current_bar) = (Vec.new<str>(), 0u64, Option<u64>.None)
+    while at < text.len() {
+        let start = at
+        let line = logical_line(text, mut at)
+        let line = trim_space(line)
+        if line.is_empty() || line.starts_with("#") { continue }
+        let prefix = trim_space(join_words(stack))
+        let raw = if prefix.is_empty() { line.clone() } else { "$prefix $line" }
+        let words = raw_words(raw)
+        let last = words[words.len() - 1].clone()
+        let opening = words.len() > 1 && last == "{"
+        if last == "}" {
+            if stack.is_empty() { std.sys.Stdio.eprintln("$path:$start: unmatched }") }
+            else { stack.truncate(stack.len() - 1); if std.text.ascii_lower_str(prefix) == "bar" { current_bar = .None } }
+            continue
+        }
+        let following = if line.ends_with("{") || line.ends_with("}") { at } else { next_brace(text, at) }
+        if opening || following > at {
+            let block = raw_words(line)
+            let own = join_words(block[0..block.len() - if opening { 1 } else { 0 }])
+            if prefix.is_empty() && std.text.ascii_lower_str(own) == "bar" { current_bar = .None }
+            stack.push(own)
+            at = following
+            continue
+        }
+        let first: Option<str> = if words[0].starts_with("$") { expand(words[0], l.config.symbols) } else { .Some(words[0].clone()) }
+        let .Some(first) = first else {
+            std.sys.Stdio.eprintln("$path:$start: config expansion exceeds limit"); continue
+        }
+        let command = "$first${raw[words[0].len()..raw.len()]}"
+        let argv = raw_words(command)
+        if argv.is_empty() { continue }
+        let name = std.text.ascii_lower_str(argv[0])
+        if name == "exec" || name == "exec_always" { l.config.deferred.push(command); continue }
+        if name == "set" && argv.len() > 1 && argv[1].starts_with("$") {
+            let dollar = "$"
+            argv[1] = "${dollar}${argv[1]}"
+        }
+        let .Some(expanded) = expand(join_words(argv), l.config.symbols) else {
+            std.sys.Stdio.eprintln("$path:$start: config expansion exceeds limit"); continue
+        }
+        let args = raw_words(expanded)
+        if args.is_empty() { continue }
+        let tail = args[1..args.len()]
+        if name == "mode" && tail.len() == (if tail.len() > 0 && tail[0] == "--pango_markup" { 2 } else { 1 }) {
+            l.config.deferred.push(command)
+        } else if name == "include" && !tail.is_empty() {
+            let dir = (try std.path.parent(path)).unwrap_or("/")
+            if !l.include(dir, join_words(tail), depth + 1) { std.sys.Stdio.eprintln("$path:$start: invalid include") }
+        } else if !l.config.directive(name, tail, mut current_bar) {
+            std.sys.Stdio.eprintln("$path:$start: invalid or unsupported config directive: $line")
+        }
+    }
+}
+priv fn next_brace(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() {
+        let end = physical_end(text, i)
+        let line = trim_space(text[i..end])
+        if !line.is_empty() { return if line == "{" { std.num.min(end + 1, text.len()) } else { at } }
+        i = end + 1
+    }
+    at
+}
+
+priv fn put_setting(mut settings: Vec<(str, str)>, name: str, value: str) {
+    for i in 0..settings.len() {
+        if settings[i].0 == name { settings[i].1 = value.clone(); return }
+    }
+    settings.push((name.clone(), value.clone()))
+}
+priv fn binding(name: str) -> bool { name == "bindsym" || name == "bindcode" || name == "bindswitch" || name == "bindgesture" }
+priv fn SessionConfig.directive(mut c: SessionConfig, name: str, args: [str], mut current_bar: Option<u64>) -> bool {
+    if name == "nop" { return true }
+    if args.is_empty() { return false }
+    if name == "set" {
+        if args.len() < 2 || !args[0].starts_with("$") { return false }
+        let values = Vec.new<str>()
+        for word in args[1..args.len()] { values.push(unescape(word)) }
+        put_setting(mut c.symbols, args[0], join_words(values))
+        return true
+    }
+    if binding(name) || name == "mode" {
+        let pango = name == "mode" && args[0] == "--pango_markup"
+        let i = if pango { 1u64 } else { 0u64 }
+        if name == "mode" && args.len() <= i + 1 { return false }
+        let mode = if name == "mode" { cook(args[i]) } else { "default" }
+        let (cmd, payload) = if name == "mode" { (std.text.ascii_lower_str(args[i + 1]), args[i + 2..args.len()]) } else { (name.clone(), args) }
+        let mut_idx = c.modes.len()
+        for k in 0..c.modes.len() { if c.modes[k].name == mode { mut_idx = k; break } }
+        if mut_idx == c.modes.len() { c.modes.push(BindingMode { name: mode, pango }) }
+        if cmd == "set" { return c.directive(cmd, payload, mut current_bar) }
+        if !binding(cmd) || payload.len() < 2 { return false }
+        c.modes[mut_idx].bindings.push("$cmd ${join_words(payload)}")
+        return true
+    }
+    let a = Vec.new<str>()
+    for arg in args { a.push(cook(arg)) }
+    match name {
+        "font" => {
+            let font = join_words(a)
+            let pango = font.starts_with("pango:")
+            let start = if pango { 6 } else { 0 }
+            if font.len() == start { return false }
+            c.font = font[start..font.len()].clone()
+            c.pango_markup = pango
+            true
+        },
+        "default_border" | "default_floating_border" => {
+            let border: bloodward.tree.Border = match a[0] {
+                "normal" => .Normal, "pixel" => .Pixel, "none" => .None,
+                _ => return false,
+            }
+            let old = if name == "default_border" { c.border } else { c.floating_border }
+            let width = if a.len() == 2 { (border_width(a[1]) catch { std.Overflow { .. } => return false }) } else { old.1 }
+            if name == "default_border" { c.border = (border, width) } else { c.floating_border = (border, width) }
+            true
+        },
+        "gaps" => c.gaps(a),
+        "output" => c.output(a),
+        "bar" => c.bar(a, mut current_bar),
+        "workspace_layout" => {
+            if a.len() != 1 { return false }
+            c.layout = match std.text.ascii_lower_str(a[0]) { "default" => .None, "tabbed" => .Tabbed, "stacking" => .Stacked, _ => return false }
+            true
+        },
+        _ => false,
+    }
+}
+// ref: sway/commands/default_border.c: atoi accepts a signed decimal prefix.
+priv fn border_width(text: str) -> i32 fails { std.Overflow } {
+    let word = trim_space(text)
+    let sign = if word.starts_with("-") || word.starts_with("+") { 1 } else { 0 }
+    let end = sign
+    while end < word.len() && word.byte(end) >= '0' && word.byte(end) <= '9' { end = end + 1 }
+    if end == sign { return 0 }
+    std.num.parse_i32(word[if word.starts_with("+") { 1 } else { 0 }..end]) catch { std.Malformed { .. } => 0, e => fail e }
+}
+priv fn SessionConfig.gaps(mut c: SessionConfig, a: [str]) -> bool {
+    if a.len() != 2 { return false }
+    let amount = std.text.ascii_lower_str(a[1])
+    let n = std.num.parse_i32(if amount.ends_with("px") { amount[0..amount.len() - 2].clone() } else { move amount }) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+    let g = c.gaps_outer
+    match std.text.ascii_lower_str(a[0]) {
+        "inner" => { c.gaps_inner = std.num.max(n, 0) },
+        "outer" => { g.top = n; g.bottom = n; g.left = n; g.right = n },
+        "vertical" => { g.top = n; g.bottom = n }, "horizontal" => { g.left = n; g.right = n },
+        "top" => { g.top = n }, "bottom" => { g.bottom = n }, "left" => { g.left = n }, "right" => { g.right = n },
+        _ => return false,
+    }
+    let m = -c.gaps_inner
+    c.gaps_outer = .{ top: std.num.max(g.top, m), bottom: std.num.max(g.bottom, m), left: std.num.max(g.left, m), right: std.num.max(g.right, m) }
+    true
+}
+priv fn SessionConfig.output(mut c: SessionConfig, a: [str]) -> bool {
+    if a.len() < 3 { return false }
+    let o = OutputConfig { selector: a[0].clone() }
+    let i = 1u64
+    while i + 1 < a.len() {
+        let value = a[i + 1]
+        match std.text.ascii_lower_str(a[i]) {
+            "mode" | "resolution" | "res" => {
+                if value == "--custom" && i + 2 < a.len() { i = i + 1 }
+                let mode = parse_mode(a[i + 1], a, mut i) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+                o.mode = .Some(mode)
+            },
+            "scale" => {
+                let scale = std.num.parse_f64(value) catch { std.Malformed { .. } => return false }
+                let rounded = (scale * 120.0).round() / 120.0
+                if !rounded.is_finite() || rounded <= 0.0 { return false }
+                o.scale = .Some(rounded)
+            },
+            "position" | "pos" => {
+                if i + 2 >= a.len() { return false }
+                let x = std.num.parse_i32(value) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+                let y = std.num.parse_i32(a[i + 2]) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+                o.position = .Some((x, y)); i = i + 1
+            },
+            "transform" => {
+                match value {
+                    "0" => o.transform = .Some("normal"),
+                    "normal" | "90" | "180" | "270" | "flipped" | "flipped-90" | "flipped-180" | "flipped-270" => o.transform = .Some(value.clone()),
+                    _ => return false,
+                }
+            },
+            "bg" | "background" => {
+                let end = i + 2
+                if end >= a.len() { return false }
+                let solid = std.text.ascii_lower_str(a[end]) == "solid_color"
+                if !solid {
+                    while end < a.len() {
+                        match std.text.ascii_lower_str(a[end]) { "stretch" | "center" | "fill" | "fit" | "tile" => break, _ => end = end + 1 }
+                    }
+                    if end == a.len() { return false }
+                    if end + 1 < a.len() && a[end + 1].starts_with("#") { end = end + 1 }
+                }
+                o.background = .Some(join_words(a[i + 1..end + 1])); i = end - 1
+            },
+            _ => return false,
+        }
+        i = i + 2
+    }
+    if i != a.len() { return false }
+    c.outputs.push(o)
+    true
+}
+priv fn parse_mode(word: str, a: [str], mut i: u64) -> (i32, i32, i32) fails { std.Malformed, std.Overflow } {
+    let fields = std.text.split(word, "x")
+    let w = std.num.parse_i32(fields[0])?
+    let (h, hz) = (0i32, 0i32)
+    if fields.len() == 2 {
+        let size = std.text.split(fields[1], "@")
+        h = std.num.parse_i32(size[0])?
+        if size.len() > 2 { fail std.Malformed { at: 0 } }
+        if size.len() == 2 {
+            let freq = std.text.ascii_lower_str(size[1])
+            if !freq.ends_with("hz") { fail std.Malformed { at: 0 } }
+            let f = std.num.parse_f64(freq[0..freq.len() - 2])? * 1000.0
+            if !f.is_finite() || f <= 0.0 || f > 2147483647.0 { fail std.Malformed { at: 0 } }
+            hz = f.to_i32()
+        }
+    } else if fields.len() == 1 && i + 2 < a.len() { h = std.num.parse_i32(a[i + 2])?; i = i + 1 }
+    if w <= 0 || h <= 0 { fail std.Malformed { at: 0 } }
+    (w, h, hz)
+}
+
+priv fn bar_keyword(word: str) -> bool {
+    match word {
+        "id" | "mode" | "hidden_state" | "position" | "font" | "status_command" | "swaybar_command" | "colors" |
+        "output" | "modifier" | "height" | "gaps" | "separator_symbol" | "workspace_buttons" | "binding_mode_indicator" |
+        "wrap_scroll" | "strip_workspace_numbers" | "strip_workspace_name" | "workspace_min_width" | "status_padding" |
+        "status_edge_padding" | "pango_markup" | "icon_theme" | "tray_output" | "tray_padding" | "bindsym" | "bindcode" |
+        "tray_bindsym" | "tray_bindcode" | "unbindsym" | "unbindcode" => true,
+        _ => false,
+    }
+}
+priv fn SessionConfig.bar(mut c: SessionConfig, a: [str], mut current: Option<u64>) -> bool {
+    if a.len() < 2 { return false }
+    let (first, second) = (std.text.ascii_lower_str(a[0]), std.text.ascii_lower_str(a[1]))
+    let explicit = first != "id" && bar_keyword(second)
+    let (i, key) = if explicit { (1u64, second) } else { (0u64, first) }
+    if a.len() <= i + 1 || !bar_keyword(key) { return false }
+    let value = if key == "colors" {
+        let .Some(colors) = bar_colors(a[i + 1..a.len()]) else { return false }
+        move colors
+    } else { join_words(a[i + 1..a.len()]) }
+    match key {
+        "position" => if value != "top" && value != "bottom" { return false },
+        "mode" => if value != "dock" && value != "hide" && value != "invisible" && value != "overlay" { return false },
+        "hidden_state" => if value != "show" && value != "hide" { return false },
+        "id" => if a.len() != i + 2 || value == "id" { return false },
+        _ => (),
+    }
+    let idx = current ?? c.bars.len()
+    if explicit {
+        for k in 0..c.bars.len() { if c.bars[k].id == a[0] { idx = k; break } }
+    }
+    if key == "id" {
+        for k in 0..c.bars.len() { if k != idx && c.bars[k].id == value { return false } }
+    }
+    if idx == c.bars.len() { c.bars.push(BarConfig { id: if explicit { a[0].clone() } else { "bar-$idx" } }) }
+    current = .Some(idx)
+    if key == "id" { c.bars[idx].id = value }
+    else if key == "colors" { put_setting(mut c.bars[idx].settings, std.text.ascii_lower_str(a[i + 1]), value) }
+    else if key == "output" || key == "tray_output" || key.ends_with("bindsym") || key.ends_with("bindcode") {
+        c.bars[idx].settings.push((key, value))
+    } else { put_setting(mut c.bars[idx].settings, key, value) }
+    true
+}
+
+// ref: sway/commands/bar/colors.c:hex_to_rgba_hex
+priv fn bar_colors(args: [str]) -> Option<str> {
+    let n = match std.text.ascii_lower_str(args[0]) {
+        "background" | "focused_background" | "separator" | "focused_separator" | "statusline" | "focused_statusline" => 1u64,
+        "binding_mode" | "active_workspace" | "focused_workspace" | "inactive_workspace" | "urgent_workspace" => 3u64,
+        _ => return .None,
+    }
+    if args.len() != n + 1 { return .None }
+    let out = Vec.new<str>()
+    for i in 1..args.len() {
+        let a = std.text.ascii_lower_str(args[i])
+        let hex = a[if a.starts_with("#") { 1 } else { 0 }..a.len()]
+        if hex.len() != 6 && hex.len() != 8 { return .None }
+        for k in 0..hex.len() {
+            let b = hex.byte(k)
+            if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return .None }
+        }
+        out.push("#$hex${if hex.len() == 6 { "ff" } else { "" }}")
+    }
+    .Some(join_words(out))
+}
+
+// ref: sway/config.c:load_include_configs; only expand filenames, never run wordexp(3).
+priv fn Load.include(mut l: Load, dir: str, tail: str, depth: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let patterns = Vec.new<str>()
+    for span in spans(tail, true) {
+        if !include_patterns(tail[span.start..span.end], mut patterns) { return false }
+    }
+    for pat in patterns {
+        let parts = std.text.split(pat, "/")
+        if pat.starts_with("/") { l.glob("/", parts, 0, depth) } else { l.glob(dir, parts, 0, depth) }
+    }
+    true
+}
+priv fn Load.glob(mut l: Load, dir: str, parts: [str], at: u64, depth: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    // Walk chains of literal components iteratively; recurse only at glob branches.
+    let (base, i) = (dir.clone(), at)
+    while i < parts.len() {
+        if base.len() > 4096 { return }
+        let p = parts[i]
+        if p.is_empty() { i = i + 1; continue }
+        if p.contains("*") || p.contains("?") || p.contains("[") || p.contains("\\") {
+            let entries = std.sys.Fs.list(base) catch {
+                e => { if e.kind != .NotFound && e.kind != .NotDir { std.sys.Stdio.eprintln("$base: $e") }; return },
+            }
+            for entry in entries {
+                if entry.name.starts_with(".") && !p.starts_with(".") { continue }
+                if glob_matches(p, entry.name) { l.glob("$base/${entry.name}", parts, i + 1, depth) }
+            }
+            return
+        }
+        base = "$base/$p"
+        i = i + 1
+    }
+    try { l.file(base, depth)? } catch {
+        std.sys.IoError { kind, .. } => { if kind != .NotFound && kind != .NotDir { std.sys.Stdio.eprintln("cannot read include $base: ${kind.message()}") } },
+        std.Malformed {} => { std.sys.Stdio.eprintln("invalid UTF-8 or NUL in include $base") },
+    }
+}
+priv fn include_patterns(word: str, mut patterns: Vec<str>) -> bool needs { std.sys.Env } {
+    let (out, i, quote) = (Vec.new<u8>(), 0u64, 0u8)
+    while i < word.len() {
+        let b = word.byte(i)
+        if b == '\\' && quote != '\'' && i + 1 < word.len() {
+            let next = word.byte(i + 1)
+            if quote == '"' && next != '"' && next != '$' && next != '`' && next != '\\' {
+                out.push('\\'); out.push('\\'); i = i + 1; continue
+            }
+            if next == '*' || next == '?' || next == '[' || next == '\\' { out.push('\\') }
+            out.push(next); i = i + 2; continue
+        }
+        if quote != 0 && b == quote { quote = 0; i = i + 1; continue }
+        if quote == 0 && (b == '"' || b == '\'') { quote = b; i = i + 1; continue }
+        // Quotes group the operand, but do not shield tilde, variables, or glob metacharacters.
+        if b == '~' && (i == 0 || i == 1 && quote != 0) && (i + 1 == word.len() || word.byte(i + 1) == '/' || word.byte(i + 1) == quote) { out.push_str(std.sys.Env.var("HOME") ?? "~"); i = i + 1; continue }
+        if b == '`' { return false }
+        if b == '$' && i + 1 < word.len() {
+            let next = word.byte(i + 1)
+            if next == '(' { return false }
+            let start = i + (if next == '{' { 2 } else { 1 })
+            let end = start
+            while end < word.len() && env_char(word.byte(end)) { end = end + 1 }
+            if end > start {
+                if next == '{' && (end == word.len() || word.byte(end) != '}') { return false }
+                let value = std.sys.Env.var(word[start..end].clone()) ?? ""
+                for k in 0..value.len() {
+                    let ch = value.byte(k)
+                    if quote == 0 && std.bytes.is_space(ch) { flush_pattern(mut out, mut patterns); continue }
+                    if ch == '\\' { out.push('\\') }
+                    out.push(ch)
+                }
+                i = end + (if next == '{' { 1 } else { 0 }); continue
+            }
+        }
+        if quote != 0 && b == '\\' { out.push('\\') }
+        out.push(b); i = i + 1
+    }
+    if quote != 0 { return false }
+    flush_pattern(mut out, mut patterns)
+    true
+}
+priv fn flush_pattern(mut out: Vec<u8>, mut patterns: Vec<str>) {
+    if !out.is_empty() { patterns.push(std.text.from_utf8_lossy(out.view_of())); out.clear() }
+}
+priv fn env_char(b: u8) -> bool { std.text.is_ascii_alpha(b) || b >= '0' && b <= '9' || b == '_' }
+
+// Match a single pathname component; a star retries at the next UTF-8 boundary.
+priv fn glob_matches(pat: str, name: str) -> bool {
+    let (i, j, star, mark) = (0u64, 0u64, 0u64, 0u64)
+    while j < name.len() {
+        if i < pat.len() && pat.byte(i) == '*' { i = i + 1; star = i; mark = j; continue }
+        let (ok, end, rune) = (false, i + 1, j + 1)
+        while rune < name.len() && !name.is_char_boundary(rune) { rune = rune + 1 }
+        if i < pat.len() {
+            let b = pat.byte(i)
+            if b == '?' { ok = true }
+            else if b == '[' {
+                let close = end
+                while close < pat.len() && pat.byte(close) != ']' { close = close + 1 }
+                if close < pat.len() {
+                    let neg = end < close && (pat.byte(end) == '!' || pat.byte(end) == '^')
+                    let k = end + (if neg { 1 } else { 0 })
+                    while k < close {
+                        let (lo, hi) = (pat.byte(k), pat.byte(k))
+                        if k + 2 < close && pat.byte(k + 1) == '-' { hi = pat.byte(k + 2); k = k + 2 }
+                        if name.byte(j) >= lo && name.byte(j) <= hi { ok = true }
+                        k = k + 1
+                    }
+                    ok = ok != neg; end = close + 1
+                } else { ok = name.byte(j) == '[' }
+            } else {
+                let pos = if b == '\\' && end < pat.len() { end } else { i }
+                end = pos + 1
+                while end < pat.len() && !pat.is_char_boundary(end) { end = end + 1 }
+                ok = pat[pos..end] == name[j..rune]
+            }
+        }
+        if ok { i = end; j = rune }
+        else if star != 0 && mark < name.len() {
+            mark = mark + 1
+            while mark < name.len() && !name.is_char_boundary(mark) { mark = mark + 1 }
+            i = star; j = mark
+        } else { return false }
+    }
+    while i < pat.len() && pat.byte(i) == '*' { i = i + 1 }
+    i == pat.len()
+}

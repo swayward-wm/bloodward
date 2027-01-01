@@ -74,7 +74,7 @@ priv fn boot(listen: bool, config: Option<str>) -> u8 needs { wl.Shim, wayland.x
     defer wl.Shim.close()
     let s = wayland.State.new(std.sys.Env.var("BLOODWARD_TRACE") is .Some(_))
     wayland.start(mut s, std.sys.Env.var("WLR_HEADLESS_OUTPUTS"))
-    let session = command.Session.open(config, s.outputs.list)?
+    let session = command.Session.open(config, mut s.outputs.list)?
     if !listen { return 0 }
     auto_reap(true)
     defer auto_reap(false)
@@ -86,6 +86,7 @@ priv fn boot(listen: bool, config: Option<str>) -> u8 needs { wl.Shim, wayland.x
     std.sys.Stdio.eprintln("bloodward: SWAYSOCK=${ipc_server.path}")
     session.display = "wayland-$n"
     session.ipc_path = ipc_server.path.clone()
+    session.start_config()
     run(q, fd, signals, mut s, mut ipc_server, mut session)?
     0
 }

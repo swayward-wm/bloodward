@@ -20,6 +20,7 @@ pub struct Session {
     pub tree: bloodward.tree.Tree
     pub config_path: str
     pub config_text: str
+    pub settings: SessionConfig = .{}
     /// Binding modes in creation order, `default` first.
     pub modes: Vec<str> = ["default"]
     pub mode: str = "default"
@@ -34,25 +35,46 @@ pub struct Session {
     pub display: str = ""
 }
 
-/// Reads the config text and gives each output its first workspace.
-pub fn Session.open(config: Option<str>, outputs: Vec<bloodward.wayland.output.Output>) -> Session needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, bloodward.tree.TreeError } {
-    let text = if config is .Some(path) { std.sys.Fs.read_text(path)? } else { "" }
-    Session { tree: seed_tree(outputs)?, config_path: config.clone() ?? "", config_text: text }
+/// Reads the config before the first client binds an output or queries IPC.
+pub fn Session.open(config: Option<str>, mut outputs: Vec<bloodward.wayland.output.Output>) -> Session needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, bloodward.tree.TreeError } {
+    let settings = if config is .Some(path) { SessionConfig.load(path)? } else { SessionConfig {} }
+    let modes = Vec.new<str>()
+    for mode in settings.modes { modes.push(mode.name.clone()) }
+    Session { tree: seed_tree(mut outputs, settings)?, config_path: config.clone() ?? "", config_text: std.mem.take(mut settings.raw), modes, settings }
 }
 
-/// Lays the outputs out left to right in the order they were announced. Each gets the next
-/// free workspace number, and the first one gets the focus.
+/// Run only on initial boot, after the display and IPC socket are ready.
+pub fn Session.start_config(mut s: Session) needs { std.sys.Process, std.sys.Stdio } {
+    let queue = std.mem.take(mut s.settings.deferred)
+    for line in queue {
+        for result in s.run_commands(line) {
+            if result.error is .Some(error) { std.sys.Stdio.eprintln("bloodward: $error") }
+        }
+    }
+}
+
+/// Positions unspecified outputs left to right. Each gets the next free workspace number,
+/// and the first one gets the focus.
 /// ref: sway/tree/output.c:output_enable, output_get_default_layout
-priv fn seed_tree(outputs: Vec<bloodward.wayland.output.Output>) -> bloodward.tree.Tree fails { bloodward.tree.TreeError } {
+priv fn seed_tree(mut outputs: Vec<bloodward.wayland.output.Output>, settings: SessionConfig) -> bloodward.tree.Tree fails { bloodward.tree.TreeError } {
     let t = bloodward.tree.Tree.new()
-    for o in outputs {
-        let rect = bloodward.tree.Rect { x: t.rect.width, y: 0, width: o.width / o.scale, height: o.height / o.scale }
-        let out = t.add_output(o.name, rect, true)?
-        t.rect = .{ width: rect.x + rect.width, height: std.num.max(t.rect.height, rect.height) }
+    for i in 0..outputs.len() {
+        let right = t.rect.x.saturating_add(t.rect.width)
+        let (rect, scale) = apply_output(settings, mut outputs[i], right)
+        if i == 0 { t.rect = rect } else {
+            let (x, y) = (std.num.min(t.rect.x, rect.x), std.num.min(t.rect.y, rect.y))
+            let bottom = std.num.max(t.rect.y.saturating_add(t.rect.height), rect.y.saturating_add(rect.height))
+            let edge = std.num.max(right, rect.x.saturating_add(rect.width))
+            t.rect = .{ x, y, width: edge.saturating_sub(x), height: bottom.saturating_sub(y) }
+        }
+        let out = t.add_output(outputs[i].name, rect, true)?
+        t.outputs_map.update(out) { mut o => o.scale = scale } catch { std.NotFound {} => fail bloodward.tree.TreeError.NotFound {} }
         let ws = t.create_workspace(out, "${t.outputs.len()}")?
         t.workspaces_map.update(ws) { mut w =>
-            w.layout = if rect.height > rect.width { .Vert } else { .Horiz }
+            w.layout = if settings.layout != .None { settings.layout } else if rect.height > rect.width { .Vert } else { .Horiz }
             w.prev_split_layout = .None
+            w.gaps_inner = settings.gaps_inner
+            w.gaps_outer = settings.gaps_outer
         } catch { std.NotFound {} => fail bloodward.tree.TreeError.NotFound {} }
         if t.outputs.len() == 1 { t.seat_set_focus(t.default_seat, .Workspace(ws))? }
     }
@@ -76,91 +98,68 @@ priv fn invalid(why: str) -> Outcome { Outcome { success: false, parse_error: .S
 /// Runs a command list and answers its results as RUN_COMMAND reports them. An invalid
 /// command ends the list; what ran before it stands.
 /// ref: sway/commands.c:execute_command, cmd_results_to_json
-pub fn Session.run(mut s: Session, text: str) -> str needs { std.sys.Process } {
+pub fn Session.run(mut s: Session, input: str) -> str needs { std.sys.Process } {
+    std.json.encode(s.run_commands(input))
+}
+priv fn Session.run_commands(mut s: Session, input: str) -> Vec<Outcome> needs { std.sys.Process } {
+    let text = std.text.replace_ascii_byte(input, '\n', ';')
     let (results, at) = (Vec.new<Outcome>(), 0u64)
     while at < text.len() {
         let end = command_end(text, at)
-        let cmd = text[at..end].trim()
+        let cmd = trim_space(text[at..end])
         at = end + 1
         if cmd.is_empty() { continue }
-        let r = s.dispatch(cmd)
+        let words = raw_words(cmd)
+        let r = if cmd.byte(0) == '[' { invalid("Criteria are not supported yet") } else { s.run_words(words) }
         let stop = r.parse_error == .Some(true)
         results.push(move r)
         if stop { break }
     }
-    std.json.encode(results)
+    results
 }
 
-/// Where the command starting at `at` ends: the next `;`, `,` or newline outside quotes.
-/// ref: common/stringop.c:argsep, sway/ipc-server.c:ipc_client_handle_command
-priv fn command_end(text: str, at: u64) -> u64 {
-    let (i, quote, escaped) = (at, 0u8, false)
-    while i < text.len() {
-        let b = text.byte(i)
-        if escaped { escaped = false }
-        else if b == '\\' { escaped = true }
-        else if quote != 0 { if b == quote { quote = 0 } }
-        else if b == '"' || b == '\'' { quote = b }
-        else if b == ';' || b == ',' || b == '\n' { break }
-        i = i + 1
+priv fn Session.run_words(mut s: Session, words: [str]) -> Outcome needs { std.sys.Process } {
+    let (args, limit) = (Vec.new<str>(), MAX_CONFIG_BYTES)
+    for i in 1..words.len() {
+        let .Some(word) = expand(words[i], s.settings.symbols, limit) else { return invalid("Command expansion exceeds limit") }
+        limit = limit - word.len()
+        args.push(word)
     }
-    i
-}
-
-/// Where the word starting at `at` ends: the next space outside quotes and brackets.
-/// ref: common/stringop.c:split_args
-priv fn word_end(text: str, at: u64) -> u64 {
-    let (i, quote, bracket, escaped) = (at, 0u8, false, false)
-    while i < text.len() {
-        let b = text.byte(i)
-        if b == '\\' { escaped = !escaped }
-        else if escaped { escaped = false }
-        else if quote != 0 { if b == quote { quote = 0 } }
-        else if b == '"' || b == '\'' { quote = b }
-        else if b == '[' { bracket = true }
-        else if b == ']' { bracket = false }
-        else if !bracket && std.bytes.is_space(b) { break }
-        i = i + 1
-    }
-    i
-}
-priv fn count_words(text: str) -> u64 {
-    let (n, i) = (0u64, 0u64)
-    while i < text.len() {
-        if std.bytes.is_space(text.byte(i)) { i = i + 1 } else { n = n + 1; i = word_end(text, i) }
-    }
-    n
+    s.dispatch(words[0], args)
 }
 
 /// The commands that exist before the registry (`p2-cmd-registry`) does.
-priv fn Session.dispatch(mut s: Session, cmd: str) -> Outcome needs { std.sys.Process } {
-    let n = word_end(cmd, 0)
-    let (name, tail) = (cmd[0..n].clone(), cmd[n..cmd.len()].trim())
-    let argc = count_words(tail)
+priv fn Session.dispatch(mut s: Session, name: str, args: [str]) -> Outcome needs { std.sys.Process } {
+    let argc = args.len()
     // ref: sway/commands.c:handler_compare
     match std.text.ascii_lower_str(name) {
         "nop" => done(),
-        // ref: sway/commands/exit.c:cmd_exit
         "exit" => if argc == 0 { s.running = false; done() } else { invalid("Invalid exit command (expected 0 arguments, got $argc)") },
-        "exec" | "exec_always" => s.exec(name, tail),
-        _ => if cmd.byte(0) == '[' { invalid("Criteria are not supported yet") } else { invalid("Unknown/invalid command '$name'") },
+        "exec" | "exec_always" => s.exec(name, args),
+        "mode" => {
+            let i = if argc > 0 && args[0] == "--pango_markup" { 1u64 } else { 0u64 }
+            if argc != i + 1 { return invalid("Expected one mode name") }
+            let mode = unquote(args[i])
+            for known in s.modes { if known == mode { s.mode = mode; return done() } }
+            invalid("Unknown mode '$mode'")
+        },
+        _ => invalid("Unknown/invalid command '$name'"),
     }
 }
 
 /// Starts `sh -c TAIL` in its own session, without waiting for it.
 /// ref: sway/commands/exec_always.c:cmd_exec_process
-priv fn Session.exec(mut s: Session, name: str, tail: str) -> Outcome needs { std.sys.Process } {
-    let n = word_end(tail, 0)
-    let flag = tail[0..n] == "--no-startup-id"
-    let line = if flag { tail[n..tail.len()].trim() } else { tail }
-    // Sway names whichever word came last.
-    if line.is_empty() { return invalid("Invalid ${if flag { "--no-startup-id" } else { name }} command (expected at least 1 argument, got 0)") }
+priv fn Session.exec(mut s: Session, name: str, args: [str]) -> Outcome needs { std.sys.Process } {
+    let flag = args.len() > 0 && args[0] == "--no-startup-id"
+    let payload = args[if flag { 1 } else { 0 }..args.len()]
+    if payload.is_empty() { return invalid("Invalid ${if flag { "--no-startup-id" } else { name }} command (expected at least 1 argument, got 0)") }
+    let line = if payload.len() == 1 { unquote(payload[0]) } else { join_words(payload) }
     // The outer shell only sets the session's variables, so the rest of the environment passes
     // through untouched. DISPLAY would name some other session's X server.
     let cmd = std.sys.command("/bin/sh")
     cmd.args = [
         "-c", r#"unset DISPLAY; export SWAYSOCK="$1" I3SOCK="$1" WAYLAND_DISPLAY="$2"; exec /bin/sh -c "$3""#, "sh"
-        s.ipc_path.clone(), s.display.clone(), unquote(line)
+        s.ipc_path.clone(), s.display.clone(), line
     ]
     try {
         release(std.sys.spawn_io(cmd, .{ stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false, detached: true })?)
@@ -168,34 +167,55 @@ priv fn Session.exec(mut s: Session, name: str, tail: str) -> Outcome needs { st
     } catch { e => Outcome { success: false, parse_error: .Some(false), error: .Some("$e") } }
 }
 
-/// Strips the outer quotes from a command line that is one quoted word. Escapes stay.
-/// ref: common/stringop.c:strip_quotes
-priv fn unquote(line: str) -> str {
-    let (q, i) = (line.byte(0), 1u64)
-    if q != '"' && q != '\'' { return line.clone() }
-    while i < line.len() && line.byte(i) != q { i = i + (if line.byte(i) == '\\' { 2 } else { 1 }) }
-    if i + 1 == line.len() { line[1..i].clone() } else { line.clone() }
-}
-
 test "command list splitting and results" {
     provide { std.sys.Host } {
-        let s = Session.open(.None, [])?
+        let outputs: Vec<bloodward.wayland.output.Output> = []
+        let s = Session.open(.None, mut outputs)?
         let bad = r#"{"success":false,"parse_error":true,"error":"Unknown/invalid command 'zap'"}"#
         assert s.run("") == "[]" && s.run(" ; ,\n") == "[]"
+        assert s.run("nop a[b, zap") == "[{\"success\":true},$bad]"
+        assert s.run("nop [a;b]; nop").contains("Unknown/invalid command 'b]'")
+        for b in [11u8, 12u8] { assert s.run(std.text.from_utf8_lossy([b])) == "[]" }
         assert s.run("nop; nop 'a; b', zap 1; nop") == "[{\"success\":true},{\"success\":true},$bad]"
         assert s.run("NOP") == r#"[{"success":true}]"# && s.run("Exit 'a b' [c d]").contains("(expected 0 arguments, got 2)")
         assert s.run("exec --no-startup-id").contains("Invalid --no-startup-id command (expected at least 1 argument, got 0)")
         assert s.run("EXEC").contains("Invalid EXEC command (expected at least 1 argument, got 0)")
         assert s.running && s.run("exit\nnop").len() == 35 && !s.running
     }
+    let criteria = r#"  [title="x" foo=bar;baz] nop"#
+    assert command_end("$criteria, nop", 0) == criteria.len()
     assert command_end(r#"exec "a;\"b,", c"#, 0) == 13 && command_end("nop", 0) == 3
-    assert unquote(r#""a \"b\"""#) == r#"a \"b\""# && unquote("'a' b'") == "'a' b'" && unquote("a") == "a"
+    assert unquote(r#""a \"b\"""#) == r#"a \"b\""# && unquote("a") == "a"
+}
+
+test "bar keeps list directives in order with mixed-case keywords" {
+    provide { std.sys.Host } { provide { std.sys.MemFs() } {
+        let text = r#"BAR {
+    BiNdSyM button1 nop
+    bindsym button2 nop
+    TRAY_OUTPUT DP-1
+    tray_output DP-2
+    TRAY_BINDSYM button1 Activate
+    TRAY_BINDCODE 272 ContextMenu
+    UNBINDSYM button3
+    UNBINDCODE 274
+}
+"#
+        std.sys.Fs.write("/config", std.bytes.of_str(text))?
+        let cfg = SessionConfig.load("/config")?
+        let settings = cfg.bars[0].settings
+        assert settings[settings.len() - 8..settings.len()] == [
+            ("bindsym", "button1 nop"), ("bindsym", "button2 nop"), ("tray_output", "DP-1"), ("tray_output", "DP-2"),
+            ("tray_bindsym", "button1 Activate"), ("tray_bindcode", "272 ContextMenu"), ("unbindsym", "button3"), ("unbindcode", "274"),
+        ]
+    } }
 }
 
 /// Numbers from oracle/sway-ipc/fixtures/layout_inside_floating_group_stacked.tree.json.
 test "GET_TREE projects a floating stack as Sway does" {
     provide { std.sys.Host } {
-        let s = Session.open(.None, [.{ number: 1, name: "HEADLESS-1", description: "", width: 1270, height: 1408, refresh_mhz: 0, scale: 1 }])?
+        let outputs: Vec<bloodward.wayland.output.Output> = [bloodward.wayland.output.Output { number: 1, name: "HEADLESS-1", description: "", width: 1270, height: 1408, refresh_mhz: 0, scale: 1 }]
+        let s = Session.open(.None, mut outputs)?
         s.titlebar_height = 27
         let (ws, group) = (s.tree.workspaces_map.keys_view()[0], s.tree.create_group(.Stacked)?)
         let geom = bloodward.tree.FRect { x: 317.0, y: 176.0, width: 635.0, height: 1056.0 }

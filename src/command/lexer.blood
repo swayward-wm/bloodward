@@ -1,0 +1,139 @@
+namespace bloodward.command
+
+// Byte offsets into validated text, not cooked tokens. In particular a regex or shell
+// command can still see its original quotes and escapes.
+@derive(Copy) pub struct WordSpan { pub start: u64, pub end: u64 }
+
+// ref: common/stringop.c:split_args, argsep
+priv fn scan(text: str, at: u64, segment: bool, shell: bool = false) -> u64 {
+    let lead = at
+    if segment { while lead < text.len() && text.byte(lead) != '\n' && std.bytes.is_space(text.byte(lead)) { lead = lead + 1 } }
+    let (i, quote, bracket, escaped) = (lead, 0u8, false, false)
+    while i < text.len() {
+        let b = text.byte(i)
+        if escaped { escaped = false }
+        else if b == '\\' && (!shell || quote != '\'') { escaped = true }
+        else if quote != 0 { if b == quote { quote = 0 } }
+        else if b == '"' || b == '\'' { quote = b }
+        else if b == '[' && !shell && (!segment || i == lead) { bracket = true }
+        else if b == ']' { bracket = false }
+        else if !bracket && (if segment { b == ';' || b == ',' || b == '\n' } else { std.bytes.is_space(b) }) { break }
+        i = i + 1
+    }
+    // Unmatched quotes and a final backslash are accepted by Sway's split_args.
+    i
+}
+
+pub fn command_end(text: str, at: u64) -> u64 { scan(text, at, true) }
+pub fn word_spans(text: str) -> Vec<WordSpan> { spans(text, false) }
+priv fn spans(text: str, shell: bool) -> Vec<WordSpan> {
+    let (out, i) = (Vec.new<WordSpan>(), 0u64)
+    while i < text.len() {
+        if std.bytes.is_space(text.byte(i)) { i = i + 1; continue }
+        let end = scan(text, i, false, shell)
+        out.push(.{ start: i, end })
+        i = end
+    }
+    out
+}
+priv fn trim_space(text: str) -> str {
+    let (lo, hi) = (0u64, text.len())
+    while lo < hi && std.bytes.is_space(text.byte(lo)) { lo = lo + 1 }
+    while hi > lo && std.bytes.is_space(text.byte(hi - 1)) { hi = hi - 1 }
+    text[lo..hi].clone()
+}
+priv fn raw_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in word_spans(text) { out.push(text[w.start..w.end].clone()) }
+    out
+}
+priv fn join_words(words: [str]) -> str {
+    let out = std.text.Builder.new()
+    for i in 0..words.len() { if i != 0 { out.push_str(" ") }; out.push_str(words[i]) }
+    out.finish()
+}
+
+// ref: common/stringop.c:strip_quotes, unescape_string
+priv fn unquote(word: str) -> str {
+    if !word.starts_with("\"") && !word.starts_with("'") { return word.clone() }
+    let (out, i, start, q, escape) = (std.text.Builder.new(), 0u64, 0u64, 0u8, false)
+    while i < word.len() {
+        let b = word.byte(i)
+        if !escape && (if q != 0 { b == q } else { b == '"' || b == '\'' }) {
+            q = if q == 0 { b } else { 0 }
+            out.push_str(word[start..i]); start = i + 1
+        }
+        escape = !escape && b == '\\'
+        i = i + 1
+    }
+    out.push_str(word[start..word.len()])
+    out.finish()
+}
+priv fn cook(word: str) -> str { unescape(unquote(word)) }
+priv fn unescape(text: str) -> str {
+    let (out, i) = (Vec.new<u8>(), 0u64)
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '\\' && i + 1 < text.len() {
+            let c = text.byte(i + 1)
+            let e: u8 = match c {
+                '0' => break, 'a' => 7, 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'v' => 11,
+                '\\' | '\'' | '"' | '?' => c, _ => 0,
+            }
+            if e != 0 { out.push(e); i = i + 2; continue }
+        }
+        out.push(b)
+        i = i + 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ref: sway/config.c:getline_with_cont
+priv fn physical_end(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && text.byte(i) != '\n' { i = i + 1 }
+    i
+}
+priv fn logical_line(text: str, mut at: u64) -> str {
+    let buf = std.text.Builder.new()
+    let comment = text.byte(at) == '#'
+    while at < text.len() {
+        let end = physical_end(text, at)
+        let cont = !comment && end > at && text.byte(end - 1) == '\\' && end + 1 < text.len()
+        buf.push_str(text[at..if cont { end - 1 } else { end }])
+        at = std.num.min(end + 1, text.len())
+        if !cont { break }
+    }
+    buf.finish()
+}
+
+// Refuse words that would grow past the command budget, including replacing a large
+// symbol many times. The budget is shared across runtime operands.
+priv const MAX_CONFIG_BYTES: u64 = 8_388_608
+// ref: sway/config.c:do_var_replacement
+priv fn expand(text: str, symbols: [(str, str)], limit: u64 = MAX_CONFIG_BYTES) -> Option<str> {
+    let (out, i, start) = (std.text.Builder.new(), 0u64, 0u64)
+    while i < text.len() {
+        if text.byte(i) != '$' || (i > 0 && text.byte(i - 1) == '\\' && (i < 2 || text.byte(i - 2) != '\\')) {
+            i = i + 1; continue
+        }
+        if i + 1 < text.len() && text.byte(i + 1) == '$' {
+            if out.len() + i + 1 - start > limit { return .None }
+            out.push_str(text[start..i + 1]); i = i + 2; start = i; continue
+        }
+        let best: Option<u64> = .None
+        let n = 0u64
+        for j in 0..symbols.len() {
+            let (name, _) = symbols[j]
+            if name.len() > n && text[i..text.len()].starts_with(name) { best = .Some(j); n = name.len() }
+        }
+        if best is .Some(j) {
+            if out.len() + i - start + symbols[j].1.len() > limit { return .None }
+            out.push_str(text[start..i]); out.push_str(symbols[j].1)
+            i = i + n; start = i
+        } else { i = i + 1 }
+    }
+    if out.len() + text.len() - start > limit { return .None }
+    out.push_str(text[start..text.len()])
+    .Some(out.finish())
+}

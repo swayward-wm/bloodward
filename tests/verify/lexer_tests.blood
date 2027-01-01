@@ -1,0 +1,85 @@
+namespace bloodward.verify_tests
+priv fn lex_words(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let end = 0u64
+    for w in bloodward.command.word_spans(text) {
+        assert w.start >= end && w.start < w.end && w.end <= text.len() && text.is_char_boundary(w.start) && text.is_char_boundary(w.end)
+        for i in end..w.start { assert std.bytes.is_space(text.byte(i)) }
+        out.push(text[w.start..w.end].clone())
+        end = w.end
+    }
+    for i in end..text.len() { assert std.bytes.is_space(text.byte(i)) }
+    out
+}
+test "lexer preserves protected delimiters and original spelling" (seed: u64, mut t: std.Tape) {
+    let words = Vec.new<str>()
+    let body = std.text.Builder.new()
+    for _ in 0..(1 + t.pick(12)) {
+        let samples = ["nop", "'x, ; y'", r#""a \"b\", c;""#, r#"[title="x; y" app_id="a,b"]"#, r#"\ "#, r#"\,\;"#, "#000000", "é", r#"\$$mod"#, "{"]
+        let w = samples[t.pick(samples.len())]
+        words.push(w.clone())
+        body.push_str(w)
+        body.push_str(if t.pick(2) == 0 { " \t" } else { "  " })
+    }
+    let text = body.finish()
+    let sep = if t.pick(2) == 0 { ";" } else { "," }
+    assert bloodward.command.command_end("$text${sep}exit", 0) == text.len() && lex_words(text) == words
+    let bytes = Vec.new<u8>()
+    for _ in 0..t.pick(100) { bytes.push(t.pick(256).to_u8()) }
+    let noise = std.text.from_utf8_lossy(bytes.view_of())
+    let _ = lex_words(noise)
+    let at = 0u64
+    while at < noise.len() {
+        let stop = bloodward.command.command_end(noise, at)
+        assert stop >= at && stop <= noise.len() && noise.is_char_boundary(stop)
+        if stop < noise.len() { assert noise.byte(stop) == ';' || noise.byte(stop) == ',' || noise.byte(stop) == '\n' }
+        at = stop + 1
+    }
+}
+test "config includes in place, shares symbols and skips canonical cycles" {
+    provide { std.sys.Host } { provide { std.sys.MemFs(), std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/cfg")])?) } {
+        std.sys.Fs.make_dir_all("/cfg/conf.d")?
+        let original = r#"set $m Mod1
+set $mod Mod4
+set $cmd font
+set $future $$mod
+include conf.d/[ab].conf missing/*.conf "extra file" literal\*.conf
+include "~/conf.d/t*.ini" "/cfg/conf.d/a*.ini" '$HOME/conf.d/e*.ini'
+include "$(bad)"
+$cmd "pango:Noto Sans Mono" \
+10
+mode "empty" {
+}
+mode "resize keys"
+
+{
+    bindsym $mod+Escape mode default
+}
+bar colors background #bogus
+bar {
+    colors {
+        BACKGROUND #ff0000
+    }
+    OUTPUT DP-1
+    output DP-2
+}
+"#
+        let original = "${std.text.from_utf8_lossy([11, 12])}\n$original"
+        std.sys.Fs.write("/cfg/main", std.bytes.of_str(original))?
+        std.sys.Fs.write("/cfg/conf.d/a.conf", std.bytes.of_str("include ../main\ngaps inner 10px\n"))?
+        std.sys.Fs.write("/cfg/conf.d/b.conf", std.bytes.of_str("gaps outer -8\n"))?
+        for (path, config) in [("extra file", "gaps left 3"), ("literal*.conf", "default_floating_border pixel 3px"), ("conf.d/tilde.ini", "default_border pixel 2px"), ("conf.d/absolute.ini", "gaps bottom 5"), ("conf.d/env.ini", "gaps right 4")] {
+            std.sys.Fs.write("/cfg/$path", std.bytes.of_str(config))?
+        }
+        let cfg = bloodward.command.SessionConfig.load("/cfg/main")?
+        assert cfg.gaps_inner == 10 && cfg.gaps_outer.left == 3 && cfg.gaps_outer.top == -8 && cfg.gaps_outer.bottom == 5 && cfg.gaps_outer.right == 4
+        assert cfg.raw == original && cfg.font == "Noto Sans Mono 10" && cfg.pango_markup && cfg.symbols[3].1 == r#"$mod"#
+        assert cfg.floating_border == (.Pixel, 3) && cfg.border == (.Pixel, 2)
+        assert cfg.modes.len() == 2 && cfg.modes[0].bindings.len() == 0 && cfg.modes[1].name == "resize keys"
+        assert cfg.modes[1].bindings == ["bindsym Mod4+Escape mode default"]
+        assert cfg.bars.len() == 1 && cfg.bars[0].id == "bar-0"
+        let settings = cfg.bars[0].settings
+        assert settings[0] == ("position", "bottom") && settings.contains(("background", "#ff0000ff"))
+        assert settings.contains(("output", "DP-1")) && settings.contains(("output", "DP-2"))
+    } }
+}
