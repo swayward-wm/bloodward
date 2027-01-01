@@ -1,10 +1,166 @@
 namespace bloodward.wayland.subcompositor
 
 @derive(Copy)
-pub struct State {}
-pub fn State.new() -> State { State {} }
+priv struct Link { id: u64, parent: u64, sync: bool }
+@derive(Copy)
+priv struct Place { surface: u64, x: i32, y: i32 }
+priv struct Stack { pending: Vec<Place>, cached: Option<Vec<Place>>, current: Vec<Place> }
 
-pub fn advertise() needs { bloodward.wl.Shim } {}
-pub fn on_subcompositor(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlSubcompositor, move req: bloodward.wl.WlSubcompositorRequest) needs { bloodward.wl.Shim } {}
-pub fn on_subsurface(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlSubsurface, move req: bloodward.wl.WlSubsurfaceRequest) needs { bloodward.wl.Shim } {}
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+pub struct State {
+    links: Map<u64, Link> // child -> live relation
+    children: Map<u64, u64> // role object -> child
+    roles: Map<u64, u64> // child -> most recent role object, possibly destroyed
+    stacks: Map<u64, Stack> // parent is a marker between the below and above children
+}
+pub fn State.new() -> State { State { links: Map.new(), children: Map.new(), roles: Map.new(), stacks: Map.new() } }
+
+pub fn advertise() needs { bloodward.wl.Shim } { let _ = bloodward.wl.Shim.global(bloodward.wl.WL_SUBCOMPOSITOR, 1, 0) }
+
+pub fn on_subcompositor(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlSubcompositor, move req: bloodward.wl.WlSubcompositorRequest) needs { bloodward.wl.Shim } {
+    match req {
+        .Destroy => bloodward.wl.Shim.destroy(me.raw),
+        .GetSubsurface { id, surface, parent } => {
+            let role = s.subsurfaces.roles.get_cloned(surface.raw) ?? 0
+            if bloodward.wl.Shim.version(role) != 0 || bloodward.wl.Shim.version(surface.raw) == 0 {
+                bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE, c"surface cannot take a subsurface role")
+                return
+            }
+            let ancestor = parent.raw
+            while ancestor != surface.raw {
+                let .Some(link) = s.subsurfaces.links.get_cloned(ancestor) else { break }
+                ancestor = link.parent
+            }
+            if ancestor == surface.raw || bloodward.wl.Shim.version(parent.raw) == 0 {
+                bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_SUBCOMPOSITOR_ERROR_BAD_PARENT, c"invalid subsurface parent")
+                return
+            }
+            let _ = s.subsurfaces.roles.put(surface.raw, id.raw)
+            let _ = s.subsurfaces.links.put(surface.raw, Link { id: id.raw, parent: parent.raw, sync: true })
+            let _ = s.subsurfaces.children.put(id.raw, surface.raw)
+            let marker = Place { surface: parent.raw, x: 0, y: 0 }
+            let stack = s.subsurfaces.stacks.remove(parent.raw) ?? Stack { pending: [marker], cached: .None, current: [marker] }
+            stack.pending.push(Place { surface: surface.raw, x: 0, y: 0 })
+            let _ = s.subsurfaces.stacks.put(parent.raw, move stack)
+        },
+    }
+}
+
+pub fn on_subsurface(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlSubsurface, move req: bloodward.wl.WlSubsurfaceRequest) needs { bloodward.wl.Shim } {
+    if req is .Destroy {
+        bloodward.wl.Shim.destroy(me.raw)
+        detach_role(mut s, me.raw)
+        return
+    }
+    let .Some(child) = s.subsurfaces.children.get_cloned(me.raw) else { return }
+    let .Some(link) = s.subsurfaces.links.get_cloned(child) else { return }
+    if link.id != me.raw { return }
+    match req {
+        .SetSync | .SetDesync => {
+            let sync = req is .SetSync
+            let _ = s.subsurfaces.links.put(child, Link { id: me.raw, parent: link.parent, sync })
+            if !sync && !synchronized(s.subsurfaces, child) { apply_tree(mut s, child, true) }
+        },
+        _ => {
+            let .Some(stack) = s.subsurfaces.stacks.remove(link.parent) else { return }
+            let ok = edit_stack(mut stack.pending, child, req)
+            let _ = s.subsurfaces.stacks.put(link.parent, move stack)
+            if !ok { bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_SUBSURFACE_ERROR_BAD_SURFACE, c"reference must be a parent or sibling") }
+        },
+    }
+}
+
+priv fn index_of(list: Vec<Place>, surface: u64) -> Option<u64> {
+    for i in 0..list.len() { if list[i].surface == surface { return .Some(i) } }
+    .None
+}
+
+// ref: wlroots/types/wlr_subcompositor.c:subsurface_handle_place_above
+priv fn edit_stack(mut list: Vec<Place>, child: u64, req: bloodward.wl.WlSubsurfaceRequest) -> bool {
+    let .Some(i) = index_of(list, child) else { return false }
+    if req is .SetPosition { x, y } { list[i] = Place { surface: child, x, y }; return true }
+    let sibling = match req {
+        .PlaceAbove { sibling } | .PlaceBelow { sibling } => sibling.raw,
+        _ => { return false },
+    }
+    let .Some(j) = index_of(list, sibling) else { return false }
+    if i == j { return false }
+    let place = list[i]
+    let _ = list.try_remove(i)
+    let slot = j - (if i < j { 1 } else { 0 }) + (if req is .PlaceAbove { .. } { 1 } else { 0 })
+    try { list.insert(slot, place)?; true } catch { std.NotFound { .. } => false }
+}
+
+priv fn synchronized(s: State, surface: u64) -> bool {
+    let child = surface
+    while s.links.get_cloned(child) is .Some(link) {
+        if link.sync { return true }
+        child = link.parent
+    }
+    false
+}
+
+pub fn commit(mut s: bloodward.wayland.State, surface: u64) needs { bloodward.wl.Shim } {
+    if s.subsurfaces.stacks.remove(surface) is .Some(stack) {
+        stack.cached = .Some(stack.pending.clone())
+        let _ = s.subsurfaces.stacks.put(surface, move stack)
+    }
+    if !synchronized(s.subsurfaces, surface) { apply_tree(mut s, surface, false) }
+}
+
+// A synchronized ancestor forces its descendants to latch too. Use a worklist rather
+// than recursing down a client-controlled tree. On desync, visit newly unlocked branches.
+priv fn apply_tree(mut s: bloodward.wayland.State, root: u64, unlock: bool) needs { bloodward.wl.Shim } {
+    let todo: Vec<(u64, bool)> = [(root, false)]
+    while todo.try_pop() is .Some((parent, forced)) {
+        let committed = bloodward.wayland.compositor.apply_cached(mut s.surfaces, parent)
+        if s.subsurfaces.stacks.remove(parent) is .Some(stack) {
+            if move stack.cached is .Some(list) { stack.current = move list }
+            stack.cached = .None
+            for place in stack.pending {
+                if s.subsurfaces.links.get_cloned(place.surface) is .Some(link) && link.parent == parent {
+                    let latch = forced || (committed && link.sync)
+                    if latch || (unlock && !link.sync) { todo.push((place.surface, latch)) }
+                }
+            }
+            let _ = s.subsurfaces.stacks.put(parent, move stack)
+        }
+    }
+}
+
+priv fn remove_place(mut list: Vec<Place>, surface: u64) {
+    if index_of(list, surface) is .Some(i) { let _ = list.try_remove(i) }
+}
+
+priv fn detach(mut s: bloodward.wayland.State, child: u64) needs { bloodward.wl.Shim } {
+    let .Some(link) = s.subsurfaces.links.remove(child) else { return }
+    if s.subsurfaces.stacks.remove(link.parent) is .Some(stack) {
+        remove_place(mut stack.pending, child)
+        remove_place(mut stack.current, child)
+        if move stack.cached is .Some(list) {
+            remove_place(mut list, child)
+            stack.cached = .Some(move list)
+        } else { stack.cached = .None }
+        let _ = s.subsurfaces.stacks.put(link.parent, move stack)
+    }
+    apply_tree(mut s, child, true)
+}
+
+pub fn surface_gone(mut s: bloodward.wayland.State, raw: u64) needs { bloodward.wl.Shim } {
+    let _ = s.subsurfaces.roles.remove(raw)
+    detach(mut s, raw)
+    if s.subsurfaces.stacks.remove(raw) is .Some(stack) {
+        for place in stack.pending { if place.surface != raw { detach(mut s, place.surface) } }
+    }
+}
+
+priv fn detach_role(mut s: bloodward.wayland.State, raw: u64) needs { bloodward.wl.Shim } {
+    let .Some(child) = s.subsurfaces.children.get_cloned(raw) else { return }
+    if s.subsurfaces.links.get_cloned(child) is .Some(link) && link.id == raw { detach(mut s, child) }
+}
+
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
+    if iface == bloodward.wl.WL_SUBSURFACE {
+        detach_role(mut s, raw)
+        let _ = s.subsurfaces.children.remove(raw)
+    }
+}

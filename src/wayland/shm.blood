@@ -1,14 +1,83 @@
 namespace bloodward.wayland.shm
 
 @derive(Copy)
-pub struct State {}
-pub fn State.new() -> State { State {} }
-
-pub fn advertise() needs { bloodward.wl.Shim } {}
-pub fn bind(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlShm) needs { bloodward.wl.Shim } {}
-pub fn on_shm(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlShm, move req: bloodward.wl.WlShmRequest) needs { bloodward.wl.Shim, std.os.Libc } {
-    if req is .CreatePool { fd, .. } { std.os.close_quiet(std.os.from_raw(fd)) }
+pub struct Buffer {
+    pub raw: u64
+    pub width: i32
+    pub height: i32
 }
-pub fn on_pool(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlShmPool, move req: bloodward.wl.WlShmPoolRequest) needs { bloodward.wl.Shim } {}
-pub fn on_buffer(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlBuffer, move req: bloodward.wl.WlBufferRequest) needs { bloodward.wl.Shim } {}
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+
+pub struct State {
+    pools: Map<u64, i32>
+    buffers: Map<u64, Buffer>
+}
+
+pub fn State.new() -> State { State { pools: Map.new(), buffers: Map.new() } }
+
+pub fn advertise() needs { bloodward.wl.Shim } {
+    let _ = bloodward.wl.Shim.global(bloodward.wl.WL_SHM, 1, 0)
+}
+
+pub fn bind(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlShm) needs { bloodward.wl.Shim } {
+    me.send_format(bloodward.wl.WL_SHM_FORMAT_ARGB8888)
+    me.send_format(bloodward.wl.WL_SHM_FORMAT_XRGB8888)
+}
+
+pub fn on_shm(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlShm, move req: bloodward.wl.WlShmRequest) needs { bloodward.wl.Shim, std.os.Libc } {
+    match req {
+        .CreatePool { id, fd, size } => {
+            // Phase 1 only uses dimensions. It never maps or retains the fd.
+            std.os.close_quiet(std.os.from_raw(fd))
+            if size <= 0 {
+                bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_SHM_ERROR_INVALID_STRIDE, c"pool size must be positive")
+            } else { let _ = s.shm.pools.put(id.raw, size) }
+        },
+        .Release => bloodward.wl.Shim.destroy(me.raw),
+    }
+}
+
+priv fn valid_extent(size: i32, offset: i32, width: i32, height: i32, stride: i32) -> bool {
+    offset >= 0 && width > 0 && height > 0 && stride.to_i64() >= width.to_i64() * 4 &&
+        offset.to_i64() + stride.to_i64() * height.to_i64() <= size.to_i64()
+}
+
+pub fn on_pool(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlShmPool, move req: bloodward.wl.WlShmPoolRequest) needs { bloodward.wl.Shim } {
+    let .Some(size) = s.shm.pools.get_cloned(me.raw) else { return }
+    match req {
+        .CreateBuffer { id, offset, width, height, stride, format } => {
+            if !valid_extent(size, offset, width, height, stride) {
+                bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_SHM_POOL_ERROR_INVALID_STRIDE, c"buffer extent outside pool or invalid stride")
+            } else if format != bloodward.wl.WL_SHM_FORMAT_ARGB8888 && format != bloodward.wl.WL_SHM_FORMAT_XRGB8888 {
+                bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_SHM_POOL_ERROR_INVALID_FORMAT, c"unsupported shm format")
+            } else { let _ = s.shm.buffers.put(id.raw, Buffer { raw: id.raw, width, height }) }
+        },
+        .Resize { size: next } => {
+            if next < size {
+                bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_SHM_POOL_ERROR_INVALID_STRIDE, c"cannot shrink shm pool")
+            } else { let _ = s.shm.pools.put(me.raw, next) }
+        },
+        .Destroy => bloodward.wl.Shim.destroy(me.raw),
+    }
+}
+
+pub fn on_buffer(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlBuffer, move req: bloodward.wl.WlBufferRequest) needs { bloodward.wl.Shim } {
+    bloodward.wl.Shim.destroy(me.raw)
+}
+
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
+    if iface == bloodward.wl.WL_SHM_POOL { let _ = s.shm.pools.remove(raw) }
+    if iface == bloodward.wl.WL_BUFFER { let _ = s.shm.buffers.remove(raw) }
+}
+
+pub fn buffer(s: State, raw: u64) -> Option<Buffer> { s.buffers.get_cloned(raw) }
+
+test "shm extent validates the entire buffer without i32 overflow" {
+    assert valid_extent(1024, 0, 16, 16, 64)
+    assert !valid_extent(1024, -1, 16, 16, 64)
+    assert !valid_extent(1024, 0, 0, 16, 64)
+    assert !valid_extent(1024, 0, 16, 0, 64)
+    assert !valid_extent(1024, 0, 16, 16, 63)
+    assert !valid_extent(1024, 1, 16, 16, 64)
+    assert !valid_extent(std.i32.MAX, 0, std.i32.MAX, 1, 64)
+    assert !valid_extent(std.i32.MAX, 0, 16, std.i32.MAX, 64)
+}
