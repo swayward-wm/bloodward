@@ -18,13 +18,12 @@ pub fn Session.apply_arranger_config(mut s: Session) {
     s.arranger.hide_edges = s.settings.hide_edges
     s.arranger.hide_lone_tab = s.settings.hide_lone_tab
 }
-pub fn Session.setting_command(mut s: Session, name: str, args: [str], target: Option<bloodward.tree.NodeRef>) -> CommandResult needs { bloodward.ffi.Pango } {
+pub fn Session.setting_command(mut s: Session, name: str, args: [str], at: Target) -> CommandResult needs { bloodward.ffi.Pango } {
     let bar = Option<u64>.None
     match name {
-        "gaps" => if args.len() != 2 { return s.runtime_gaps(args, target) },
-        "urgent" | "border" | "opacity" | "title_format" | "allow_tearing" | "max_render_time" | "inhibit_idle" | "shortcuts_inhibitor" => return s.container_setting(name, args, target),
+        "gaps" => if args.len() != 2 { return s.runtime_gaps(args, at) },
         "create_output" => return failed("Creating live outputs requires a backend output factory"),
-        "output" => return s.output_command(args, target),
+        "output" => return s.output_command(args, at),
         "seat" => {
             let a = args.to_vec()
             if a[0] == "-" && s.tree.seats_map.get_view(s.tree.default_seat) is .Some(seat) { a[0] = seat.name.clone() }
@@ -57,107 +56,11 @@ pub fn Session.setting_command(mut s: Session, name: str, args: [str], target: O
     }
     result
 }
-priv fn Session.target_workspace(s: Session, target: Option<bloodward.tree.NodeRef>) -> Option<std.SlotMap.Key<bloodward.tree.Workspace>> {
-    if target is .Some(.Workspace(ws)) { return .Some(ws) }
-    if target is .Some(.Container(k)) && s.tree.containers_map.get_view(k) is .Some(c) { return c.pending.workspace }
-    s.tree.focused_workspace()
-}
-priv fn Session.runtime_gaps(mut s: Session, a: [str], target: Option<bloodward.tree.NodeRef>) -> CommandResult {
-    let bad = invalid("Expected 'gaps inner|outer|horizontal|vertical|top|right|bottom|left current|all set|plus|minus|toggle <px>'")
-    if a.len() != 4 { return bad }
-    let (side, scope, op) = (std.text.ascii_lower_str(a[0]), std.text.ascii_lower_str(a[1]), std.text.ascii_lower_str(a[2]))
-    if !valid_gap_side(side) || !one_of(scope, "current all") || !one_of(op, "set plus minus toggle") { return bad }
-    let .Some(n) = pixel(a[3]) else { return bad }
-    if s.tree.outputs.is_empty() { return invalid("Can't run this command while there's no outputs connected.") }
-    let ws = s.target_workspace(target)
-    for k in s.tree.workspaces_map.keys_view().to_vec() {
-        if scope == "current" && ws != .Some(k) { continue }
-        let _ = (try s.tree.workspaces_map.update(k) { mut w =>
-            if !w.destroying { change_gaps(mut w.gaps_inner, mut w.gaps_outer, side, op, n) }
-        }).ok()
-        s.tree.arrange_workspace(mut s.arranger, k)
-    }
-    done()
-}
-priv fn change_gaps(mut inner: i32, mut g: bloodward.tree.SideGaps, side: str, op: str, n: i32) {
-    // Outer gaps can stay negative; arrange clamps the combined inner + outer geometry.
-    if side == "inner" { inner = std.num.max(gap_value(inner, op, n), 0) }
-    if one_of(side, "outer vertical top") { g.top = gap_value(g.top, op, n) }
-    if one_of(side, "outer vertical bottom") { g.bottom = gap_value(g.bottom, op, n) }
-    if one_of(side, "outer horizontal left") { g.left = gap_value(g.left, op, n) }
-    if one_of(side, "outer horizontal right") { g.right = gap_value(g.right, op, n) }
-}
-priv fn gap_value(old: i32, op: str, n: i32) -> i32 {
-    match op { "plus" => old.saturating_add(n), "minus" => old.saturating_sub(n), "toggle" => if old == 0 { n } else { 0 }, _ => n }
-}
-
-pub fn Session.container_setting(mut s: Session, name: str, a: [str], target: Option<bloodward.tree.NodeRef>) -> CommandResult {
-    let bad = invalid("Invalid $name command")
-    if a.is_empty() { return if name == "max_render_time" { invalid("Missing max render time argument.") } else { bad } }
-    let no_view = match name {
-        "border" => invalid("Only views can have borders"), "allow_tearing" => invalid("Tearing can only be allowed on views"),
-        "max_render_time" => invalid("Only views can have a max_render_time"),
-        "inhibit_idle" => invalid("Only views can have idle inhibitors"),
-        "shortcuts_inhibitor" => invalid("Only views can have shortcuts inhibitors"),
-        _ => failed("No current container"),
-    }
-    let .Some(.Container(k)) = target else { return no_view }
-    let .Some(c) = s.tree.containers_map.get_view(k) else { return no_view }
-    let (v, ws, id) = (std.text.ascii_lower_str(a[0]), c.pending.workspace, c.id)
-    match name {
-        "urgent" => {
-            if c.view_id.is_none() { return invalid("Only views can be urgent") }
-            if one_of(v, "allow deny") { s.view_options.insert((id, name.clone()), v); return done() }
-            if boolean(v, c.urgent) && s.tree.seat_focus(s.tree.default_seat) == target { return done() }
-            let on = boolean(v, c.urgent)
-            let _ = (try s.tree.containers_map.update(k) { mut n => n.urgent = on }).ok()
-            s.tree.mark_dirty(.Container(k))
-            if ws is .Some(w) { s.refresh_urgency(w) }
-        },
-        "border" => {
-            if c.view_id.is_none() { return no_view }
-            let b: bloodward.tree.Border = match v {
-                "normal" => .Normal, "pixel" => .Pixel, "none" => .None, "csd" => .Csd,
-                "toggle" => match c.pending.border { .Normal => .None, .None => .Pixel, _ => .Normal },
-                _ => return bad,
-            }
-            let width = if a.len() > 1 { (try border_width(a[1])).ok() ?? c.pending.border_thickness } else { c.pending.border_thickness }
-            let _ = (try s.tree.containers_map.update(k) { mut n => n.pending.border = b; n.pending.border_thickness = width }).ok()
-            if ws is .Some(w) { s.tree.arrange_workspace(mut s.arranger, w) }
-        },
-        "opacity" => {
-            let .Some(n) = (try std.num.parse_f64(a[a.len() - 1])).ok() else { return bad }
-            let alpha = if a.len() == 1 || v == "set" { n } else if v == "plus" { c.alpha + n } else if v == "minus" { c.alpha - n } else { return bad }
-            if !alpha.is_finite() || alpha < 0.0 || alpha > 1.0 { return failed("opacity value out of bounds") }
-            let _ = (try s.tree.containers_map.update(k) { mut n => n.alpha = alpha }).ok()
-            s.tree.mark_dirty(.Container(k))
-        },
-        "max_render_time" | "inhibit_idle" | "allow_tearing" | "shortcuts_inhibitor" | "title_format" => {
-            if c.view_id.is_none() { return no_view }
-            if !(match name {
-                "max_render_time" => v == "off" || (integer(v) ?? 0) > 0,
-                "allow_tearing" => true, "inhibit_idle" => one_of(v, "focus fullscreen open none visible"),
-                "shortcuts_inhibitor" => one_of(v, "enable disable"), _ => true,
-            }) { return bad }
-            s.view_options.insert((id, name.clone()), join_words(a))
-        },
-        _ => return bad,
-    }
-    done()
-}
-pub fn Session.refresh_urgency(mut s: Session, w: std.SlotMap.Key<bloodward.tree.Workspace>) {
-    let urgent = for k in s.tree.containers_map.keys_view() {
-        if s.tree.containers_map.get_view(k) is .Some(c) && !c.destroying && c.pending.workspace == .Some(w) && c.urgent { break true }
-    } else { false }
-    let _ = (try s.tree.workspaces_map.update(w) { mut ws => ws.urgent = urgent }).ok()
-    s.tree.mark_dirty(.Workspace(w))
-}
-
 // Geometry is shared with startup. The live Wayland registry itself is owned by the backend.
-priv fn Session.output_command(mut s: Session, args: [str], target: Option<bloodward.tree.NodeRef>) -> CommandResult {
+priv fn Session.output_command(mut s: Session, args: [str], at: Target) -> CommandResult {
     let selector = args[0].clone()
     if selector == "-" || selector == "--" {
-        let .Some(ws) = s.target_workspace(target) else { return failed("Unknown output") }
+        let .Some(ws) = s.workspace_at(at.node) else { return failed("Unknown output") }
         let .Some(w) = s.tree.workspaces_map.get_view(ws) else { return failed("Unknown output") }
         let .Some(k) = w.output else { return failed("Unknown output") }
         let .Some(o) = s.tree.outputs_map.get_view(k) else { return failed("Unknown output") }
@@ -181,65 +84,40 @@ priv fn Session.output_command(mut s: Session, args: [str], target: Option<blood
     s.settings.outputs[last].live_name = true
     s.apply_outputs()
 }
+/// Gives every output its configured place, and switches it on or off.
+/// ref: sway/config/output.c:apply_resolved_output_configs, finalize_output_config
 pub fn Session.apply_outputs(mut s: Session) -> CommandResult {
-    // Auto-position in enable order, not physical discovery order.
-    let prior = s.tree.outputs.clone()
-    let keys = prior.clone()
+    // Outputs without a position line up in the order they were switched on, not discovered.
+    let keys = s.tree.outputs.clone()
     for k in s.tree.all_outputs { if !keys.contains(k) { keys.push(k) } }
-    let sources = Vec.new<bloodward.wayland.output.Output>()
-    for k in keys {
-        for i in 0..s.tree.all_outputs.len() { if s.tree.all_outputs[i] == k { sources.push(s.physical_outputs[i].clone()); break } }
-    }
+    let sources: Vec<bloodward.wayland.output.Output> = []
+    for k in keys { if s.tree.all_outputs.find_index({ x => x == k }) is .Some(i) { sources.push(s.physical_outputs[i].clone()) } }
     let layout = layout_outputs(s.settings, mut sources)
-    let enabled = Vec.new<std.SlotMap.Key<bloodward.tree.Output>>()
-    for i in 0..keys.len() {
-        let (rect, scale, active) = layout[i]
-        let _ = (try s.tree.outputs_map.update(keys[i]) { mut o => o.rect = rect; o.usable_area = rect; o.scale = scale; o.enabled = active }).ok()
-        s.tree.mark_dirty(.Output(keys[i]))
-        if active { enabled.push(keys[i]) }
-    }
-    s.tree.outputs = enabled.clone()
-    let destination = if enabled.is_empty() { s.tree.fallback_output } else { enabled[0] }
     try {
-        for k in keys { s.rehouse_workspaces(k, destination, prior)? }
-        if !enabled.is_empty() { s.rehouse_workspaces(s.tree.fallback_output, destination, prior)? }
-        for k in enabled {
-            if s.tree.outputs_map.get_view(k) is .Some(o) && o.active_workspace.is_none() {
-                let name = next_workspace_name(s.tree, s.settings, s.physical_outputs, k)
-                let _ = add_workspace(mut s.tree, s.settings, k, name)?
-            }
+        for i in 0..keys.len() {
+            let (rect, scale, want) = layout[i]
+            let on = s.tree.outputs_map.get_view(keys[i]) is .Some(o) && o.enabled
+            let _ = (try s.tree.outputs_map.update(keys[i]) { mut o => o.scale = scale }).ok()
+            s.tree.mark_dirty(.Output(keys[i]))
+            if on && !want { s.tree.output_disable(mut s.arranger, keys[i])? }
+            s.tree.output_layout(mut s.arranger, keys[i], within_reach(rect), .{})?
+            if want && !on { s.tree.output_enable(mut s.arranger, keys[i])? }
         }
-        if s.tree.focused_workspace().is_none() && s.tree.outputs_map.get_view(destination) is .Some(o) && o.active_workspace is .Some(w) { s.focus(s.tree.focus_inactive(w))? }
         s.tree.arrange_root(mut s.arranger)
+        s.keep_pointer_on_output()
         done()
     } catch { e => failed("Cannot update outputs: $e") }
 }
-priv fn Session.rehouse_workspaces(mut s: Session, from: std.SlotMap.Key<bloodward.tree.Output>, to: std.SlotMap.Key<bloodward.tree.Output>, prior: Vec<std.SlotMap.Key<bloodward.tree.Output>>) fails { bloodward.tree.TreeError } {
-    let .Some(old) = s.tree.outputs_map.get_view(from) else { return }
-    let evacuate = !old.enabled || from == s.tree.fallback_output
-    for w in old.workspaces.clone() {
-        let .Some(ws) = s.tree.workspaces_map.get_view(w) else { continue }
-        let preferred = workspace_output(s.tree, s.settings, s.physical_outputs, ws.name)
-        // ref: sway/tree/output.c:restore_workspaces
-        let dest = if evacuate { preferred ?? to } else {
-            let .Some(k) = preferred else { continue }
-            if k == from || prior.contains(k) { continue }
-            k
-        }
-        let show = s.tree.focused_workspace() == .Some(w)
-        s.tree.detach_workspace(w)?
-        if evacuate { s.drop_if_unused(w)? }
-        let .Some(left) = s.tree.workspaces_map.get_view(w) else { continue }
-        if left.destroying { continue }
-        let active: Option<std.SlotMap.Key<bloodward.tree.Workspace>> = if s.tree.outputs_map.get_view(dest) is .Some(o) { o.active_workspace } else { .None }
-        s.tree.workspaces_map.update(w) { mut ws => ws.output = .Some(dest) } catch { std.NotFound {} => fail bloodward.tree.TreeError.NotFound {} }
-        s.tree.outputs_map.update(dest) { mut o => o.workspaces.push(w); if show || o.active_workspace.is_none() { o.active_workspace = .Some(w) } } catch { std.NotFound {} => fail bloodward.tree.TreeError.NotFound {} }
-        if active is .Some(previous) { s.drop_if_unused(previous)? }
-        sort_workspaces(mut s.tree, dest)?
-        s.tree.mark_dirty(.Workspace(w)); s.tree.mark_dirty(.Output(dest))
-    }
+
+/// Keeps the box around all outputs inside an i32, however far apart a config puts them.
+priv fn within_reach(r: bloodward.tree.Rect) -> bloodward.tree.Rect {
+    let (far, large) = (500_000_000i32, 1_000_000_000i32)
+    .{ x: std.num.clamp(r.x, -far, far), y: std.num.clamp(r.y, -far, far), width: std.num.min(r.width, large), height: std.num.min(r.height, large) }
 }
 
+priv fn change_gaps(mut inner: i32, mut g: bloodward.tree.SideGaps, side: str, op: str, n: i32) {
+    if GapSide.parse(side) is .Some(at) && GapOp.parse(op) is .Some(how) { apply_gap(mut inner, mut g, at, how, n) }
+}
 priv fn SessionConfig.gaps(mut c: SessionConfig, a: [str]) -> bool {
     if a.len() != 2 { return false }
     let .Some(n) = pixel(a[1]) else { return false }
@@ -249,7 +127,7 @@ priv fn SessionConfig.gaps(mut c: SessionConfig, a: [str]) -> bool {
     c.gaps_outer = clamp_outer(c.gaps_outer, c.gaps_inner)
     true
 }
-priv fn valid_gap_side(side: str) -> bool { one_of(side, "inner outer horizontal vertical top right bottom left") }
+priv fn valid_gap_side(side: str) -> bool { GapSide.parse(side) is .Some(_) }
 priv fn clamp_gap(g: i32, min: i32, partial: bool) -> i32 { if partial && g == GAP_UNSET { g } else { std.num.max(g, min) } }
 priv fn clamp_outer(g: bloodward.tree.SideGaps, inner: i32, partial: bool = false) -> bloodward.tree.SideGaps {
     .{ top: clamp_gap(g.top, -inner, partial), bottom: clamp_gap(g.bottom, -inner, partial),

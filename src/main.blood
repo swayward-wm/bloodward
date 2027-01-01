@@ -5,6 +5,7 @@ const FD_SIGNAL: u64 = 2
 const FD_IPC: u64 = 3
 const SLOT_FRAME: u64 = 0
 const SLOT_TRANSACTION: u64 = 1
+const SLOT_URGENCY: u64 = 2
 const FRAME_NS: u64 = 16_000_000
 const SA_NOCLDWAIT: i32 = 2
 
@@ -53,6 +54,7 @@ priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayl
     while session.running {
         batch = drain(q, mut s, mut session, mut barrier, move batch)
         timers.set(SLOT_TRANSACTION, barrier.deadline())
+        timers.set(SLOT_URGENCY, session.deadline())
         if timers.due_of(SLOT_FRAME) is .None && wayland.compositor.wants_frame(s) {
             timers.set(SLOT_FRAME, .Some(std.sys.Clock.now() + FRAME_NS))
         }

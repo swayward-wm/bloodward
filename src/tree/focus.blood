@@ -60,9 +60,10 @@ pub enum Change {
     WindowMark(std.SlotMap.Key<Container>)
     WindowUrgent(std.SlotMap.Key<Container>)
     WindowTitle(std.SlotMap.Key<Container>)
-    /// Not an event: call `set_urgent(k, false)` once `Policy.urgent_timeout` has passed. A
-    /// `WindowUrgent(k)` before that cancels it.
-    UrgencyExpires(std.SlotMap.Key<Container>)
+    /// Not an event: call `set_urgent(window, false)` once `timeout` milliseconds have passed. A
+    /// `WindowUrgent(window)` before that cancels it. The timeout is the one from when the window got
+    /// the focus, whatever the config says by the time this is read.
+    UrgencyExpires { window: std.SlotMap.Key<Container>, timeout: i32 }
 }
 
 // ---- where a node is
@@ -214,7 +215,7 @@ priv fn refocus_from(mut t: Tree, mut a: Arranger, seat: std.SlotMap.Key<Seat>, 
         for f in floating { if t.containers_map.get_view(f) is .Some(c) && c.is_sticky { t.add_floating(to, f)? } }
     }
     if con is .Some(k) && t.containers_map.get_view(k) is .Some(c) && c.urgent && !c.urgent_timer {
-        if hides is .Some(_) && hides != ws && t.policy.urgent_timeout > 0 { edit(mut t, k) { mut c => c.urgent_timer = true }; t.changes.push(.UrgencyExpires(k)) } else { t.set_urgent(k, false) }
+        if hides is .Some(_) && hides != ws && t.policy.urgent_timeout > 0 { edit(mut t, k) { mut c => c.urgent_timer = true }; t.changes.push(.UrgencyExpires { window: k, timeout: t.policy.urgent_timeout }) } else { t.set_urgent(k, false) }
     }
     if hides is .Some(h) { t.consider_destroy(mut a, h)? }
     if a.smart_gaps != .Off && ws is .Some(k) { t.arrange_workspace(mut a, k) }
@@ -328,14 +329,18 @@ priv fn raise_top(mut t: Tree, k: std.SlotMap.Key<Container>) fails { TreeError 
 }
 
 /// `focus parent` and `focus child`. A fullscreen container has no parent to go to, and a window
-/// counts as its own child.
+/// counts as its own child. These and the two below return whether there was anything to focus.
 /// ref: sway/commands/focus.c:focus_parent, focus_child, sway/input/seat.c:seat_get_active_tiling_child
-pub fn Tree.focus_parent(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) fails { TreeError } {
-    if fullscreen_of(t, k) == .None && parent_of(t, .Container(k)) is .Some(p) { t.set_focus(mut a, t.default_seat, p)? }
+pub fn Tree.focus_parent(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) -> bool fails { TreeError } {
+    if fullscreen_of(t, k) != .None { return false }
+    let .Some(p) = parent_of(t, .Container(k)) else { return false }
+    t.set_focus(mut a, t.default_seat, p)?
+    true
 }
-pub fn Tree.focus_child(mut t: Tree, mut a: Arranger, n: NodeRef) fails { TreeError } {
+pub fn Tree.focus_child(mut t: Tree, mut a: Arranger, n: NodeRef) -> bool fails { TreeError } {
     let kid = if n is .Container(k) && t.container_is_view(k) { Option.Some(k) } else { active_child(t, n) }
     if kid is .Some(k) { t.set_focus(mut a, t.default_seat, .Container(k))? }
+    kid is .Some(_)
 }
 
 /// `focus floating`, `focus tiling`, and `focus mode_toggle`, which takes `.None`.
@@ -349,7 +354,7 @@ pub fn Tree.focus_mode(mut t: Tree, mut a: Arranger, n: NodeRef, floating: Optio
 
 /// `focus output NAME|DIRECTION`.
 /// ref: sway/commands/focus.c:focus_output
-pub fn Tree.focus_output(mut t: Tree, mut a: Arranger, word: str) fails { TreeError, Refused } {
+pub fn Tree.focus_output(mut t: Tree, mut a: Arranger, word: str) -> bool fails { TreeError, Refused } {
     let to = output_named(t, word)
     if to is .None {
         if Direction.parse(word) is .None { fail Refused.Invalid("There is no output with that name.") }
@@ -359,6 +364,7 @@ pub fn Tree.focus_output(mut t: Tree, mut a: Arranger, word: str) fails { TreeEr
         to = output_called(t, word, from, (r.x + r.width / 2).to_f64(), (r.y + r.height / 2).to_f64())
     }
     if to is .Some(k) && last_focus(t, t.default_seat, .Output(k)) is .Some(n) { t.set_focus(mut a, t.default_seat, n)? }
+    to is .Some(_)
 }
 
 /// The direction of `focus next` or `focus prev`. `.None` where the command does nothing.
@@ -375,15 +381,16 @@ pub fn Tree.sibling_direction(t: Tree, n: NodeRef, next: bool) -> Option<Directi
 /// `focus left|right|up|down`. With `descend` the focus goes to the window last used in the
 /// group it reaches, not to the group.
 /// ref: sway/commands/focus.c:cmd_focus
-pub fn Tree.focus_direction(mut t: Tree, mut a: Arranger, n: NodeRef, d: Direction, descend: bool) fails { TreeError } {
+pub fn Tree.focus_direction(mut t: Tree, mut a: Arranger, n: NodeRef, d: Direction, descend: bool) -> bool fails { TreeError } {
     let to: Option<NodeRef> = match n {
         .Workspace(_) => if output_of(t, n) is .Some(o) && output_beside(t, o, d) is .Some(next) { entry(t, next, d) } else { .None },
         .Container(k) => if floats(t, k) && fullscreen_of(t, k) == .None { floating_beside(t, k, d) } else { tiling_beside(t, k, d, descend) },
         _ => fail TreeError.InvalidTarget {},
     }
-    let .Some(next) = to else { return }
+    let .Some(next) = to else { return false }
     t.set_focus(mut a, t.default_seat, next)?
     if next is .Container(k) { raise_top(mut t, k)? }
+    true
 }
 
 /// What the focus lands on when it enters an output.

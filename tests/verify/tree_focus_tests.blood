@@ -35,7 +35,7 @@ priv fn focus_setup(mut s: FocusSut) fails { bloodward.tree.TreeError } { s.seat
 priv fn focus_step(mut s: FocusSut, act: FocusAct) fails { bloodward.tree.TreeError, bloodward.tree.Refused } {
     s.t.default_seat = s.seats[if act is .Up(1) | .Down(1) { 1 } else { 0 }]; let head = s.t.seat_focus(s.t.default_seat) ?? .Root; let (.Container(a), .Container(b)) = (s.nodes[1], s.nodes[2]) else { return }
     match act {
-        .Pick(i, k) => s.t.set_focus(mut s.a, s.seats[i], s.nodes[k.to_u64()])?, .Up(_) => if head is .Container(k) { s.t.focus_parent(mut s.a, k)? }, .Down(_) => s.t.focus_child(mut s.a, head)?,
+        .Pick(i, k) => s.t.set_focus(mut s.a, s.seats[i], s.nodes[k.to_u64()])?, .Up(_) => if head is .Container(k) { let _ = s.t.focus_parent(mut s.a, k)? }, .Down(_) => { let _ = s.t.focus_child(mut s.a, head)? },
         .Swap => s.t.swap(mut s.a, if s.nodes[3] is .Container(w) { w } else { a }, b)?, .Unsplit => { s.t.unsplit(mut s.a, s.nodes[1])?; s.nodes[3] = .Root },
         .Split => { s.t.split_node(mut s.a, s.nodes[1], .Some(.Vert))?; if s.t.containers_map.get_view(a) is .Some(c) && c.pending.parent is .Some(w) { s.nodes[3] = .Container(w) } },
     }

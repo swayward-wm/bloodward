@@ -1,0 +1,93 @@
+// Where the pointer is. The headless seat has no device, so only the focus moves it.
+// ref: sway/input/seat.c, sway/input/cursor.c (88869399), wlroots/types/wlr_cursor.c (c1d38536)
+namespace bloodward.command
+
+/// A point in layout coordinates. Like wlroots' cursor, it starts at the origin, not in the middle.
+@derive(Copy, Eq) struct Pointer { x: f64 = 0.0, y: f64 = 0.0 }
+
+/// ref: wlroots/util/box.c:wlr_box_contains_point
+priv fn holds(r: bloodward.tree.FRect, p: Pointer) -> bool { p.x >= r.x && p.x < r.x + r.width && p.y >= r.y && p.y < r.y + r.height }
+priv fn float_box(r: bloodward.tree.Rect) -> bloodward.tree.FRect { .{ x: r.x.to_f64(), y: r.y.to_f64(), width: r.width.to_f64(), height: r.height.to_f64() } }
+/// The boxes of the outputs that are on.
+priv fn screens(t: bloodward.tree.Tree) -> Vec<bloodward.tree.FRect> {
+    let out: Vec<bloodward.tree.FRect> = []
+    for k in t.outputs { if t.outputs_map.get_view(k) is .Some(o) { out.push(float_box(o.rect)) } }
+    out
+}
+
+/// Takes the pointer to the middle of what has the focus, as `mouse_warping` says. Sway does this
+/// after some changes of the focus only. With `inside`, `container` warps within the window too.
+/// ref: sway/input/seat.c:seat_consider_warp_to_focus, sway/input/cursor.c:cursor_warp_to_container, sway/commands/focus.c:focus_mode
+fn Session.warp_pointer(mut s: Session, inside: bool) {
+    let mode = std.text.ascii_lower_str(option_value(s.settings.options, "mouse_warping", "output"))
+    let .Some(focus) = s.tree.seat_focus(s.tree.default_seat) else { return }
+    if mode == "none" { return }
+    if mode == "output" && s.workspace_at(focus) is .Some(ws) && s.tree.workspaces_map.get_view(ws) is .Some(w) &&
+        w.output is .Some(k) && s.tree.outputs_map.get_view(k) is .Some(o) && holds(float_box(o.rect), s.pointer) { return }
+    let to = match focus {
+        .Container(k) => {
+            let .Some(c) = s.tree.containers_map.get_view(k) else { return }
+            let g = c.pending.geom
+            // Sway looks for the pointer in whole pixels.
+            if !(inside && mode == "container") && holds(.{ x: g.x.trunc(), y: g.y.trunc(), width: g.width.trunc(), height: g.height.trunc() }, s.pointer) { return }
+            g
+        },
+        .Workspace(k) => { let .Some(w) = s.tree.workspaces_map.get_view(k) else { return }; float_box(w.rect) },
+        .Output(_) | .Root => return,
+    }
+    let middle = Pointer { x: to.x + to.width / 2.0, y: to.y + to.height / 2.0 }
+    if screens(s.tree).any({ r => holds(r, middle) }) { s.pointer = middle }
+}
+
+/// Call when outputs change: a pointer that is on none of them goes to the closest edge.
+/// ref: wlroots/types/wlr_cursor.c:handle_layout_change, wlroots/util/box.c:wlr_box_closest_point
+fn Session.keep_pointer_on_output(mut s: Session) {
+    let (p, best) = (s.pointer, Option<(Pointer, f64)>.None)
+    for r in screens(s.tree) {
+        if r.width <= 0.0 || r.height <= 0.0 { continue }
+        let edge = 1.0f64 / 256.0
+        let near = Pointer { x: std.f64.max(r.x, std.f64.min(p.x, r.x + r.width - edge)), y: std.f64.max(r.y, std.f64.min(p.y, r.y + r.height - edge)) }
+        let away = (near.x - p.x) * (near.x - p.x) + (near.y - p.y) * (near.y - p.y)
+        if !(best is .Some((_, least)) && away >= least) { best = .Some((near, away)) }
+    }
+    if best is .Some((near, _)) { s.pointer = near }
+}
+
+// Sway 1.12 puts the window in these places for the same commands on two headless outputs.
+test "the pointer follows the focus as mouse_warping says" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
+        let outputs = two_outputs()
+        let (s, b) = (Session.open(.None, mut outputs)?, bloodward.tree.Barrier.new())
+        defer bloodward.tree.Barrier.close(move b, mut s.tree)
+        s.map(1, 1, (0, 0), "a", "a", false, .None)?
+        let .Some(a) = s.views.lookup(1) else { assert false; return }
+        let first: Vec<(str, f64, f64)> = [
+            ("floating enable, border none, resize set 300 200", 0.0, 0.0)
+            ("focus output HEADLESS-1", 1770.0, 260.0), ("focus output HEADLESS-2", 490.0, 260.0)
+            ("mouse_warping none; focus output HEADLESS-1; focus output HEADLESS-2; focus output HEADLESS-1", 490.0, 260.0), ("focus output HEADLESS-2", 490.0, 260.0)
+        ]
+        for (line, x, y) in first { assert warped(mut s, line, a) == (x, y) }
+        for (v, name) in [(2u64, "b"), (3, "c")] { s.map(v, 1, (0, 0), name, name, false, .None)? }
+        let second: Vec<(str, f64, f64)> = [
+            ("mouse_warping container; focus left", 170.0, 260.0), ("focus left", 810.0, 260.0)
+            // The pointer is inside the tiled window already, but at the middle of the floating one.
+            ("[app_id=a] move position 600 200; focus floating; focus tiling", 810.0, 260.0)
+            ("workspace 9", 490.0, 260.0), ("workspace 1", 490.0, 260.0)
+        ]
+        for (line, x, y) in second { assert warped(mut s, line, a) == (x, y) }
+        assert s.run("[app_id=a] move position 0 0").contains("true")
+        for v in [3u64, 2] { s.follow(.{ view: v, change: .Unmap }, 0, (0, 0), mut b, 0)? }
+        assert warped(mut s, "nop", a) == (0.0, 0.0) && s.pointer == .{ x: 150.0, y: 100.0 }
+        assert warped(mut s, "output HEADLESS-1 disable; output HEADLESS-2 pos 1000 800", a) == (1000.0, 800.0)
+        // A command that finds nothing to focus leaves the pointer alone. A new window beside it does not.
+        assert !s.run("mouse_warping none; workspace 2; mouse_warping container; focus right; focus next; focus output left").contains("false")
+        assert s.pointer == .{ x: 1000.0, y: 800.0 }
+        for v in [4u64, 5] { s.map(v, 1, (0, 0), "d", "d", false, .None)? }
+        assert s.pointer == .{ x: 1960.0, y: 1160.0 } && s.tree.check_invariants() is .None
+    }
+}
+/// Where `a` is once it has gone to the pointer after `line`.
+priv fn warped(mut s: Session, line: str, a: std.SlotMap.Key<bloodward.tree.Container>) -> (f64, f64) needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
+    if s.run("$line; [app_id=a] move position mouse").contains("false") { return (-1.0, -1.0) }
+    if s.tree.containers_map.get_view(a) is .Some(c) { (c.pending.geom.x, c.pending.geom.y) } else { (-1.0, -1.0) }
+}

@@ -24,8 +24,6 @@ pub struct Arranger {
     pub smart_gaps: SmartGaps = .Off
     /// Sway's `workspace->current_gaps`. A workspace without an entry was never arranged.
     pub gaps: Map<std.SlotMap.Key<Workspace>, SideGaps> = Map.new<std.SlotMap.Key<Workspace>, SideGaps>()
-    /// Always empty. Only a test in src/command/session.blood still reads it; drop both together.
-    pub filled: Vec<std.SlotMap.Key<Container>> = []
 }
 pub fn Arranger.new(titlebar_height: i32) -> Arranger { Arranger { titlebar_height } }
 /// Call when a node is destroyed: `arrange_root` also prunes, but most changes never reach it.

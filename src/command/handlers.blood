@@ -1,0 +1,725 @@
+// The commands that change the tree. Each handler turns its words into a typed request, and
+// src/tree carries it out. The checks run in Sway's order, since a script sees the first that fails.
+// ref: sway/commands/*.c, sway/commands.c:execute_command (88869399)
+namespace bloodward.command
+
+/// What a command acts on. Some commands do something else when criteria or a rule chose the node.
+/// ref: sway/commands.c:set_config_node
+@derive(Copy) pub struct Target { pub node: bloodward.tree.NodeRef, pub origin: Origin }
+@derive(Copy, Eq) pub enum Origin { Focused, Chosen }
+
+@derive(Copy, Eq) pub enum TreeVerb {
+    AllowTearing, Border, Floating, Focus, Fullscreen, InhibitIdle, Kill, Layout, Mark, MaxRenderTime, Move, Opacity, Rename, Resize,
+    Scratchpad, ShortcutsInhibitor, Split, SplitH, SplitT, SplitV, Sticky, Swap, TitleFormat, Unmark, Urgent, Workspace,
+}
+pub fn TreeVerb.parse(name: str) -> Option<TreeVerb> {
+    match name {
+        "allow_tearing" => .Some(.AllowTearing), "border" => .Some(.Border), "floating" => .Some(.Floating), "focus" => .Some(.Focus),
+        "fullscreen" => .Some(.Fullscreen), "inhibit_idle" => .Some(.InhibitIdle), "kill" => .Some(.Kill), "layout" => .Some(.Layout),
+        "mark" => .Some(.Mark), "max_render_time" => .Some(.MaxRenderTime), "move" => .Some(.Move), "opacity" => .Some(.Opacity),
+        "rename" => .Some(.Rename), "resize" => .Some(.Resize), "scratchpad" => .Some(.Scratchpad), "shortcuts_inhibitor" => .Some(.ShortcutsInhibitor),
+        "split" => .Some(.Split), "splith" => .Some(.SplitH), "splitt" => .Some(.SplitT), "splitv" => .Some(.SplitV), "sticky" => .Some(.Sticky),
+        "swap" => .Some(.Swap), "title_format" => .Some(.TitleFormat), "unmark" => .Some(.Unmark), "urgent" => .Some(.Urgent), "workspace" => .Some(.Workspace),
+        _ => .None,
+    }
+}
+
+/// What commands set on one window for protocols and rendering to read.
+@derive(Copy) pub struct ViewOptions {
+    pub idle: IdleInhibit = .None
+    pub tearing: Tearing = .ByClient
+    pub shortcuts: ShortcutsInhibit = .BySeat
+    pub urgent_requests: UrgentRequests = .Allow
+    /// In milliseconds; 0 is off.
+    pub max_render_time: i32 = 0
+}
+/// ref: include/sway/desktop/idle_inhibit_v1.h:sway_idle_inhibit_mode
+@derive(Copy, Eq) pub enum IdleInhibit { None, Focus, Fullscreen, Open, Visible }
+/// ref: include/sway/tree/view.h:sway_view_tearing_mode
+@derive(Copy, Eq) pub enum Tearing { ByClient, Allow, Deny }
+@derive(Copy, Eq) pub enum ShortcutsInhibit { BySeat, Enable, Disable }
+@derive(Copy, Eq) pub enum UrgentRequests { Allow, Deny }
+
+/// Runs one tree command. `words` still have their quotes.
+pub fn Session.tree_command(mut s: Session, verb: TreeVerb, words: [str], at: Target) -> CommandResult needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
+    let args: Vec<str> = []
+    for w in words { args.push(unquote(w)) }
+    try {
+        match verb {
+            .Focus => focus_command(mut s, args, at)?,
+            .Move => move_command(mut s, args, at)?,
+            .Workspace => if s.settings.workspace_setting(words) is .Some(r) { s.apply_policy(); return r } else { workspace_command(mut s, args)? },
+            .Rename => rename_command(mut s, args, at)?,
+            .Split => {
+                expect_args("split", .Exactly(1), args.len())?
+                connected(s)?
+                split(mut s, SplitWay.parse(args[0])?, at)?
+            },
+            .SplitH => split(mut s, .Along(.Horiz), at)?,
+            .SplitV => split(mut s, .Along(.Vert), at)?,
+            .SplitT => split(mut s, .Across, at)?,
+            .Layout => {
+                expect_args("layout", .AtLeast(1), args.len())?
+                connected(s)?
+                s.tree.change_layout(mut s.arranger, at.node, args)?
+            },
+            .Floating => {
+                expect_args("floating", .Exactly(1), args.len())?
+                connected(s)?
+                match Switch.parse(args[0]) {
+                    .On => s.tree.floating_enable(mut s.arranger, at.node)?,
+                    .Off => s.tree.floating_disable(mut s.arranger, at.node)?,
+                    .Flip => s.tree.floating_toggle(mut s.arranger, at.node)?,
+                }
+            },
+            .Fullscreen => fullscreen_command(mut s, args, at)?,
+            .Scratchpad => {
+                expect_args("scratchpad", .Exactly(1), args.len())?
+                if args[0] != "show" { fail bloodward.tree.Refused.Invalid("Expected 'scratchpad show'") }
+                connected(s)?
+                s.tree.scratchpad_toggle(mut s.arranger, match at.origin { .Chosen => .Some(at.node), .Focused => .None })?
+            },
+            .Sticky => {
+                let k = container(at, .Failure("No current container"))?
+                match Switch.parse(args[0]) {
+                    .On => s.tree.sticky_enable(mut s.arranger, k)?,
+                    .Off => s.tree.sticky_disable(mut s.arranger, k)?,
+                    .Flip => s.tree.sticky_toggle(mut s.arranger, k)?,
+                }
+            },
+            .Mark => {
+                let k = container(at, .Invalid("Only containers can have marks"))?
+                let (flags, name) = parse_mark(args)?
+                s.tree.mark(k, name, flags)?
+                if s.tree.container_is_view(k) { s.apply_view_rules(k) }
+            },
+            .Unmark => {
+                let from: Option<std.SlotMap.Key<bloodward.tree.Container>> = match (at.origin, at.node) { (.Chosen, .Container(k)) => .Some(k), _ => .None }
+                s.tree.unmark(from, if args.is_empty() { .None } else { .Some(join_words(args)) })?
+            },
+            .Swap => swap_command(mut s, args, at)?,
+            .Kill => { connected(s)?; for k in contents(s.tree, at.node) { if s.tree.containers_map.get_view(k) is .Some(c) && c.view_id is .Some(v) { s.closing.push(v) } } },
+            .Resize => resize_command(mut s, args, at)?,
+            .Border => {
+                let k = view(s, at, "Only views can have borders")?
+                // No client has an xdg-decoration object yet, so none can draw its own frame on request.
+                s.tree.set_border(mut s.arranger, k, args[0], if args.len() == 2 { .Some(leading_i32(args[1]).0) } else { .None }, false)?
+            },
+            .TitleFormat => s.tree.set_title_format(container(at, .Invalid("Only valid containers can have a title_format"))?, join_words(args)),
+            .Opacity => opacity_command(mut s, args, container(at, .Failure("No current container"))?)?,
+            .Urgent => {
+                let _ = container(at, .Failure("No current container"))?
+                let k = view(s, at, "Only views can be urgent")?
+                match args[0] {
+                    "allow" => s.set_option(k) { mut o => o.urgent_requests = .Allow },
+                    "deny" => s.set_option(k) { mut o => o.urgent_requests = .Deny },
+                    word => s.tree.set_urgent(k, Switch.parse(word).from(s.tree.containers_map.get_view(k) is .Some(c) && c.urgent)),
+                }
+            },
+            .InhibitIdle => {
+                let k = view(s, at, "Only views can have idle inhibitors")?
+                let mode: IdleInhibit = match args[0] {
+                    "focus" => .Focus, "fullscreen" => .Fullscreen, "open" => .Open, "none" => .None, "visible" => .Visible,
+                    _ => fail bloodward.tree.Refused.Invalid("Expected `inhibit_idle focus|fullscreen|open|none|visible`"),
+                }
+                s.set_option(k) { mut o => o.idle = mode }
+            },
+            .ShortcutsInhibitor => {
+                let k = view(s, at, "Only views can have shortcuts inhibitors")?
+                let mode: ShortcutsInhibit = match args[0] { "enable" => .Enable, "disable" => .Disable, _ => fail bloodward.tree.Refused.Invalid("Expected `shortcuts_inhibitor enable|disable`") }
+                s.set_option(k) { mut o => o.shortcuts = mode }
+            },
+            .AllowTearing => {
+                let k = view(s, at, "Tearing can only be allowed on views")?
+                // sway-quirk: sway/commands/allow_tearing.c:cmd_allow_tearing@88869399 `toggle` always denies.
+                let mode: Tearing = match Switch.parse(args[0]) { .On => .Allow, .Off | .Flip => .Deny }
+                s.set_option(k) { mut o => o.tearing = mode }
+            },
+            .MaxRenderTime => {
+                if args.is_empty() { fail bloodward.tree.Refused.Invalid("Missing max render time argument.") }
+                let limit = match args[0] { "off" => 0i32, word => match leading_i32(word) { (n, "") if n > 0 => n, _ => fail bloodward.tree.Refused.Invalid("Invalid max render time.") } }
+                let k = view(s, at, "Only views can have a max_render_time")?
+                s.set_option(k) { mut o => o.max_render_time = limit }
+            },
+        }
+        done()
+    } catch {
+        bloodward.tree.Refused.Failure(why) => failed(why),
+        bloodward.tree.Refused.Invalid(why) => invalid(why),
+        bloodward.tree.TreeError.NotFound | bloodward.tree.TreeError.NotAGroup | bloodward.tree.TreeError.Cycle | bloodward.tree.TreeError.InvalidTarget |
+            bloodward.tree.TreeError.SyntheticTarget | bloodward.tree.TreeError.IdExhausted => failed("There is nothing here to run this command on"),
+    }
+}
+
+// ---- checks and words that handlers share
+
+priv fn connected(s: Session) fails { bloodward.tree.Refused } {
+    if s.tree.outputs.is_empty() { fail bloodward.tree.Refused.Invalid("Can't run this command while there's no outputs connected.") }
+}
+priv fn expect_args(name: str, want: CommandArguments, got: u64) fails { bloodward.tree.Refused } {
+    if arity_error(name, want, got) is .Some(why) { fail bloodward.tree.Refused.Invalid(why) }
+}
+priv fn container(at: Target, why: bloodward.tree.Refused) -> std.SlotMap.Key<bloodward.tree.Container> fails { bloodward.tree.Refused } {
+    let .Container(k) = at.node else { fail why.clone() }
+    k
+}
+priv fn view(s: Session, at: Target, why: str) -> std.SlotMap.Key<bloodward.tree.Container> fails { bloodward.tree.Refused } {
+    let k = container(at, .Invalid(why.clone()))?
+    if !s.tree.container_is_view(k) { fail bloodward.tree.Refused.Invalid(why.clone()) }
+    k
+}
+priv fn Session.set_option(mut s: Session, k: std.SlotMap.Key<bloodward.tree.Container>, change: |mut ViewOptions| -> ()) {
+    let o = s.view_options.lookup(k) ?? ViewOptions {}
+    change(mut o)
+    s.view_options.insert(k, o)
+}
+pub fn Session.workspace_at(s: Session, n: bloodward.tree.NodeRef) -> Option<std.SlotMap.Key<bloodward.tree.Workspace>> {
+    match n {
+        .Workspace(k) => .Some(k),
+        .Container(k) => if s.tree.containers_map.get_view(k) is .Some(c) { c.pending.workspace } else { .None },
+        .Output(_) | .Root => .None,
+    }
+}
+/// A container or a workspace's containers, and all that they hold.
+priv fn contents(t: bloodward.tree.Tree, n: bloodward.tree.NodeRef) -> Vec<std.SlotMap.Key<bloodward.tree.Container>> {
+    let (keys, stack, roots) = (Vec.new<std.SlotMap.Key<bloodward.tree.Container>>(), Vec.new<std.SlotMap.Key<bloodward.tree.Container>>(), Vec.new<std.SlotMap.Key<bloodward.tree.Container>>())
+    match n {
+        .Container(k) => roots.push(k),
+        .Workspace(k) => if t.workspaces_map.get_view(k) is .Some(w) { roots = w.tiling.clone(); for f in w.floating { roots.push(f) } },
+        .Output(_) | .Root => (),
+    }
+    for k in roots { criteria_branch(t, k, mut keys, mut stack) }
+    keys
+}
+
+/// `enable`, `disable` and `toggle`. As in i3, any other word means off.
+/// ref: common/util.c:parse_boolean
+@derive(Copy, Eq) priv enum Switch { On, Off, Flip }
+priv fn Switch.parse(word: str) -> Switch {
+    match std.text.ascii_lower_str(word) { "1" | "yes" | "on" | "true" | "enable" | "enabled" | "active" => .On, "toggle" => .Flip, _ => .Off }
+}
+priv fn Switch.from(w: Switch, was: bool) -> bool { match w { .On => true, .Off => false, .Flip => !was } }
+
+/// The largest amount that a command can name. Layout can add up a few of these without leaving an i32.
+priv const FAR: i32 = 100_000_000
+/// The number that a word starts with, up to `FAR`, and the rest of it. No digits means 0, as for strtol.
+priv fn leading_i32(word: str) -> (i32, str) {
+    let sign = if word.starts_with("-") || word.starts_with("+") { 1 } else { 0 }
+    let end = sign
+    while end < word.len() && std.text.is_ascii_digit(word.byte(end)) { end = end + 1 }
+    if end == sign { return (0, word.clone()) }
+    let n = std.num.parse_i64(word[sign..end]) catch { std.Malformed { .. } | std.Overflow { .. } => std.i64.MAX }
+    let size = std.num.min(n, FAR.to_i64()).to_i32()
+    (if word.starts_with("-") { -size } else { size }, word[end..word.len()].clone())
+}
+priv fn parse_unit(word: str) -> Option<bloodward.tree.Unit> {
+    match std.text.ascii_lower_str(word) { "px" => .Some(.Px), "ppt" => .Some(.Ppt), "default" => .Some(.Default), _ => .None }
+}
+/// Takes `10`, `10px` or `10 px` off the front of `args`, which may not be empty.
+/// ref: common/util.c:parse_movement_amount
+priv fn take_amount(mut args: Vec<str>) -> Option<bloodward.tree.Amount> {
+    let (n, suffix) = leading_i32(args[0])
+    args.drop_front(1)
+    if suffix != "" { return parse_unit(suffix).map { move unit => .{ n, unit } } }
+    let unit = if args.is_empty() { Option<bloodward.tree.Unit>.None } else { parse_unit(args[0]) }
+    if unit is .Some(_) { args.drop_front(1) }
+    .Some(.{ n, unit: unit ?? .Default })
+}
+/// Drops the first word if it is `word`, and says whether it was.
+priv fn take_word(mut args: Vec<str>, word: str) -> bool {
+    let found = !args.is_empty() && std.text.eq_ignore_ascii_case(args[0], word)
+    if found { args.drop_front(1) }
+    found
+}
+
+/// Reads `number NAME`, a word that stands for a workspace, or else a name. Sway ignores what
+/// follows such a word. Where it takes a whole name instead, pass that as one word.
+/// ref: sway/commands/workspace.c:cmd_workspace, sway/commands/move.c:cmd_move_container
+pub fn parse_workspace(words: [str]) -> bloodward.tree.WorkspaceRef {
+    // sway-quirk: sway/tree/workspace.c:workspace_by_name@88869399 finds nothing for `NEXT`. Here case does not matter.
+    match std.text.ascii_lower_str(words[0]) {
+        "next" => .Next, "prev" => .Prev, "next_on_output" => .NextOnOutput, "prev_on_output" => .PrevOnOutput, "current" => .Current, "back_and_forth" => .BackAndForth,
+        "number" if words.len() > 1 => .Number(join_words(words[1..words.len()])),
+        _ => .Named(join_words(words)),
+    }
+}
+/// Checks the word after `number`. The rest of the name can be anything.
+priv fn check_number(word: str) fails { bloodward.tree.Refused } {
+    if word.is_empty() || !std.text.is_ascii_digit(word.byte(0)) { fail bloodward.tree.Refused.Invalid("Invalid workspace number '$word'") }
+}
+
+// ---- focus
+
+/// ref: sway/commands/focus.c:cmd_focus
+priv enum FocusTo { Target, Layer(FocusLayer), Output(str), Parent, Child, Direction(bloodward.tree.Direction), Next(Descend), Prev(Descend) }
+@derive(Copy, Eq) priv enum FocusLayer { Floating, Tiling, Toggle }
+@derive(Copy, Eq) priv enum Descend { Window, Sibling }
+priv fn FocusTo.parse(args: [str]) -> FocusTo fails { bloodward.tree.Refused } {
+    if args.is_empty() { return .Target }
+    match args[0] {
+        "floating" => return .Layer(.Floating), "tiling" => return .Layer(.Tiling), "mode_toggle" => return .Layer(.Toggle),
+        "output" => {
+            if args.len() == 1 { fail bloodward.tree.Refused.Invalid("Expected 'focus output <direction|name>'.") }
+            return .Output(join_words(args[1..args.len()]))
+        },
+        _ => (),
+    }
+    let descend: Descend = if args.len() == 2 && std.text.eq_ignore_ascii_case(args[1], "sibling") { .Sibling } else { .Window }
+    match std.text.ascii_lower_str(args[0]) {
+        "parent" => .Parent, "child" => .Child, "next" => .Next(descend), "prev" => .Prev(descend),
+        word => {
+            let .Some(d) = bloodward.tree.Direction.parse(word) else {
+                fail bloodward.tree.Refused.Invalid("Expected 'focus <direction|next|prev|parent|child|mode_toggle|floating|tiling>' or 'focus output <direction|name>'")
+            }
+            .Direction(d)
+        },
+    }
+}
+priv fn focus_command(mut s: Session, args: [str], at: Target) fails { bloodward.tree.TreeError, bloodward.tree.Refused } {
+    connected(s)?
+    let found = match FocusTo.parse(args)? {
+        .Target => { s.tree.focus_container(mut s.arranger, container(at, .Failure("No container to focus was specified."))?)?; true },
+        .Layer(layer) => {
+            s.tree.focus_mode(mut s.arranger, at.node, match layer { .Floating => .Some(true), .Tiling => .Some(false), .Toggle => .None })?
+            // A floating window may cover the tiled one that the pointer has to go to.
+            s.warp_pointer(true)
+            return
+        },
+        .Output(name) => s.tree.focus_output(mut s.arranger, name)?,
+        .Parent => if at.node is .Container(k) { s.tree.focus_parent(mut s.arranger, k)? } else { false },
+        .Child => s.tree.focus_child(mut s.arranger, at.node)?,
+        .Direction(d) => s.tree.focus_direction(mut s.arranger, at.node, d, true)?,
+        .Next(descend) => if s.tree.sibling_direction(at.node, true) is .Some(d) { s.tree.focus_direction(mut s.arranger, at.node, d, descend == .Window)? } else { false },
+        .Prev(descend) => if s.tree.sibling_direction(at.node, false) is .Some(d) { s.tree.focus_direction(mut s.arranger, at.node, d, descend == .Window)? } else { false },
+    }
+    if found { s.warp_pointer(false) }
+}
+
+// ---- move
+
+/// The first words of `move`. What follows them is read once Sway would read it.
+/// ref: sway/commands/move.c:cmd_move
+priv enum MoveKind { Direction(bloodward.tree.Direction), Workspace, Container(BackAndForth), Scratchpad, Position }
+/// Whether naming the current workspace may mean the last one.
+@derive(Copy, Eq) priv enum BackAndForth { Auto, Never }
+priv const MOVE_USAGE: str = "Expected 'move left|right|up|down [<amount> [px]]' or 'move [--no-auto-back-and-forth] [window|container] [to] workspace  <name>|next|prev|next_on_output|prev_on_output|current|(number <num>)' or 'move [window|container] [to] output <name/id>|left|right|up|down' or 'move [window|container] [to] mark <mark>' or 'move [window|container] [to] scratchpad' or 'move workspace to [output] <name/id>|left|right|up|down' or 'move [window|container] [to] [absolute] position <x> [px] <y> [px]' or 'move [window|container] [to] [absolute] position center' or 'move [window|container] [to] position mouse|cursor|pointer'"
+/// Leaves the words that the kind did not use.
+priv fn MoveKind.take(mut args: Vec<str>) -> MoveKind fails { bloodward.tree.Refused } {
+    if bloodward.tree.Direction.parse(args[0]) is .Some(d) { args.drop_front(1); return .Direction(d) }
+    if args.len() >= 2 && std.text.eq_ignore_ascii_case(args[0], "workspace") && one_of(std.text.ascii_lower_str(args[1]), "to output") { args.drop_front(2); return .Workspace }
+    let auto: BackAndForth = if take_word(mut args, "--no-auto-back-and-forth") { .Never } else { .Auto }
+    if !take_word(mut args, "window") { let _ = take_word(mut args, "container") }
+    let _ = take_word(mut args, "to")
+    let word = if args.is_empty() { "" } else { std.text.ascii_lower_str(args[0]) }
+    match (auto, word) {
+        (_, "workspace") | (.Auto, "output") | (.Auto, "mark") => .Container(auto),
+        (.Auto, "scratchpad") => .Scratchpad,
+        (.Auto, "position") => .Position,
+        (.Auto, "absolute") if args.len() > 1 && std.text.eq_ignore_ascii_case(args[1], "position") => .Position,
+        _ => fail bloodward.tree.Refused.Invalid(MOVE_USAGE),
+    }
+}
+priv fn move_command(mut s: Session, words: [str], at: Target) fails { bloodward.tree.TreeError, bloodward.tree.Refused } {
+    expect_args("move", .AtLeast(1), words.len())?
+    connected(s)?
+    let args = words.to_vec()
+    match MoveKind.take(mut args)? {
+        .Direction(d) => {
+            let (by, unit) = if args.is_empty() { (10i32, "") } else { leading_i32(args[0]) }
+            if unit != "" && !std.text.eq_ignore_ascii_case(unit, "px") { fail bloodward.tree.Refused.Failure("Invalid distance specified") }
+            let k = container(at, .Failure("Cannot move workspaces in a direction"))?
+            if floats(s.tree, k) { s.tree.floating_move_by(mut s.arranger, k, d, by)? } else { let _ = s.tree.move_direction(mut s.arranger, k, d)? }
+        },
+        .Workspace => {
+            expect_args("move workspace", .AtLeast(1), args.len())?
+            let _ = take_word(mut args, "output")
+            if args.is_empty() { fail bloodward.tree.Refused.Invalid("Expected 'move workspace to [output] <output>'") }
+            let .Some(ws) = s.workspace_at(at.node) else { fail bloodward.tree.Refused.Failure("No workspace to move") }
+            s.tree.move_workspace(mut s.arranger, ws, args[0])?
+            s.warp_pointer(false)
+        },
+        .Container(auto) => {
+            expect_args("move container/window", .AtLeast(2), args.len())?
+            // The tree checks these too, but Sway does it before it reads the rest.
+            if at.node is .Container(k) && s.tree.containers_map.get_view(k) is .Some(c) && c.pending.fullscreen_mode == .Global { fail bloodward.tree.Refused.Failure("Can't move fullscreen global container") }
+            if at.node is .Workspace(w) && s.tree.workspaces_map.get_view(w) is .Some(ws) && ws.tiling.is_empty() { fail bloodward.tree.Refused.Failure("Can't move an empty workspace") }
+            s.tree.move_container(mut s.arranger, at.node, parse_move_target(args)?, auto == .Auto)?
+        },
+        .Scratchpad => s.tree.move_to_scratchpad(mut s.arranger, at.node)?,
+        .Position => position_command(mut s, args, at)?,
+    }
+}
+/// Scratchpad windows float even while they are hidden.
+/// ref: sway/tree/container.c:container_is_floating
+priv fn floats(t: bloodward.tree.Tree, k: std.SlotMap.Key<bloodward.tree.Container>) -> bool { t.container_is_floating(k) || t.container_is_scratchpad_hidden(k) }
+priv fn parse_move_target(args: [str]) -> bloodward.tree.MoveTarget fails { bloodward.tree.Refused } {
+    match std.text.ascii_lower_str(args[0]) {
+        "output" => .Output(args[1].clone()),
+        "mark" => .Mark(args[1].clone()),
+        _ => {
+            if args.len() == 2 && std.text.eq_ignore_ascii_case(args[1], "number") {
+                fail bloodward.tree.Refused.Invalid("Expected 'move <left|right|up|down> <[px] px>' or 'move [--no-auto-back-and-forth] <container|window> [to] workspace <name>' or 'move <container|window|workspace> [to] output <name|direction>' or 'move <container|window> [to] mark <mark>'")
+            }
+            if std.text.eq_ignore_ascii_case(args[1], "number") { check_number(args[2])? }
+            .Workspace(parse_workspace(args[1..args.len()]))
+        },
+    }
+}
+/// `move [absolute] position ...`.
+/// ref: sway/commands/move.c:cmd_move_to_position
+priv fn position_command(mut s: Session, words: [str], at: Target) fails { bloodward.tree.TreeError, bloodward.tree.Refused } {
+    let usage = "Expected 'move [absolute] position <x> [px] <y> [px]' or 'move [absolute] position center' or 'move position cursor|mouse|pointer'"
+    let k = container(at, .Failure("Only floating containers can be moved to an absolute position"))?
+    if !floats(s.tree, k) { fail bloodward.tree.Refused.Failure("Only floating containers can be moved to an absolute position") }
+    let args = words.to_vec()
+    let absolute = take_word(mut args, "absolute")
+    let _ = take_word(mut args, "position")
+    if args.is_empty() { fail bloodward.tree.Refused.Invalid(usage) }
+    match args[0] {
+        "center" => { s.tree.floating_center(mut s.arranger, k, absolute)?; return },
+        "cursor" | "mouse" | "pointer" => {
+            if absolute { fail bloodward.tree.Refused.Invalid(usage) }
+            s.tree.floating_position_mouse(mut s.arranger, k, s.pointer.x, s.pointer.y)?
+            return
+        },
+        _ => if args.len() < 2 { fail bloodward.tree.Refused.Failure(usage) },
+    }
+    let .Some(x) = take_amount(mut args) else { fail bloodward.tree.Refused.Invalid("Invalid x position specified") }
+    if args.is_empty() { fail bloodward.tree.Refused.Failure(usage) }
+    let y = take_amount(mut args)
+    if !args.is_empty() { fail bloodward.tree.Refused.Invalid(usage) }
+    let .Some(y) = y else { fail bloodward.tree.Refused.Invalid("Invalid y position specified") }
+    s.tree.floating_position(mut s.arranger, k, x, y, absolute)?
+}
+
+// ---- workspaces
+
+/// ref: sway/commands/workspace.c:cmd_workspace
+priv fn workspace_command(mut s: Session, words: [str]) fails { bloodward.tree.TreeError, bloodward.tree.Refused } {
+    connected(s)?
+    // The tree checks this too, but Sway does it before it reads the words.
+    if s.tree.fullscreen_global is .Some(_) { fail bloodward.tree.Refused.Failure("Can't switch workspaces while fullscreen global") }
+    let (args, auto) = (words.to_vec(), BackAndForth.Auto)
+    while take_word(mut args, "--no-auto-back-and-forth") { auto = .Never }
+    expect_args("workspace", .AtLeast(1), args.len())?
+    if std.text.eq_ignore_ascii_case(args[0], "number") {
+        if args.len() == 1 { fail bloodward.tree.Refused.Invalid("Expected workspace number") }
+        check_number(args[1])?
+    }
+    let _ = s.tree.switch_workspace(mut s.arranger, parse_workspace(args), auto == .Auto)?
+    s.warp_pointer(false)
+}
+
+/// `rename workspace [OLD] to NEW`.
+/// ref: sway/commands/rename.c:cmd_rename
+priv fn rename_command(mut s: Session, args: [str], at: Target) fails { bloodward.tree.Refused } {
+    let usage = "Expected 'rename workspace <old_name> to <new_name>' or 'rename workspace to <new_name>'"
+    expect_args("rename", .AtLeast(3), args.len())?
+    connected(s)?
+    if !std.text.eq_ignore_ascii_case(args[0], "workspace") { fail bloodward.tree.Refused.Invalid(usage) }
+    let to = args.to_vec().find_index { a => std.text.eq_ignore_ascii_case(a, "to") } ?? args.len()
+    let found = match std.text.ascii_lower_str(args[1]) {
+        "to" => s.workspace_at(at.node),
+        "number" => {
+            check_number(args[2])?
+            s.tree.find_workspace(.Number(args[2].clone()))
+        },
+        _ => s.tree.find_workspace(parse_workspace([join_words(args[1..to])])),
+    }
+    let .Some(k) = found else { fail bloodward.tree.Refused.Invalid("There is no workspace with that name") }
+    if to + 1 >= args.len() { fail bloodward.tree.Refused.Invalid(usage) }
+    s.tree.rename_workspace(k, join_words(args[to + 1..args.len()]))?
+}
+
+// ---- layout
+
+@derive(Copy, Eq) priv enum SplitWay { Along(bloodward.tree.Layout), Across, Undo }
+/// ref: sway/commands/split.c:cmd_split
+priv fn SplitWay.parse(word: str) -> SplitWay fails { bloodward.tree.Refused } {
+    match std.text.ascii_lower_str(word) {
+        "v" | "vertical" => .Along(.Vert), "h" | "horizontal" => .Along(.Horiz), "t" | "toggle" => .Across, "n" | "none" => .Undo,
+        _ => fail bloodward.tree.Refused.Failure("Invalid split command (expected either horizontal or vertical)."),
+    }
+}
+priv fn split(mut s: Session, way: SplitWay, at: Target) fails { bloodward.tree.TreeError, bloodward.tree.Refused } {
+    match way {
+        .Along(layout) => s.tree.split_node(mut s.arranger, at.node, .Some(layout))?,
+        .Across => s.tree.split_node(mut s.arranger, at.node, .None)?,
+        .Undo => s.tree.unsplit(mut s.arranger, at.node)?,
+    }
+}
+
+/// `fullscreen [enable|disable|toggle] [global]`.
+/// ref: sway/commands/fullscreen.c:cmd_fullscreen
+priv fn fullscreen_command(mut s: Session, args: [str], at: Target) fails { bloodward.tree.TreeError, bloodward.tree.Refused } {
+    // sway-quirk: sway/commands/fullscreen.c:cmd_fullscreen@88869399 This one is a failure, so the command list goes on.
+    if s.tree.outputs.is_empty() { fail bloodward.tree.Refused.Failure("Can't run this command while there's no outputs connected.") }
+    let first = if args.is_empty() { "toggle" } else { std.text.ascii_lower_str(args[0]) }
+    let global = std.text.eq_ignore_ascii_case(if args.len() == 2 { args[1] } else { first }, "global")
+    match if first == "global" { Switch.Flip } else { Switch.parse(first) } {
+        .On => s.tree.fullscreen_enable(mut s.arranger, at.node, global)?,
+        .Off => s.tree.fullscreen_disable(mut s.arranger, at.node)?,
+        .Flip => s.tree.fullscreen_toggle(mut s.arranger, at.node, global)?,
+    }
+}
+
+// ---- resize
+
+/// ref: sway/commands/resize.c:cmd_resize
+priv fn resize_command(mut s: Session, words: [str], at: Target) fails { bloodward.tree.Refused } {
+    connected(s)?
+    let k = container(at, .Invalid("Cannot resize nothing"))?
+    expect_args("resize", .AtLeast(2), words.len())?
+    let args = words[1..words.len()].to_vec()
+    match std.text.ascii_lower_str(words[0]) {
+        "set" => { let (width, height) = parse_resize_set(mut args)?; s.tree.resize_set(mut s.arranger, k, width, height)? },
+        "grow" => { let (edge, by, or) = parse_resize_by(mut args)?; s.tree.resize(mut s.arranger, k, edge, by, or)? },
+        "shrink" => {
+            let (edge, by, or) = parse_resize_by(mut args)?
+            s.tree.resize(mut s.arranger, k, edge, .{ n: -by.n, ..by }, or.map { move o => bloodward.tree.Amount { n: -o.n, ..o } })?
+        },
+        _ => fail bloodward.tree.Refused.Invalid("Expected 'resize <shrink|grow> <width|height|up|down|left|right> [<amount>] [px|ppt]'"),
+    }
+}
+/// `[width] W [height] H`. A side that is not named is 0, which keeps it.
+/// ref: sway/commands/resize.c:cmd_resize_set
+priv fn parse_resize_set(mut args: Vec<str>) -> (bloodward.tree.Amount, bloodward.tree.Amount) fails { bloodward.tree.Refused } {
+    let usage = "Expected 'resize set [width] <width> [px|ppt]' or 'resize set height <height> [px|ppt]' or 'resize set [width] <width> [px|ppt] [height] <height> [px|ppt]'"
+    let keep = bloodward.tree.Amount { n: 0 }
+    if args.len() >= 2 && args[1] != "height" { let _ = take_word(mut args, "width") }
+    let width = if args[0] == "height" { Option.Some(keep) } else { take_amount(mut args) }
+    let .Some(width) = width else { fail bloodward.tree.Refused.Invalid(usage) }
+    if args.is_empty() { return (width, keep) }
+    if args.len() >= 2 { let _ = take_word(mut args, "height") }
+    let height = take_amount(mut args)
+    let .Some(height) = height else { fail bloodward.tree.Refused.Invalid(usage) }
+    if !args.is_empty() { fail bloodward.tree.Refused.Invalid(usage) }
+    (width, height)
+}
+/// `EDGE [AMOUNT [or AMOUNT]]`.
+/// ref: sway/commands/resize.c:cmd_resize_adjust
+priv fn parse_resize_by(mut args: Vec<str>) -> (bloodward.tree.ResizeEdge, bloodward.tree.Amount, Option<bloodward.tree.Amount>) fails { bloodward.tree.Refused } {
+    let usage = "Expected 'resize grow|shrink <direction> [<amount> px|ppt [or <amount> px|ppt]]'"
+    let .Some(edge) = bloodward.tree.ResizeEdge.parse(args[0]) else { fail bloodward.tree.Refused.Invalid(usage) }
+    args.drop_front(1)
+    if args.is_empty() { return (edge, .{ n: 10 }, .None) }
+    let .Some(first) = take_amount(mut args) else { fail bloodward.tree.Refused.Invalid(usage) }
+    if args.is_empty() { return (edge, first, .None) }
+    if args[0] != "or" { fail bloodward.tree.Refused.Invalid(usage) }
+    args.drop_front(1)
+    if args.is_empty() { return (edge, first, .None) }
+    let second = take_amount(mut args)
+    if second is .None || !args.is_empty() { fail bloodward.tree.Refused.Invalid(usage) }
+    (edge, first, second)
+}
+
+// ---- marks, swaps and opacity
+
+/// ref: sway/commands/mark.c:cmd_mark
+priv fn parse_mark(args: [str]) -> (bloodward.tree.MarkFlags, str) fails { bloodward.tree.Refused } {
+    let (flags, i) = (bloodward.tree.MarkFlags {}, 0u64)
+    while i < args.len() && args[i].starts_with("--") {
+        match args[i] {
+            "--add" => { flags.add = true }, "--replace" => { flags.add = false }, "--toggle" => { flags.toggle = true },
+            word => fail bloodward.tree.Refused.Invalid("Unrecognized argument '$word'"),
+        }
+        i = i + 1
+    }
+    if i == args.len() { fail bloodward.tree.Refused.Invalid("Expected '[--add|--replace] [--toggle] <identifier>'") }
+    (flags, join_words(args[i..args.len()]))
+}
+
+/// `swap container with id|con_id|mark ARG`.
+/// ref: sway/commands/swap.c:cmd_swap
+priv fn swap_command(mut s: Session, args: [str], at: Target) fails { bloodward.tree.TreeError, bloodward.tree.Refused } {
+    let usage = "Expected 'swap container with id|con_id|mark <arg>'"
+    expect_args("swap", .AtLeast(4), args.len())?
+    connected(s)?
+    if !std.text.eq_ignore_ascii_case(args[0], "container") || !std.text.eq_ignore_ascii_case(args[1], "with") { fail bloodward.tree.Refused.Invalid(usage) }
+    let value = join_words(args[3..args.len()])
+    let other: Option<std.SlotMap.Key<bloodward.tree.Container>> = match std.text.ascii_lower_str(args[2]) {
+        "id" => .None, // X11 window ids; there is no Xwayland yet
+        "con_id" => match s.tree.node_by_id(std.num.max(leading_i32(value).0, 0).to_u64()) { .Some(.Container(k)) => .Some(k), _ => .None },
+        "mark" => s.tree.container_by_mark(value),
+        _ => fail bloodward.tree.Refused.Invalid(usage),
+    }
+    let .Some(k) = other else { fail bloodward.tree.Refused.Failure("Failed to find ${args[2]} '$value'") }
+    s.tree.swap(mut s.arranger, container(at, .Failure("Can only swap with containers and views"))?, k)?
+}
+
+/// Reads a whole word as strtof does: after any white space, and as 0 if it is empty.
+/// sway-quirk: sway/commands/opacity.c:cmd_opacity@88869399 `nan` passes its bounds check and then kills
+/// Sway. Here it is out of bounds. Hexadecimal numbers, which strtof takes, are invalid here.
+priv fn parse_strtof(word: str) -> f64 fails { std.Malformed } {
+    if word.is_empty() { return 0.0 }
+    let at = 0u64
+    while at < word.len() && std.bytes.is_space(word.byte(at)) { at = at + 1 }
+    std.num.parse_f64(word[at..word.len()])?
+}
+/// `opacity [set|plus|minus] N`.
+/// ref: sway/commands/opacity.c:cmd_opacity
+priv fn opacity_command(mut s: Session, args: [str], k: std.SlotMap.Key<bloodward.tree.Container>) fails { bloodward.tree.Refused } {
+    let n = parse_strtof(args[if args.len() == 1 { 0 } else { 1 }]) catch { std.Malformed { .. } => fail bloodward.tree.Refused.Invalid("opacity float invalid") }
+    let was = if s.tree.containers_map.get_view(k) is .Some(c) { c.alpha } else { 1.0 }
+    let alpha = match if args.len() == 1 { "set" } else { std.text.ascii_lower_str(args[0]) } {
+        "set" => n, "plus" => was + n, "minus" => was - n,
+        _ => fail bloodward.tree.Refused.Invalid("Expected: set|plus|minus <0..1>: ${args[0]}"),
+    }
+    if !(alpha >= 0.0 && alpha <= 1.0) { fail bloodward.tree.Refused.Failure("opacity value out of bounds") }
+    let _ = (try s.tree.containers_map.update(k) { mut c => c.alpha = alpha }).ok()
+    s.tree.mark_dirty(.Container(k))
+}
+
+// ---- gaps
+
+@derive(Copy, Eq) pub enum GapSide { Inner, Outer, Horizontal, Vertical, Top, Right, Bottom, Left }
+@derive(Copy, Eq) pub enum GapOp { Set, Plus, Minus, Toggle }
+pub fn GapSide.parse(word: str) -> Option<GapSide> {
+    match std.text.ascii_lower_str(word) {
+        "inner" => .Some(.Inner), "outer" => .Some(.Outer), "horizontal" => .Some(.Horizontal), "vertical" => .Some(.Vertical),
+        "top" => .Some(.Top), "right" => .Some(.Right), "bottom" => .Some(.Bottom), "left" => .Some(.Left), _ => .None,
+    }
+}
+@derive(Copy, Eq) priv enum GapScope { Current, All }
+priv fn GapScope.parse(word: str) -> Option<GapScope> { match std.text.ascii_lower_str(word) { "current" => .Some(.Current), "all" => .Some(.All), _ => .None } }
+pub fn GapOp.parse(word: str) -> Option<GapOp> { match std.text.ascii_lower_str(word) { "set" => .Some(.Set), "plus" => .Some(.Plus), "minus" => .Some(.Minus), "toggle" => .Some(.Toggle), _ => .None } }
+priv fn GapOp.on(op: GapOp, old: i32, n: i32) -> i32 { match op { .Set => n, .Plus => old.saturating_add(n), .Minus => old.saturating_sub(n), .Toggle => if old == 0 { n } else { 0 } } }
+/// Outer gaps may stay negative; layout clamps what they add up to.
+/// ref: sway/commands/gaps.c:configure_gaps
+pub fn apply_gap(mut inner: i32, mut g: bloodward.tree.SideGaps, side: GapSide, op: GapOp, n: i32) {
+    if side is .Inner { inner = std.num.max(op.on(inner, n), 0) }
+    if side is .Outer | .Vertical | .Top { g.top = op.on(g.top, n) }
+    if side is .Outer | .Vertical | .Bottom { g.bottom = op.on(g.bottom, n) }
+    if side is .Outer | .Horizontal | .Left { g.left = op.on(g.left, n) }
+    if side is .Outer | .Horizontal | .Right { g.right = op.on(g.right, n) }
+}
+/// `gaps SIDE current|all set|plus|minus|toggle PX`.
+/// ref: sway/commands/gaps.c:gaps_set_runtime
+pub fn Session.runtime_gaps(mut s: Session, a: [str], at: Target) -> CommandResult {
+    let runtime = "'gaps inner|outer|horizontal|vertical|top|right|bottom|left current|all set|plus|minus|toggle <px>'"
+    if a.len() != 4 { return invalid("Expected $runtime or 'gaps inner|outer|horizontal|vertical|top|right|bottom|left <px>'") }
+    if s.tree.outputs.is_empty() { return invalid("Can't run this command while there's no outputs connected.") }
+    let (.Some(side), .Some(scope), .Some(op), .Some(n)) = (GapSide.parse(a[0]), GapScope.parse(a[1]), GapOp.parse(a[2]), pixel(a[3])) else { return invalid("Expected $runtime") }
+    let here = s.workspace_at(at.node)
+    for o in s.tree.outputs.clone() {
+        let all = if s.tree.outputs_map.get_view(o) is .Some(out) { out.workspaces.clone() } else { [] }
+        for k in all {
+            if scope == .Current && here != .Some(k) { continue }
+            let _ = (try s.tree.workspaces_map.update(k) { mut w => apply_gap(mut w.gaps_inner, mut w.gaps_outer, side, op, n) }).ok()
+            s.tree.arrange_workspace(mut s.arranger, k)
+        }
+    }
+    done()
+}
+
+// ---- tests
+
+/// What is tiled on each output, and then `name:XxY` for each floating window, in tree order.
+priv fn sketch(s: Session) -> str {
+    let out: Vec<str> = []
+    for o in s.tree.outputs {
+        let shown: Option<std.SlotMap.Key<bloodward.tree.Workspace>> = if s.tree.outputs_map.get_view(o) is .Some(x) { x.active_workspace } else { .None }
+        let .Some(k) = shown else { continue }
+        let .Some(w) = s.tree.workspaces_map.get_view(k) else { continue }
+        let names: Vec<str> = []
+        for c in w.tiling { names.push(s.tree.title_text(c)) }
+        for c in w.floating { names.push("${s.tree.title_text(c)}:${if s.tree.containers_map.get_view(c) is .Some(f) { "${f.pending.geom.width.to_i32()}x${f.pending.geom.height.to_i32()}" } else { "" }}") }
+        out.push("${w.name}[${join_words(names)}]")
+    }
+    join_words(out)
+}
+priv fn errors(json: str) -> str fails { std.json.Bad } {
+    let out: Vec<str> = []
+    for r in std.json.decode<Vec<CommandResult>>(json)? { out.push(if r.success { "ok" } else { "${if r.parse_error == .Some(true) { "!" } else { "" }}${r.error ?? ""}" }) }
+    std.text.join(out, "; ")
+}
+
+test "tree commands find errors in the order that Sway does" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
+        let outputs = two_outputs()
+        let s = Session.open(.None, mut outputs)?
+        let covered = "Can't switch workspaces while fullscreen global"
+        // Each answer is what Sway 1.12 says. `!` is a parse error, which ends the command list.
+        for (line, want) in [
+            ("resize", "!Cannot resize nothing"), ("resize x", "!Cannot resize nothing"), ("focus", "No container to focus was specified.")
+            ("focus output", "!Expected 'focus output <direction|name>'."), ("focus next", "ok"), ("move left abc", "Invalid distance specified")
+            ("move left", "Cannot move workspaces in a direction"), ("move container to", "!$MOVE_USAGE"), ("move container to workspace number", "Can't move an empty workspace")
+            ("move container to workspace", "!Invalid move container/window command (expected at least 2 arguments, got 1)"), ("move --no-auto-back-and-forth output left", "!$MOVE_USAGE")
+            ("move workspace to output", "!Expected 'move workspace to [output] <output>'"), ("move position", "Only floating containers can be moved to an absolute position")
+            ("split x", "Invalid split command (expected either horizontal or vertical)."), ("split none", "Can only flatten a child container with no siblings"), ("split", "!Invalid split command (expected 1 argument, got 0)")
+            ("floating toggle", "!Can't float an empty workspace"), ("fullscreen", "ok"), ("scratchpad hide", "!Expected 'scratchpad show'"), ("sticky enable", "No current container")
+            ("mark x", "!Only containers can have marks"), ("unmark", "ok"), ("swap container with mark x", "Failed to find mark 'x'"), ("border pixel", "!Only views can have borders")
+            ("title_format x", "!Only valid containers can have a title_format"), ("urgent enable", "No current container"), ("max_render_time 0", "!Invalid max render time."), ("max_render_time off", "!Only views can have a max_render_time")
+            ("rename workspace 1", "!Invalid rename command (expected at least 3 arguments, got 2)"), ("rename workspace zz to y", "!There is no workspace with that name"), ("rename workspace number to y", "!Invalid workspace number 'to'")
+            ("rename workspace to number", "!Cannot use special workspace name 'number'"), ("workspace number", "!Expected workspace number"), ("workspace number foo bar", "!Invalid workspace number 'foo'"), ("workspace number '' 5", "!Invalid workspace number ''"), ("gaps inner current foo 3", "!Expected 'gaps inner|outer|horizontal|vertical|top|right|bottom|left current|all set|plus|minus|toggle <px>'")
+        ] { assert errors(s.run(line))? == want }
+        s.map(1, 1, (0, 0), "a", "a", false, .None)?
+        for (line, want) in [
+            ("resize", "!Invalid resize command (expected at least 2 arguments, got 0)"), ("resize foo bar", "!Expected 'resize <shrink|grow> <width|height|up|down|left|right> [<amount>] [px|ppt]'")
+            ("resize grow width 5 px or x", "!Expected 'resize grow|shrink <direction> [<amount> px|ppt [or <amount> px|ppt]]'"), ("border csd", "!This window doesn't support client side decorations")
+            ("opacity 1.5", "opacity value out of bounds"), ("opacity nan", "opacity value out of bounds"), ("opacity inf", "opacity value out of bounds"), ("opacity '0.8 '", "!opacity float invalid"), ("opacity ' '", "!opacity float invalid")
+            ("opacity foo 0.3", "!Expected: set|plus|minus <0..1>: foo"), ("mark --foo x", "!Unrecognized argument '--foo'")
+            ("swap container with con_id 99", "Failed to find con_id '99'"), ("scratchpad show", "!Scratchpad is empty")
+            ("move container to workspace number foo bar", "!Invalid workspace number 'foo'")
+            // What covers every output refuses before anything reads the rest of the words, so the list goes on.
+            ("fullscreen global; move container to workspace number; move container to workspace number x; fullscreen disable", "ok; Can't move fullscreen global container; Can't move fullscreen global container; ok")
+            ("fullscreen global; workspace --no-auto-back-and-forth; workspace number; workspace number x; fullscreen disable", "ok; $covered; $covered; $covered; ok")
+        ] { assert errors(s.run(line))? == want }
+        assert s.tree.fullscreen_global is .None
+        let .Some(k) = s.views.lookup(1) else { assert false; return }
+        for (line, want) in [("opacity ''", 0.0f64), ("opacity set ' 0.8'", 0.8), ("opacity plus ''", 0.8), ("opacity minus '\t.3'", 0.5)] {
+            assert errors(s.run(line))? == "ok" && s.tree.containers_map.get_view(k) is .Some(c) && c.alpha == want
+        }
+        assert s.run("output * disable").contains("true")
+        assert errors(s.run("fullscreen; focus left; nop"))? == "Can't run this command while there's no outputs connected.; !Can't run this command while there's no outputs connected."
+    }
+}
+
+test "words after a workspace selector have no effect" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } { provide { std.sys.MemFs() } {
+        // A binding gives the first workspace its name. There, as in `rename`, a name can start with any word.
+        std.sys.Fs.write("/config", std.bytes.of_str("bindsym x workspace next door\n"))?
+        let outputs = two_outputs()
+        let s = Session.open(.Some("/config"), mut outputs)?
+        assert sketch(s) == "next door[] 1[]" && !s.run("rename workspace next door to 3").contains("false")
+        s.map(1, 1, (0, 0), "a", "a", false, .None)?
+        for (line, want) in [
+            ("workspace current ignored", "3[a] 1[]"), ("workspace 4; workspace prev_on_output ignored", "3[a] 1[]"), ("workspace back_and_forth ignored", "4[] 1[]")
+            ("workspace next_on_output ignored", "3[a] 1[]"), ("move container to workspace current ignored", "3[a] 1[]")
+            ("workspace 4; workspace back_and_forth; move container to workspace back_and_forth ignored; workspace number 4 and more", "4[a] 1[]")
+            ("workspace next ignored; [app_id=a] move container to workspace current ignored", "4[] 1[a]"), ("workspace prev ignored; workspace 5 is kept", "5 is kept[] 1[a]")
+        ] { assert !s.run(line).contains("false") && sketch(s) == want }
+    } }
+}
+
+test "tree commands reach the tree" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
+        let outputs = two_outputs()
+        let s = Session.open(.None, mut outputs)?
+        for (view, name) in [(1u64, "a"), (2, "b")] { s.map(view, 1, (600, 400), name, name, false, .None)? }
+        for (line, want) in [
+            ("focus left; split v", "1[V[a] b] 2[]")
+            ("split none", "1[a b] 2[]")
+            ("layout tabbed", "1[T[a b]] 2[]")
+            ("[app_id=b] focus; move right; move right", "1[T[a]] 2[b]")
+            ("[app_id=a] focus, floating enable, border none, resize grow width 50 px or 10 ppt", "1[a:650x400] 2[b]")
+            ("resize set 300 height 200", "1[a:300x200] 2[b]")
+            ("move scratchpad", "1[] 2[b]")
+            ("[app_id=a] scratchpad show, mark m", "1[a:300x200] 2[b]")
+            ("[app_id=b] swap container with mark m", "1[b:300x200] 2[a]")
+            ("rename workspace 1 to 7: x; workspace number 7", "7: x[b:300x200] 2[a]")
+            ("move container to workspace number 3; workspace number 3", "3[b:300x200] 2[a]")
+            ("move workspace to output HEADLESS-1", "1[] 3[b:300x200]")
+            ("workspace --no-auto-back-and-forth back_and_forth", "1[] 7: x[]")
+        ] { assert !s.run(line).contains("false") && sketch(s) == want && s.tree.check_invariants() is .None }
+        let .Some(k) = s.views.lookup(2) else { assert false; return }
+        assert !s.run("[app_id=b] inhibit_idle focus, allow_tearing toggle, shortcuts_inhibitor disable, max_render_time 7, urgent deny, title_format <%title>").contains("false")
+        let o = s.view_options.lookup(k) ?? ViewOptions {}
+        assert o.idle == .Focus && o.tearing == .Deny && o.shortcuts == .Disable && o.max_render_time == 7 && o.urgent_requests == .Deny && s.tree.title_text(k) == "<b>"
+        assert s.run("[workspace=2] kill").contains("true") && s.closing == [1u64]
+        // Words that no screen has room for must not overflow anything.
+        for line in ["[all] floating enable, border pixel 99999999999, resize grow width 2147483647 px, resize shrink left -99999999999, move position 2147483647 -2147483648", "floating_maximum_size -1 x -1; [all] resize set 2147483647 2147483647, resize grow up 2147483647", "output * pos 2147483647 -2147483648; gaps inner all plus 2147483647"] {
+            assert s.run(line).contains("success") && s.tree.check_invariants() is .None
+        }
+    }
+}

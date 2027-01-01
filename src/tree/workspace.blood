@@ -449,12 +449,12 @@ test "urgent windows mark their workspace until they get the focus" {
     assert t.workspaces_map.get_view(one) is .Some(w) && w.urgent
     t.changes.clear()
     let _ = t.switch_workspace(mut a, .Named("1"), true)?
-    assert t.changes.find_index { c => c is .UrgencyExpires(_) } is .Some(_) && t.workspaces_map.get_view(one) is .Some(w) && w.urgent
+    assert t.changes.find_index { c => c is .UrgencyExpires { .. } } is .Some(_) && t.workspaces_map.get_view(one) is .Some(w) && w.urgent
     // The timer that runs already decides, however often the focus comes back.
     t.changes.clear()
     let _ = open_view(mut t, mut a, "y")?
     t.set_focus(mut a, t.default_seat, .Container(k))?
-    assert t.containers_map.get_view(k) is .Some(c) && c.urgent && t.changes.find_index { c => c is .UrgencyExpires(_) || c is .WindowUrgent(_) } is .None
+    assert t.containers_map.get_view(k) is .Some(c) && c.urgent && t.changes.find_index { c => c is .UrgencyExpires { .. } || c is .WindowUrgent(_) } is .None
     t.set_urgent(k, false)
     assert t.workspaces_map.get_view(one) is .Some(w) && !w.urgent
     // That one is over, so the next urgency starts afresh.

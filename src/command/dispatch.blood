@@ -4,8 +4,7 @@ namespace bloodward.command
 @derive(Copy, Eq) pub enum CommandTable { Shared, ConfigOnly, RuntimeOnly }
 @derive(Copy, Eq) pub enum CommandContext { ConfigRead, DeferredBoot, Live, Rule }
 
-/// Owning implementation. p2-cmd-tree implements Tree routes; p2-cmd-config
-/// supplies Session, Settings and Bindings routes. See dispatch_registered.
+/// Owning implementation: Tree routes are in handlers.blood, one `TreeVerb` each. See dispatch_registered.
 @derive(Copy, Eq) pub enum CommandOwner { Tree, Session, Settings, Bindings, Noop }
 @derive(Copy, Eq) pub enum CommandArguments { Handler, Exactly(u64), AtLeast(u64), AtMost(u64), Range(u64, u64) }
 
@@ -76,32 +75,32 @@ priv const COMMAND_ROUTES: [CommandRoute; 90] = [
     CommandRoute { table: .ConfigOnly, name: "swaynag_command", owner: .Settings, arguments: .AtLeast(1) },
     CommandRoute { table: .ConfigOnly, name: "workspace_layout", owner: .Settings, arguments: .Exactly(1) },
     CommandRoute { table: .ConfigOnly, name: "xwayland", owner: .Settings, arguments: .Exactly(1) },
-    CommandRoute { table: .RuntimeOnly, name: "allow_tearing", owner: .Settings, arguments: .AtLeast(1) },
-    CommandRoute { table: .RuntimeOnly, name: "border", owner: .Settings, arguments: .AtLeast(1) },
+    CommandRoute { table: .RuntimeOnly, name: "allow_tearing", owner: .Tree, arguments: .AtLeast(1) },
+    CommandRoute { table: .RuntimeOnly, name: "border", owner: .Tree, arguments: .AtLeast(1) },
     CommandRoute { table: .RuntimeOnly, name: "create_output", owner: .Settings, arguments: .Handler },
     CommandRoute { table: .RuntimeOnly, name: "exit", owner: .Session, arguments: .Exactly(0) },
     CommandRoute { table: .RuntimeOnly, name: "floating", owner: .Tree, arguments: .Handler },
     CommandRoute { table: .RuntimeOnly, name: "fullscreen", owner: .Tree, arguments: .AtMost(2) },
-    CommandRoute { table: .RuntimeOnly, name: "inhibit_idle", owner: .Settings, arguments: .Exactly(1) },
+    CommandRoute { table: .RuntimeOnly, name: "inhibit_idle", owner: .Tree, arguments: .Exactly(1) },
     CommandRoute { table: .RuntimeOnly, name: "kill", owner: .Tree, arguments: .Handler },
     CommandRoute { table: .RuntimeOnly, name: "layout", owner: .Tree, arguments: .Handler },
     CommandRoute { table: .RuntimeOnly, name: "mark", owner: .Tree, arguments: .AtLeast(1) },
-    CommandRoute { table: .RuntimeOnly, name: "max_render_time", owner: .Settings, arguments: .Handler },
+    CommandRoute { table: .RuntimeOnly, name: "max_render_time", owner: .Tree, arguments: .Handler },
     CommandRoute { table: .RuntimeOnly, name: "move", owner: .Tree, arguments: .Handler },
     CommandRoute { table: .RuntimeOnly, name: "nop", owner: .Noop, arguments: .Handler },
-    CommandRoute { table: .RuntimeOnly, name: "opacity", owner: .Settings, arguments: .AtLeast(1) },
+    CommandRoute { table: .RuntimeOnly, name: "opacity", owner: .Tree, arguments: .AtLeast(1) },
     CommandRoute { table: .RuntimeOnly, name: "reload", owner: .Session, arguments: .Exactly(0) },
     CommandRoute { table: .RuntimeOnly, name: "rename", owner: .Tree, arguments: .Handler },
     CommandRoute { table: .RuntimeOnly, name: "resize", owner: .Tree, arguments: .Handler },
     CommandRoute { table: .RuntimeOnly, name: "scratchpad", owner: .Tree, arguments: .Handler },
-    CommandRoute { table: .RuntimeOnly, name: "shortcuts_inhibitor", owner: .Settings, arguments: .Exactly(1) },
+    CommandRoute { table: .RuntimeOnly, name: "shortcuts_inhibitor", owner: .Tree, arguments: .Exactly(1) },
     CommandRoute { table: .RuntimeOnly, name: "split", owner: .Tree, arguments: .Handler },
     CommandRoute { table: .RuntimeOnly, name: "splith", owner: .Tree, arguments: .Exactly(0) },
     CommandRoute { table: .RuntimeOnly, name: "splitt", owner: .Tree, arguments: .Exactly(0) },
     CommandRoute { table: .RuntimeOnly, name: "splitv", owner: .Tree, arguments: .Exactly(0) },
     CommandRoute { table: .RuntimeOnly, name: "sticky", owner: .Tree, arguments: .Exactly(1) },
     CommandRoute { table: .RuntimeOnly, name: "swap", owner: .Tree, arguments: .Handler },
-    CommandRoute { table: .RuntimeOnly, name: "title_format", owner: .Settings, arguments: .AtLeast(1) },
+    CommandRoute { table: .RuntimeOnly, name: "title_format", owner: .Tree, arguments: .AtLeast(1) },
     CommandRoute { table: .RuntimeOnly, name: "unmark", owner: .Tree, arguments: .Handler },
     CommandRoute { table: .RuntimeOnly, name: "urgent", owner: .Tree, arguments: .Exactly(1) },
 ]
@@ -140,8 +139,8 @@ pub fn CommandResult.failure(message: str) -> CommandResult {
 
 // ref: sway/commands.c:checkarg. Handler-owned schemas cover subcommands and
 // commands whose arity depends on context. No generic argc check for those.
-priv fn arity_error(route: CommandRoute, count: u64) -> Option<str> {
-    let limit: Option<(str, u64)> = match route.arguments {
+priv fn arity_error(name: str, arguments: CommandArguments, count: u64) -> Option<str> {
+    let limit: Option<(str, u64)> = match arguments {
         .Exactly(n) => if count != n { .Some(("", n)) } else { .None },
         .AtLeast(n) => if count < n { .Some(("at least ", n)) } else { .None },
         .AtMost(n) => if count > n { .Some(("at most ", n)) } else { .None },
@@ -150,7 +149,7 @@ priv fn arity_error(route: CommandRoute, count: u64) -> Option<str> {
     }
     let .Some((what, n)) = limit else { return .None }
     let suffix = if n == 1 { "" } else { "s" }
-    .Some("Invalid ${route.name} command (expected $what$n argument$suffix, got $count)")
+    .Some("Invalid $name command (expected $what$n argument$suffix, got $count)")
 }
 
 /// Resolve and validate a single command before invoking its owner. Callers
@@ -161,7 +160,7 @@ priv fn arity_error(route: CommandRoute, count: u64) -> Option<str> {
 /// only Sway's actual no-op commands can succeed without a callback.
 pub fn dispatch_registered(context: CommandContext, name: str, args: [str], invoke: |CommandRoute, [str]| -> Option<CommandResult>) -> CommandResult {
     let .Some(route) = command_route(context, name) else { return CommandResult.invalid("Unknown/invalid command '$name'") }
-    if arity_error(route, args.len()) is .Some(message) { return CommandResult.invalid(message) }
+    if arity_error(route.name, route.arguments, args.len()) is .Some(message) { return CommandResult.invalid(message) }
     if route.owner == .Noop { return CommandResult.ok() }
     if invoke(route, args) is .Some(result) { return result }
     CommandResult.failure("Command '${route.name}' is not implemented")
@@ -186,7 +185,7 @@ test "command_census" {
     let total = 0u64
     for (table, names) in [(CommandTable.Shared, CENSUS_SHARED), (CommandTable.ConfigOnly, CENSUS_CONFIGONLY), (CommandTable.RuntimeOnly, CENSUS_RUNTIMEONLY)] {
         for name in raw_words(names) {
-            assert command_in_table(table, name).is_some()
+            assert command_in_table(table, name) is .Some(r) && (r.owner == .Tree) == (TreeVerb.parse(name) is .Some(_))
             total = total + 1
         }
     }
