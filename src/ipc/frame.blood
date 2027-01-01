@@ -1,0 +1,86 @@
+// The i3-ipc wire format: "i3-ipc", a u32 body length, a u32 type, then the body. Sway copies
+// both integers in native byte order, which is little-endian on every target we support.
+namespace bloodward.ipc
+
+pub const HEADER_LEN: u64 = 14
+/// The largest body we hold in memory. Sway has no limit.
+pub const MAX_BODY: u64 = 4_194_304
+
+// ref: sway/ipc-server.c:ipc_send_reply
+pub fn encode(mut out: std.bytes.Bytes, kind: u32, body: [u8]) {
+    out.push_bytes(b"i3-ipc")
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(kind)
+    out.push_bytes(body)
+}
+
+pub enum Step {
+    /// Nothing complete is buffered.
+    More
+    Frame { kind: u32, body: Vec<u8> }
+    /// The stream is unusable from here on. Every later step answers `Close` too.
+    Close
+}
+
+/// Splits one client's byte stream into frames. Append received bytes to `buf`, then call
+/// `next` until it answers `More` or `Close`.
+pub struct Decoder {
+    pub buf: std.bytes.Bytes
+    priv at: u64
+    /// What is left of an oversized body, which is dropped as it arrives.
+    priv discard: u64
+    priv closed: bool
+}
+pub fn Decoder.new() -> Decoder { Decoder { buf: std.bytes.Bytes.new(), at: 0, discard: 0, closed: false } }
+
+priv fn Decoder.more(mut d: Decoder) -> Step {
+    d.buf.consume(d.at)
+    d.at = 0
+    .More
+}
+priv fn Decoder.close(mut d: Decoder) -> Step {
+    d.closed = true
+    d.buf.clear()
+    d.at = 0
+    .Close
+}
+
+/// ref: sway/ipc-server.c:ipc_client_handle_readable
+pub fn Decoder.next(mut d: Decoder) -> Step {
+    if d.closed { return .Close }
+    let have = d.buf.len() - d.at
+    if d.discard == 0 {
+        if have < HEADER_LEN { return d.more() }
+        let r = std.bytes.Reader.new(d.buf.view_range(d.at, d.at + HEADER_LEN))
+        let good = r.take(6) is .Some(magic) && std.bytes.cmp(magic, b"i3-ipc") == .Equal
+        let (size, kind) = (r.u32_le() ?? 0, r.u32_le() ?? 0)
+        if !good { return d.close() }
+        let len = size.to_u64()
+        if len <= MAX_BODY {
+            if have - HEADER_LEN < len { return d.more() }
+            let start = d.at + HEADER_LEN
+            d.at = start + len
+            return .Frame { kind, body: d.buf.view_range(start, d.at).to_vec() }
+        }
+        d.at = d.at + HEADER_LEN
+        d.discard = len
+        have = have - HEADER_LEN
+    }
+    let n = std.num.min(have, d.discard)
+    d.at = d.at + n
+    d.discard = d.discard - n
+    if d.discard == 0 { d.close() } else { d.more() }
+}
+
+test "oversized body is counted down, then the stream closes" {
+    let d = Decoder.new()
+    d.buf.push_bytes(b"i3-ipc")
+    d.buf.push_u32_le(MAX_BODY.to_u32() + 1)
+    d.buf.push_u32_le(0)
+    for _ in 0..64 {
+        d.buf.resize(d.buf.len() + 65536, 0x20)
+        assert d.next() is .More && d.buf.is_empty()
+    }
+    d.buf.push_byte(0x20)
+    assert d.next() is .Close
+}

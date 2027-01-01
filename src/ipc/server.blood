@@ -1,0 +1,271 @@
+// The SWAYSOCK listener and its clients. Nothing here blocks: input is taken in bounded turns
+// and output waits in a per-client queue until the socket accepts it.
+namespace bloodward.ipc
+
+/// What one client may send, in bytes and in frames, before the others get their turn.
+priv const READ_BUDGET: u64 = 65_536
+priv const FRAME_BUDGET: u64 = 32
+/// A client with more than this unread is disconnected.
+/// ref: sway/ipc-server.c:ipc_send_reply
+priv const MAX_QUEUED: u64 = 4_000_000
+
+priv const EVENT: u32 = 0x8000_0000
+priv const SHUTDOWN: u32 = 6
+priv const TICK: u32 = 7
+
+/// ref: include/ipc.h, sway/ipc-server.c:ipc_client_handle_command
+priv fn event_number(name: str) -> Option<u32> {
+    match name {
+        "workspace" => .Some(0), "output" => .Some(1), "mode" => .Some(2), "window" => .Some(3)
+        "barconfig_update" => .Some(4), "binding" => .Some(5), "shutdown" => .Some(SHUTDOWN), "tick" => .Some(TICK)
+        "bar_state_update" => .Some(20), "input" => .Some(21)
+        _ => .None
+    }
+}
+
+priv linear struct Client {
+    fd: std.os.Fd
+    rx: Decoder
+    tx: std.bytes.Bytes
+    /// Subscribed events, one bit per event number.
+    events: u32 = 0
+    /// The socket has something to read, or reported an error that reading will explain.
+    ready: bool = false
+    /// The frame budget ran out with input left over.
+    more: bool = false
+    /// Nothing else will be read. The client goes once its queue is empty.
+    eof: bool = false
+    /// Nothing else can be sent. Commands already sent to us still run.
+    mute: bool = false
+    /// What the poller watches for.
+    watch: std.sys.Interest
+}
+
+priv fn Client.push(mut c: Client, kind: u32, body: [u8]) {
+    if c.mute { return }
+    encode(mut c.tx, kind, body)
+    if c.tx.len() > MAX_QUEUED { c.hang_up() }
+}
+priv fn Client.hang_up(mut c: Client) {
+    c.eof = true
+    c.mute = true
+    c.more = false
+    c.tx.clear()
+}
+priv fn Client.receive(mut c: Client) needs { std.sys.Net } {
+    try {
+        if std.sys.Net.recv_upto(c.fd, mut c.rx.buf, READ_BUDGET)? == 0 { c.eof = true }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind != .WouldBlock && !kind.is_interrupted() { c.hang_up() },
+    }
+}
+priv fn Client.flush(mut c: Client) needs { std.sys.Net } {
+    let sent: u64 = 0
+    try {
+        while sent < c.tx.len() { sent = sent + std.sys.Net.send_from(c.fd, c.tx, sent)? }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind != .WouldBlock && !kind.is_interrupted() { c.mute = true },
+    }
+    if c.mute { c.tx.clear() } else { c.tx.consume(sent) }
+}
+
+pub linear struct Server {
+    priv listener: std.os.Fd
+    pub path: str
+    /// The socket we made, so that we never unlink one that replaced it. It may also be gone.
+    priv made: std.sys.Stat
+    /// The key doubles as the poll token. A key is never reused, so a stale event finds no one.
+    priv clients: std.SlotMap<Client>
+    /// Whether the listener is in the poller. It leaves while the process is out of fds.
+    priv listening: bool = false
+    priv said_goodbye: bool = false
+}
+
+/// A socket, in the file type bits of `st_mode`.
+priv const S_IFSOCK: u16 = 0o14
+/// The requested path if nothing is there yet, else one named after this process.
+/// ref: sway/ipc-server.c:ipc_init, ipc_user_sockaddr
+priv fn choose_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    if std.sys.Env.var("SWAYSOCK") is .Some(asked) && !asked.is_empty() && !std.sys.Fs.exists(asked)? { return asked }
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    let path = "$dir/sway-ipc.${std.os.current_euid() ?? 0}.${std.sys.Process.pid()}.sock"
+    let .Ok(st) = try std.sys.Fs.lstat(path) else { return path }
+    // A crashed process may have left its socket under our name. Anything else is not ours to
+    // remove, and a socket that answers is in use: the bind then fails.
+    if st.mode >> 12 == S_IFSOCK {
+        let answered = try { std.sys.Net.close(std.sys.Unix.connect(path)?)?; true } catch { std.sys.IoError { .. } => false }
+        if !answered { std.sys.Fs.remove(path)? }
+    }
+    path
+}
+
+pub fn Server.open() -> Server needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let path = choose_path()?
+    let listener = std.sys.Unix.listen_with_mode(path, 128, 0o600)?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let made = std.sys.Fs.lstat(path)?
+    Server { listener: move listener, path, made, clients: std.SlotMap.new<Client>() }
+}
+
+/// Says goodbye, offers each client its queue once more, then removes the socket.
+pub fn Server.close(move sv: Server) needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    sv.say_goodbye()
+    for k in sv.clients.keys_view().to_vec() {
+        sv.with(k) { mut c => c.flush() }
+        if sv.clients.remove(k) is .Some(c) { drop_client(move c) }
+    }
+    let Server { listener, path, made, clients, .. } = move sv
+    Vec.drain_with(std.SlotMap.into_values(move clients)) { move c => drop_client(move c) }
+    std.sys.Net.close_quiet(move listener)
+    if (try std.sys.Fs.lstat(path)) is .Ok(now) && now.file_id() == made.file_id() { std.sys.Fs.remove(path)? }
+}
+priv fn drop_client(move c: Client) needs { std.sys.Net } {
+    let Client { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn Server.with(mut sv: Server, k: std.SlotMap.Key<Client>, f: |mut Client| -> ()) -> bool {
+    try { sv.clients.update(k, f)?; true } catch { std.NotFound {} => false }
+}
+
+/// Queues an event for everyone subscribed to it.
+/// ref: sway/ipc-server.c:ipc_send_event
+priv fn Server.broadcast(mut sv: Server, number: u32, body: [u8]) {
+    for k in sv.clients.keys_view().to_vec() {
+        sv.with(k) { mut c => if c.events & 1 << number != 0 { c.push(EVENT | number, body) } }
+    }
+}
+/// ref: sway/ipc-server.c:ipc_event_shutdown
+priv fn Server.say_goodbye(mut sv: Server) {
+    if sv.said_goodbye { return }
+    sv.said_goodbye = true
+    sv.broadcast(SHUTDOWN, r#"{"change": "exit"}"#)
+}
+
+/// Handles one batch of poll events. Answers whether input is left over, in which case the
+/// caller must come back without waiting. `token` is the listener's.
+pub fn Server.turn(mut sv: Server, mut s: bloodward.command.Session, mut p: std.sys.Poller, token: u64, ready: [std.sys.PollEvent]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if !sv.listening {
+        std.sys.Poll.register_fd(mut p, sv.listener.borrow(), .{ raw: token }, std.sys.Interest.of(.Readable))?
+        sv.listening = true
+    }
+    for ev in ready {
+        if ev.token.raw == token { sv.accept(mut p)? }
+        else if std.SlotMap.Key.from_raw<Client>(ev.token.raw) is .Some(k) { sv.with(k) { mut c => c.ready = true } }
+    }
+    let keys = sv.clients.keys_view().to_vec()
+    for k in keys { sv.take_input(mut s, k) }
+    // Only now: a request from one client can queue events for the others.
+    let more = false
+    for k in keys { more = sv.settle(mut p, k)? || more }
+    more
+}
+
+priv fn Server.accept(mut sv: Server, mut p: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd = try { std.sys.Net.accept_nonblocking(sv.listener)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .WouldBlock { return }
+            // Out of fds, most likely. Polling the listener now would spin, so it sits out
+            // until something else wakes the loop.
+            std.sys.Stdio.eprintln("bloodward: cannot accept an IPC client: ${kind.message()}")
+            std.sys.Poll.deregister(mut p, sv.listener.borrow().raw_fd())?
+            sv.listening = false
+            return
+        }
+    }
+    let raw = fd.borrow().raw_fd()
+    let k = sv.clients.insert(Client { fd: move fd, rx: Decoder.new(), tx: std.bytes.Bytes.new(), watch: std.sys.Interest.of(.Readable) })
+    std.sys.Poll.register(mut p, raw, .{ raw: k.raw() }, std.sys.Interest.of(.Readable))?
+}
+
+/// Reads once, then handles up to a budget of frames in order.
+priv fn Server.take_input(mut sv: Server, mut s: bloodward.command.Session, k: std.SlotMap.Key<Client>) needs { std.sys.Net, std.sys.Process } {
+    sv.with(k) { mut c =>
+        if c.ready && !c.more && !c.eof { c.receive() }
+        c.ready = false
+        c.more = false
+    }
+    for n in 0..FRAME_BUDGET {
+        if !s.running { return }
+        let step = Step.More
+        sv.with(k) { mut c => step = c.rx.next() }
+        match move step {
+            .More => return,
+            .Close => { sv.with(k) { mut c => c.eof = true }; return },
+            .Frame { kind, body } => sv.handle(mut s, k, kind, body),
+        }
+        if n + 1 == FRAME_BUDGET { sv.with(k) { mut c => c.more = true } }
+    }
+}
+
+/// Sends what fits, then closes the client or updates what the poller watches for.
+priv fn Server.settle(mut sv: Server, mut p: std.sys.Poller, k: std.SlotMap.Key<Client>) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let (raw, more, finished, changed, watch) = (-1i32, false, false, false, std.sys.Interest.of(.Readable))
+    sv.with(k) { mut c =>
+        c.flush()
+        raw = c.fd.borrow().raw_fd()
+        more = c.more
+        finished = c.eof && !c.more && c.tx.is_empty()
+        // After EOF the socket is always readable, which would wake us for nothing.
+        if !c.tx.is_empty() { watch = if c.eof { std.sys.Interest.of(.Writable) } else { watch.with(.Writable) } }
+        changed = watch != c.watch
+        c.watch = watch
+    }
+    if finished {
+        std.sys.Poll.deregister(mut p, raw)?
+        if sv.clients.remove(k) is .Some(c) { drop_client(move c) }
+    } else if changed {
+        std.sys.Poll.modify(mut p, raw, .{ raw: k.raw() }, watch)?
+    }
+    more
+}
+
+/// ref: sway/ipc-server.c:ipc_client_handle_command
+priv fn Server.handle(mut sv: Server, mut s: bloodward.command.Session, k: std.SlotMap.Key<Client>, kind: u32, body: [u8]) needs { std.sys.Process } {
+    // Sway reads a payload as a C string.
+    let text = body[0..std.bytes.find_byte(body, 0, body.len(), 0)]
+    let reply: Option<str> = match kind {
+        RUN_COMMAND => .Some(if std.bytes.is_valid_utf8(text) { s.run(std.text.from_utf8_lossy(text)) } else { INVALID_UTF8 }),
+        SUBSCRIBE => { sv.subscribe(k, text); .None },
+        SEND_TICK => { sv.broadcast(TICK, std.json.encode(Tick { first: false, payload: std.text.from_utf8_lossy(text) })); .Some(SUCCESS) },
+        _ => query(s, kind, std.text.from_utf8_lossy(text)),
+    }
+    if !s.running { sv.say_goodbye() }
+    if reply is .Some(json) { let _ = sv.with(k) { mut c => c.push(kind, json) } }
+}
+
+@derive(std.Json) priv struct Tick { first: bool, payload: str }
+priv const SUCCESS: str = r#"{"success": true}"#
+priv const FAILURE: str = r#"{"success": false}"#
+/// Sway echoes the raw bytes, which makes its reply invalid JSON.
+priv const INVALID_UTF8: str = r#"[{"success":false,"parse_error":true,"error":"Command is not valid UTF-8"}]"#
+
+/// Names before an unknown one still count, and nothing ever unsubscribes.
+priv fn Server.subscribe(mut sv: Server, k: std.SlotMap.Key<Client>, text: [u8]) {
+    let (mask, good) = parse_events(text)
+    let _ = sv.with(k) { mut c =>
+        c.events = c.events | mask
+        c.push(SUBSCRIBE, if good { SUCCESS } else { FAILURE })
+        if good && mask & 1 << TICK != 0 { c.push(EVENT | TICK, r#"{"first": true, "payload": ""}"#) }
+    }
+}
+priv fn parse_events(text: [u8]) -> (u32, bool) {
+    let request = std.json.Value.parse_bytes(text) ?? .Null
+    if !request.is_array() { return (0, false) }
+    let mask: u32 = 0
+    for i in 0..request.len() {
+        if request.at_view(i) is .Some(v) && v.as_str() is .Some(name) && event_number(name) is .Some(number) { mask = mask | 1 << number }
+        else { return (mask, false) }
+    }
+    (mask, true)
+}
+
+test "subscribe keeps the names before a bad one" {
+    assert parse_events(r#"["workspace", "tick"]"#) == (0x81, true)
+    assert parse_events(r#"["input","bar_state_update"]"#) == (0x30_0000, true)
+    assert parse_events(r#"["mode", "nope", "window"]"#) == (4, false)
+    assert parse_events(r#"["mode", 3]"#) == (4, false)
+    assert parse_events("[]") == (0, true)
+    assert parse_events("{}") == (0, false) && parse_events("{") == (0, false) && parse_events("") == (0, false)
+}

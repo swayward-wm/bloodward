@@ -1,0 +1,66 @@
+// Fuzzes the i3-ipc framer (Spec 04 §5): however the stream is cut, the same frames come out.
+namespace bloodward.verify_tests
+
+priv struct Sent { kind: u32, body: Vec<u8> }
+
+priv fn noise(mut t: std.Tape, max: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..t.pick(max + 1) { out.push(t.pick(256).to_u8()) }
+    out
+}
+/// Feeds `wire` in tape-chosen cuts, checks every frame against `want`, and answers whether
+/// the decoder closed the stream.
+priv fn replay(mut t: std.Tape, wire: [u8], want: Vec<Sent>) -> bool {
+    let d = bloodward.ipc.Decoder.new()
+    let (at, seen, closed) = (0u64, 0u64, false)
+    while at < wire.len() && !closed {
+        let n = std.num.min(wire.len() - at, 1 + t.pick(if t.pick(4) == 0 { 300 } else { 9 }))
+        d.buf.push_bytes(wire[at..at + n])
+        at = at + n
+        while true {
+            match d.next() {
+                .More => break,
+                .Close => { closed = true; break },
+                .Frame { kind, body } => {
+                    assert seen < want.len() && kind == want[seen].kind && body == want[seen].body
+                    seen = seen + 1
+                },
+            }
+        }
+        assert d.buf.len() < bloodward.ipc.HEADER_LEN + 64 // never holds on to handled bytes
+    }
+    assert seen == want.len()
+    if closed { d.buf.push_bytes(wire); assert d.next() is .Close }
+    closed
+}
+
+test "ipc_frame survives any split and any tail" (seed: u64, mut t: std.Tape) {
+    let (wire, want) = (std.bytes.Bytes.new(), Vec.new<Sent>())
+    for _ in 0..t.pick(6) {
+        let sent = Sent { kind: if t.pick(3) == 0 { 0x8000_0007 } else { t.pick(102).to_u32() }, body: noise(mut t, 40) }
+        bloodward.ipc.encode(mut wire, sent.kind, sent.body)
+        want.push(move sent)
+    }
+    let tail = t.pick(4)
+    if tail == 1 { // an incomplete frame stays silent
+        let cut = std.bytes.Bytes.new()
+        bloodward.ipc.encode(mut cut, 0, b"nop")
+        wire.push_bytes(cut.view_range(0, t.pick(cut.len())))
+    } else if tail == 2 { // bad magic closes; nothing after it is read as a frame
+        wire.push_bytes(b"bad-ip")
+        wire.push_bytes(noise(mut t, 30))
+        bloodward.ipc.encode(mut wire, 7, b"12345678")
+    } else if tail == 3 { // an oversized body is dropped, not stored, and never answered
+        wire.push_bytes(b"i3-ipc")
+        wire.push_u32_le((bloodward.ipc.MAX_BODY + 1 + t.pick(1000)).to_u32())
+        wire.push_u32_le(0)
+        bloodward.ipc.encode(mut wire, 7, noise(mut t, 40))
+    }
+    assert replay(mut t, wire, want) == (tail == 2)
+}
+
+test "ipc_frame header matches Sway's bytes" {
+    let out = std.bytes.Bytes.new()
+    bloodward.ipc.encode(mut out, 2, b"{}") // oracle/sway-ipc/fuzz/wire-fuzz.json:subscribe-wrong-json
+    assert out.into_vec() == [0x69, 0x33, 0x2d, 0x69, 0x70, 0x63, 2, 0, 0, 0, 2, 0, 0, 0, 0x7b, 0x7d]
+}

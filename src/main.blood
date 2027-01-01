@@ -2,8 +2,10 @@ namespace bloodward
 
 const FD_WAYLAND: u64 = 1
 const FD_SIGNAL: u64 = 2
+const FD_IPC: u64 = 3
 const SLOT_FRAME: u64 = 0
 const FRAME_NS: u64 = 16_000_000
+const SA_NOCLDWAIT: i32 = 2
 
 /// Handles queued events, and whatever handling and flushing them queues, until none are
 /// left. The poller must never wait with events queued: a flush that hits a dead socket
@@ -23,7 +25,7 @@ priv fn drain(q: u64, mut s: wayland.State, move spare: ffi.Batch) -> ffi.Batch 
     batch
 }
 
-priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayland.State) needs { wl.Shim, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
+priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayland.State, mut ipc_server: ipc.Server, mut session: command.Session) needs { wl.Shim, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poller)?
     std.sys.Poll.register(mut poller, wayland_fd, .{ raw: FD_WAYLAND }, std.sys.Interest.of(.Readable))?
@@ -33,22 +35,35 @@ priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayl
     let timers = std.sys.TimerHeap.new()
     let ready: Vec<std.sys.PollEvent> = []
     let batch = ffi.Batch.new()
-    let running = true
-    while running {
+    let more = ipc_server.turn(mut session, mut poller, FD_IPC, ready)?
+    while session.running {
         batch = drain(q, mut s, move batch)
         if timers.due_of(SLOT_FRAME) is .None && wayland.compositor.wants_frame(s) {
             timers.set(SLOT_FRAME, .Some(std.sys.Clock.now() + FRAME_NS))
         }
-        let _ = std.sys.Poll.wait_timers(mut poller, mut timers, mut ready, .None)?
+        let _ = std.sys.Poll.wait_timers(mut poller, mut timers, mut ready, if more { .Some(0) } else { .None })?
         for ev in ready {
             if ev.token.raw == FD_WAYLAND { let _ = wl.Shim.dispatch() }
-            if ev.token.raw == FD_SIGNAL { running = false }
+            if ev.token.raw == FD_SIGNAL { session.running = false }
         }
         if timers.take_fired(SLOT_FRAME) { wayland.compositor.tick(mut s, (std.sys.Clock.now() / 1_000_000 & 0xffff_ffff).to_u32()) }
+        more = ipc_server.turn(mut session, mut poller, FD_IPC, ready)?
     }
 }
 
-priv fn boot(listen: bool) -> u8 needs { wl.Shim, wayland.xkb.Xkb, std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
+/// Has the kernel reap `exec` children the moment they exit, so they never wake the loop.
+/// Sway ignores SIGCHLD for this, but children inherit that; `exec` clears this flag.
+/// Undone on the way out: LeakSanitizer waits for a child of its own at exit.
+/// ref: sway/main.c:init_signals
+priv fn auto_reap(on: bool) needs { std.sys.ProcSys, std.sys.Stdio } {
+    let act = std.os.LinuxSigaction { handler: std.os.SIG_DFL, mask: [0; 16], flags: if on { SA_NOCLDWAIT } else { 0 }, pad: 0, restorer: 0 }
+    let old = act
+    try { let _ = std.sys.ProcSys.linux_sigaction(std.os.SIGCHLD, .Some(act), mut old)? } catch {
+        e => std.sys.Stdio.eprintln("bloodward: cannot set SIGCHLD: $e"),
+    }
+}
+
+priv fn boot(listen: bool, config: Option<str>) -> u8 needs { wl.Shim, wayland.xkb.Xkb, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.ProcSys } fails { std.sys.IoError, std.Malformed, tree.TreeError } {
     // Opened first, so closed last: a signal at any point while the socket exists ends in bw_close.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
@@ -59,18 +74,46 @@ priv fn boot(listen: bool) -> u8 needs { wl.Shim, wayland.xkb.Xkb, std.os.Libc, 
     defer wl.Shim.close()
     let s = wayland.State.new(std.sys.Env.var("BLOODWARD_TRACE") is .Some(_))
     wayland.start(mut s, std.sys.Env.var("WLR_HEADLESS_OUTPUTS"))
+    let session = command.Session.open(config, s.outputs.list)?
     if !listen { return 0 }
+    auto_reap(true)
+    defer auto_reap(false)
     let n = wl.Shim.socket()
     if n < 0 { std.sys.Stdio.eprintln("bloodward: no free wayland-1..32 in XDG_RUNTIME_DIR"); return 1 }
     std.sys.Stdio.eprintln("bloodward: WAYLAND_DISPLAY=wayland-$n")
-    run(q, fd, signals, mut s)?
+    let ipc_server = ipc.Server.open()?
+    defer ipc.Server.close(move ipc_server)?
+    std.sys.Stdio.eprintln("bloodward: SWAYSOCK=${ipc_server.path}")
+    session.display = "wayland-$n"
+    session.ipc_path = ipc_server.path.clone()
+    run(q, fd, signals, mut s, mut ipc_server, mut session)?
     0
 }
 
+/// Answers the options that print something and quit, or starts the compositor.
+priv fn start(args: command.Args) -> u8 needs { wl.Shim, wayland.xkb.Xkb, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.ProcSys } fails { std.sys.IoError, std.Malformed, tree.TreeError } {
+    if args.version { std.sys.Stdio.write_out("bloodward version ${command.VERSION}\n")?; return 0 }
+    if args.get_socketpath {
+        // ref: sway/main.c:main
+        let .Some(path) = std.sys.Env.var("SWAYSOCK") else { std.sys.Stdio.eprintln("bloodward: SWAYSOCK is not set"); return 1 }
+        std.sys.Stdio.write_out("$path\n")?
+        return 0
+    }
+    boot(true, args.config)?
+}
+
 pub fn main() -> u8 {
-    provide { wl.Shim, wayland.xkb.Xkb, std.os.Libc, std.sys.Host } {
-        try { boot(true)? } catch { e => { std.sys.Stdio.eprintln("bloodward: $e"); 1 } }
+    provide { wl.Shim, wayland.xkb.Xkb, std.os.Libc, std.sys.Host, std.sys.ProcSys } {
+        try { start(cli.parse<command.Args>(std.os.args())?)? } catch {
+            cli.Usage { message, code, .. } => {
+                if code != 0 { std.sys.Stdio.eprintln(message); return code }
+                if (try std.sys.Stdio.write_out("$message\n")).is_ok() { 0 } else { 1 }
+            },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("bloodward: ${kind.message()}: $path"); 1 },
+            std.Malformed { at } => { std.sys.Stdio.eprintln("bloodward: config is not valid UTF-8 at byte $at"); 1 },
+            _ => { std.sys.Stdio.eprintln("bloodward: cannot build the initial tree"); 1 },
+        }
     }
 }
 
-test "bootstrap" { provide { wl.Shim, wayland.xkb.Xkb, std.os.Libc, std.sys.Host } { assert boot(false)? == 0 } }
+test "bootstrap" { provide { wl.Shim, wayland.xkb.Xkb, std.os.Libc, std.sys.Host, std.sys.ProcSys } { assert boot(false, .None)? == 0 } }

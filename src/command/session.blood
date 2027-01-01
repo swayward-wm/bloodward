@@ -1,0 +1,225 @@
+// What the session is: the command line, the container tree, config facts that IPC reports,
+// and the commands that can run so far.
+namespace bloodward.command
+
+pub const VERSION: str = "0.1.0"
+
+/// A Sway-compatible Wayland compositor.
+@derive(cli.Command)
+@cli.Command(name: "bloodward")
+pub struct Args {
+    /// Specify a config file.
+    @cli.Command(short: "c", value_name: "config") pub config: Option<str>
+    /// Show the version number and quit.
+    @cli.Command(short: "v") pub version: bool
+    /// Print the IPC socket path from SWAYSOCK, then quit.
+    pub get_socketpath: bool
+}
+
+pub struct Session {
+    pub tree: bloodward.tree.Tree
+    pub config_path: str
+    pub config_text: str
+    /// Binding modes in creation order, `default` first.
+    pub modes: Vec<str> = ["default"]
+    pub mode: str = "default"
+    /// Title bar height: font height plus twice the padding. Until Pango measures the font,
+    /// this is Sway's padding around a 17 px font.
+    /// ref: sway/tree/container.c:container_titlebar_height
+    pub titlebar_height: i32 = 25
+    /// Cleared by `exit`; the event loop then ends.
+    pub running: bool = true
+    /// Where children find us.
+    pub ipc_path: str = ""
+    pub display: str = ""
+}
+
+/// Reads the config text and gives each output its first workspace.
+pub fn Session.open(config: Option<str>, outputs: Vec<bloodward.wayland.output.Output>) -> Session needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, bloodward.tree.TreeError } {
+    let text = if config is .Some(path) { std.sys.Fs.read_text(path)? } else { "" }
+    Session { tree: seed_tree(outputs)?, config_path: config.clone() ?? "", config_text: text }
+}
+
+/// Lays the outputs out left to right in the order they were announced. Each gets the next
+/// free workspace number, and the first one gets the focus.
+/// ref: sway/tree/output.c:output_enable, output_get_default_layout
+priv fn seed_tree(outputs: Vec<bloodward.wayland.output.Output>) -> bloodward.tree.Tree fails { bloodward.tree.TreeError } {
+    let t = bloodward.tree.Tree.new()
+    for o in outputs {
+        let rect = bloodward.tree.Rect { x: t.rect.width, y: 0, width: o.width / o.scale, height: o.height / o.scale }
+        let out = t.add_output(o.name, rect, true)?
+        t.rect = .{ width: rect.x + rect.width, height: std.num.max(t.rect.height, rect.height) }
+        let ws = t.create_workspace(out, "${t.outputs.len()}")?
+        t.workspaces_map.update(ws) { mut w =>
+            w.layout = if rect.height > rect.width { .Vert } else { .Horiz }
+            w.prev_split_layout = .None
+        } catch { std.NotFound {} => fail bloodward.tree.TreeError.NotFound {} }
+        if t.outputs.len() == 1 { t.seat_set_focus(t.default_seat, .Workspace(ws))? }
+    }
+    t
+}
+
+/// Lets go of a child. It outlives us, as under Sway, and the kernel reaps it (`auto_reap` in main).
+priv fn release(move c: std.sys.IoChild) needs { std.sys.Process } {
+    match move std.sys.IoChild.detach(move c) {
+        .Ok(_) => (),
+        .Err(e) => { let std.sys.IoDetachError { child, .. } = move e; std.sys.IoChild.abort(move child) }, // Windows only
+    }
+}
+
+// ---- commands
+
+@derive(std.Json) priv struct Outcome { success: bool, @std.Json(omit_empty) parse_error: Option<bool>, @std.Json(omit_empty) error: Option<str> }
+priv fn done() -> Outcome { Outcome { success: true, parse_error: .None, error: .None } }
+priv fn invalid(why: str) -> Outcome { Outcome { success: false, parse_error: .Some(true), error: .Some(why.clone()) } }
+
+/// Runs a command list and answers its results as RUN_COMMAND reports them. An invalid
+/// command ends the list; what ran before it stands.
+/// ref: sway/commands.c:execute_command, cmd_results_to_json
+pub fn Session.run(mut s: Session, text: str) -> str needs { std.sys.Process } {
+    let (results, at) = (Vec.new<Outcome>(), 0u64)
+    while at < text.len() {
+        let end = command_end(text, at)
+        let cmd = text[at..end].trim()
+        at = end + 1
+        if cmd.is_empty() { continue }
+        let r = s.dispatch(cmd)
+        let stop = r.parse_error == .Some(true)
+        results.push(move r)
+        if stop { break }
+    }
+    std.json.encode(results)
+}
+
+/// Where the command starting at `at` ends: the next `;`, `,` or newline outside quotes.
+/// ref: common/stringop.c:argsep, sway/ipc-server.c:ipc_client_handle_command
+priv fn command_end(text: str, at: u64) -> u64 {
+    let (i, quote, escaped) = (at, 0u8, false)
+    while i < text.len() {
+        let b = text.byte(i)
+        if escaped { escaped = false }
+        else if b == '\\' { escaped = true }
+        else if quote != 0 { if b == quote { quote = 0 } }
+        else if b == '"' || b == '\'' { quote = b }
+        else if b == ';' || b == ',' || b == '\n' { break }
+        i = i + 1
+    }
+    i
+}
+
+/// Where the word starting at `at` ends: the next space outside quotes and brackets.
+/// ref: common/stringop.c:split_args
+priv fn word_end(text: str, at: u64) -> u64 {
+    let (i, quote, bracket, escaped) = (at, 0u8, false, false)
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '\\' { escaped = !escaped }
+        else if escaped { escaped = false }
+        else if quote != 0 { if b == quote { quote = 0 } }
+        else if b == '"' || b == '\'' { quote = b }
+        else if b == '[' { bracket = true }
+        else if b == ']' { bracket = false }
+        else if !bracket && std.bytes.is_space(b) { break }
+        i = i + 1
+    }
+    i
+}
+priv fn count_words(text: str) -> u64 {
+    let (n, i) = (0u64, 0u64)
+    while i < text.len() {
+        if std.bytes.is_space(text.byte(i)) { i = i + 1 } else { n = n + 1; i = word_end(text, i) }
+    }
+    n
+}
+
+/// The commands that exist before the registry (`p2-cmd-registry`) does.
+priv fn Session.dispatch(mut s: Session, cmd: str) -> Outcome needs { std.sys.Process } {
+    let n = word_end(cmd, 0)
+    let (name, tail) = (cmd[0..n].clone(), cmd[n..cmd.len()].trim())
+    let argc = count_words(tail)
+    // ref: sway/commands.c:handler_compare
+    match std.text.ascii_lower_str(name) {
+        "nop" => done(),
+        // ref: sway/commands/exit.c:cmd_exit
+        "exit" => if argc == 0 { s.running = false; done() } else { invalid("Invalid exit command (expected 0 arguments, got $argc)") },
+        "exec" | "exec_always" => s.exec(name, tail),
+        _ => if cmd.byte(0) == '[' { invalid("Criteria are not supported yet") } else { invalid("Unknown/invalid command '$name'") },
+    }
+}
+
+/// Starts `sh -c TAIL` in its own session, without waiting for it.
+/// ref: sway/commands/exec_always.c:cmd_exec_process
+priv fn Session.exec(mut s: Session, name: str, tail: str) -> Outcome needs { std.sys.Process } {
+    let n = word_end(tail, 0)
+    let flag = tail[0..n] == "--no-startup-id"
+    let line = if flag { tail[n..tail.len()].trim() } else { tail }
+    // Sway names whichever word came last.
+    if line.is_empty() { return invalid("Invalid ${if flag { "--no-startup-id" } else { name }} command (expected at least 1 argument, got 0)") }
+    // The outer shell only sets the session's variables, so the rest of the environment passes
+    // through untouched. DISPLAY would name some other session's X server.
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = [
+        "-c", r#"unset DISPLAY; export SWAYSOCK="$1" I3SOCK="$1" WAYLAND_DISPLAY="$2"; exec /bin/sh -c "$3""#, "sh"
+        s.ipc_path.clone(), s.display.clone(), unquote(line)
+    ]
+    try {
+        release(std.sys.spawn_io(cmd, .{ stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false, detached: true })?)
+        done()
+    } catch { e => Outcome { success: false, parse_error: .Some(false), error: .Some("$e") } }
+}
+
+/// Strips the outer quotes from a command line that is one quoted word. Escapes stay.
+/// ref: common/stringop.c:strip_quotes
+priv fn unquote(line: str) -> str {
+    let (q, i) = (line.byte(0), 1u64)
+    if q != '"' && q != '\'' { return line.clone() }
+    while i < line.len() && line.byte(i) != q { i = i + (if line.byte(i) == '\\' { 2 } else { 1 }) }
+    if i + 1 == line.len() { line[1..i].clone() } else { line.clone() }
+}
+
+test "command list splitting and results" {
+    provide { std.sys.Host } {
+        let s = Session.open(.None, [])?
+        let bad = r#"{"success":false,"parse_error":true,"error":"Unknown/invalid command 'zap'"}"#
+        assert s.run("") == "[]" && s.run(" ; ,\n") == "[]"
+        assert s.run("nop; nop 'a; b', zap 1; nop") == "[{\"success\":true},{\"success\":true},$bad]"
+        assert s.run("NOP") == r#"[{"success":true}]"# && s.run("Exit 'a b' [c d]").contains("(expected 0 arguments, got 2)")
+        assert s.run("exec --no-startup-id").contains("Invalid --no-startup-id command (expected at least 1 argument, got 0)")
+        assert s.run("EXEC").contains("Invalid EXEC command (expected at least 1 argument, got 0)")
+        assert s.running && s.run("exit\nnop").len() == 35 && !s.running
+    }
+    assert command_end(r#"exec "a;\"b,", c"#, 0) == 13 && command_end("nop", 0) == 3
+    assert unquote(r#""a \"b\"""#) == r#"a \"b\""# && unquote("'a' b'") == "'a' b'" && unquote("a") == "a"
+}
+
+/// Numbers from oracle/sway-ipc/fixtures/layout_inside_floating_group_stacked.tree.json.
+test "GET_TREE projects a floating stack as Sway does" {
+    provide { std.sys.Host } {
+        let s = Session.open(.None, [.{ number: 1, name: "HEADLESS-1", description: "", width: 1270, height: 1408, refresh_mhz: 0, scale: 1 }])?
+        s.titlebar_height = 27
+        let (ws, group) = (s.tree.workspaces_map.keys_view()[0], s.tree.create_group(.Stacked)?)
+        let geom = bloodward.tree.FRect { x: 317.0, y: 176.0, width: 635.0, height: 1056.0 }
+        s.tree.containers_map.update(group) { mut c => c.pending.geom = geom }?
+        s.tree.add_floating(ws, group)?
+        for name in ["one", "two"] {
+            let v = s.tree.create_view(1, name, name)?
+            s.tree.containers_map.update(v) { mut c =>
+                c.pending.geom = geom
+                c.pending.content = .{ x: 319.0, y: 230.0, width: 631.0, height: 1000.0 }
+            }?
+            s.tree.insert_child(group, v, 9)?
+            s.tree.mark_add(v, "m-$name")?
+            s.tree.seat_set_focus(s.tree.default_seat, .Container(v))?
+        }
+        let json = bloodward.ipc.query(s, bloodward.ipc.GET_TREE, "") ?? ""
+        for want in [
+            r#""type":"floating_con","orientation":"none","percent":0.375"#, r#""rect":{"x":317,"y":230,"width":635,"height":1002}"#
+            r#""deco_rect":{"x":0,"y":0,"width":635,"height":27},"window_rect":{"x":2,"y":0,"width":631,"height":1000}"#
+            r#""deco_rect":{"x":0,"y":27,"width":635,"height":27},"window_rect":{"x":2,"y":0,"width":631,"height":1000}"#
+            r#""app_id":"one","foreign_toplevel_identifier":null,"visible":false"#, r#""app_id":"two","foreign_toplevel_identifier":null,"visible":true"#
+            r#""layout":"splitv""#, r#""representation":"V[]""#
+        ] { assert json.contains(want) }
+        assert bloodward.ipc.query(s, bloodward.ipc.GET_MARKS, "") == .Some(r#"["m-one","m-two"]"#)
+        assert bloodward.ipc.query(s, 99, "") is .None
+    }
+}
