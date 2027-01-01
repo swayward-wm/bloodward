@@ -1,0 +1,61 @@
+namespace bloodward.verify_tests
+
+priv fn bad_criteria(input: str) -> str {
+    try { let _ = bloodward.command.parse_criteria(input)?; "accepted" }
+    catch { e => e.message.clone() }
+}
+
+test "criteria parse Sway spellings and diagnostics" {
+    let raw = r#"  [title="a\"b" app_id=term floating]"#
+    assert (bloodward.command.parse_criteria("$raw nop")?).raw == raw
+    for (input, expected) in [("nop", "No criteria"), ("[]", "Criteria is empty"),
+        ("[all", "No closing brace found in criteria"), ("[title=\"x]", "Quote mismatch in criteria"),
+        ("[focused]", "Token 'focused' is not recognized"), ("[pid]", "Token 'pid' requires a value"),
+        ("[con_id=4294967296]", "The value for 'con_id' should be '__focused__' or numeric"),
+        (r#"[title="["]"#, "Regex compilation for '[' failed: missing terminating ] for character class")] {
+        assert bad_criteria(input) == expected
+    }
+    assert bad_criteria(r#"[title="(a)\1"]"#) == "accepted"
+}
+
+@tag("tape")
+test "criteria tape selects traversal IDs and rejects or consumes malformed input" (seed: u64, mut t: std.Tape) {
+    let nodes = Vec.new<bloodward.command.CriteriaNode>()
+    let (search, focused, first, last) = (Vec.new<u64>(), Vec.new<u64>(), Vec.new<u64>(), Vec.new<u64>())
+    let focus_on = t.pick(2) == 0
+    for i in 0..(1 + t.pick(7)) {
+        let (id, kind, hidden, floating, urgent) = (100 - i, t.pick(4), t.pick(2) == 0, t.pick(2) == 0, t.pick(2) == 0)
+        let title: Option<str> = if kind == 0 { .Some("prefix a.b suffix") } else if kind == 1 { .Some("prefix axb suffix") } else { .None }
+        let view: Option<bloodward.command.CriteriaView> = if kind == 3 { .None } else { .Some(.{ title, urgent_at: if urgent { .Some(7) } else { .None } }) }
+        nodes.push(.{ id, view, workspace: if hidden { .None } else { .Some("1:web") }, floating })
+        if !floating && !hidden && kind == 0 { search.push(id) }
+        if kind != 3 && urgent {
+            if first.is_empty() { first.push(id) }
+            last.clear(); last.push(id)
+        }
+        if i == 0 && focus_on { focused.push(id) }
+    }
+    let focus: Option<u64> = if focus_on { .Some(100) } else { .None }
+    for (raw, expected) in [(r#"[title="a\.b" tiling workspace=web]"#, search.clone()), (r#"[workspace=web tiling title="a\.b"]"#, search),
+        ("[urgent=first]", first), ("[urgent=latest]", last)] {
+        let c = bloodward.command.parse_criteria("$raw; nop")?
+        assert c.raw == raw && c.select(nodes, focus) == expected
+    }
+    match try bloodward.command.parse_criteria("[con_id=__focused__]", focus) {
+        .Ok(c) => assert focus_on && c.select(nodes, .Some(99)) == focused,
+        .Err(e) => assert !focus_on && e.message == "Criteria is empty",
+    }
+    let bytes = Vec.new<u8>()
+    for _ in 0..t.pick(60) { bytes.push(t.pick(256).to_u8()) }
+    let junk = std.text.from_utf8_lossy(bytes.view_of())
+    let prefix = ["", "[", "[title=", r#"[title=""#, "[pid="][t.pick(5)]
+    let input = "$prefix$junk]"
+    match try bloodward.command.parse_criteria(input) {
+        .Ok(c) => {
+            assert input.starts_with(c.raw) && c.raw.ends_with("]")
+            let again = bloodward.command.parse_criteria(c.raw)?
+            assert c.select(nodes, focus) == again.select(nodes, focus)
+        },
+        .Err(e) => assert !e.message.is_empty(),
+    }
+}

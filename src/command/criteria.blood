@@ -1,0 +1,388 @@
+namespace bloodward.command
+
+@derive(Copy, Eq)
+priv enum Field {
+    All, AppId, Class, ConId, ConMark, Floating, Id, Instance, Pid, Shell, Tiling,
+    Title, Urgent, WindowRole, WindowType, Workspace, SandboxEngine, SandboxAppId, SandboxInstanceId, Tag,
+}
+priv enum Predicate { Flag, Number(u64), Focused, Pattern(regex.PcreMatcher), Type(str), Oldest, Latest }
+
+pub struct CriteriaError { pub message: str }
+pub struct Criteria {
+    /// Original spelling through the closing bracket. Its byte length is the offset
+    /// where the command tail starts; the spelling also identifies duplicate rules.
+    pub raw: str,
+    priv terms: Vec<(Field, Predicate)>,
+}
+
+priv fn criteria_byte(raw: str, at: u64) -> u8 { if at < raw.len() { raw.byte(at) } else { 0 } }
+priv fn criteria_spaces(raw: str, mut at: u64) { while criteria_byte(raw, at) == ' ' { at = at + 1 } }
+priv fn criteria_unescape(value: str) -> str {
+    let (out, start) = (std.text.Builder.new(), 0u64)
+    for i in 0..value.len() {
+        if value.byte(i) == '\\' && criteria_byte(value, i + 1) == '"' {
+            out.push_str(value[start..i]); start = i + 1
+        }
+    }
+    out.push_str(value[start..value.len()]); out.finish()
+}
+
+// ref: sway/criteria.c:criteria_parse. Only ASCII space separates tokens, only
+// double quotes protect spaces, and a quote after *any* backslash is protected.
+pub fn parse_criteria(raw: str, focused_con_id: Option<u64> = .None) -> Criteria fails { CriteriaError } {
+    let at = 0u64
+    criteria_spaces(raw, mut at)
+    if criteria_byte(raw, at) != '[' { fail CriteriaError { message: "No criteria" } }
+    at = at + 1
+    let terms = Vec.new<(Field, Predicate)>()
+    while criteria_byte(raw, at) != 0 && criteria_byte(raw, at) != ']' {
+        criteria_spaces(raw, mut at)
+        let start = at
+        while { let b = criteria_byte(raw, at); (b >= 'a' && b <= 'z') || b == '_' } { at = at + 1 }
+        let name = raw[start..at]
+        criteria_spaces(raw, mut at)
+        let value = Option<str>.None
+        if criteria_byte(raw, at) == '=' {
+            at = at + 1; criteria_spaces(raw, mut at)
+            let quoted = criteria_byte(raw, at) == '"'
+            if quoted { at = at + 1 }
+            let first = at
+            while criteria_byte(raw, at) != 0 {
+                let b = criteria_byte(raw, at)
+                if if quoted { b == '"' && raw.byte(at - 1) != '\\' } else { b == ' ' || b == ']' } { break }
+                at = at + 1
+            }
+            if quoted && criteria_byte(raw, at) == 0 { fail CriteriaError { message: "Quote mismatch in criteria" } }
+            value = .Some(criteria_unescape(raw[first..at]))
+            if quoted { at = at + 1 }
+        }
+        let field = criteria_field(name)?
+        let term = criteria_predicate(field, name, value, focused_con_id)?
+        // Sway validates every occurrence but the last occurrence owns the field.
+        for i in 0..terms.len() {
+            if terms[i].0 == field { let _ = terms.try_remove(i); break }
+        }
+        if term is .Some(p) { terms.push((field, move p)) }
+        criteria_spaces(raw, mut at)
+    }
+    if criteria_byte(raw, at) != ']' { fail CriteriaError { message: "No closing brace found in criteria" } }
+    if terms.is_empty() { fail CriteriaError { message: "Criteria is empty" } }
+    Criteria { raw: raw[0..at + 1].clone(), terms }
+}
+
+// Standalone 'focused' is not a token in the pin: __focused__ is a value.
+priv fn criteria_field(name: str) -> Field fails { CriteriaError } {
+    match name {
+        "all" => .All, "app_id" => .AppId, "class" => .Class, "con_id" => .ConId,
+        "con_mark" => .ConMark, "floating" => .Floating, "id" => .Id, "instance" => .Instance,
+        "pid" => .Pid, "shell" => .Shell, "tiling" => .Tiling, "title" => .Title, "urgent" => .Urgent,
+        "window_role" => .WindowRole, "window_type" => .WindowType, "workspace" => .Workspace,
+        "sandbox_engine" => .SandboxEngine, "sandbox_app_id" => .SandboxAppId,
+        "sandbox_instance_id" => .SandboxInstanceId, "tag" => .Tag,
+        _ => { fail CriteriaError { message: "Token '$name' is not recognized" } },
+    }
+}
+
+// Use checked decimal rather than C's strtoul plus narrowing conversion. Zero
+// clears the field as in Sway (including an explicitly empty value).
+priv fn criteria_number(value: str, limit: u64) -> Option<u64> {
+    let (at, n) = (0u64, 0u64)
+    if value.is_empty() { return .Some(0) }
+    while at < value.len() && std.bytes.is_space(value.byte(at)) { at = at + 1 }
+    if criteria_byte(value, at) == '+' { at = at + 1 }
+    if at == value.len() { return .None }
+    while at < value.len() {
+        let b = value.byte(at)
+        if b < '0' || b > '9' { return .None }
+        let digit = (b - '0').to_u64()
+        if n > (limit - digit) / 10 { return .None }
+        n = n * 10 + digit; at = at + 1
+    }
+    .Some(n)
+}
+
+// ref: sway/criteria.c:parse_token, parse_window_type, generate_regex
+priv fn criteria_predicate(field: Field, name: str, value: Option<str>, focused_con_id: Option<u64>) -> Option<Predicate> fails { CriteriaError } {
+    if field == .All || field == .Floating || field == .Tiling { return .Some(.Flag) }
+    let .Some(v) = value else { fail CriteriaError { message: "Token '$name' requires a value" } }
+    match field {
+        .ConId | .Id | .Pid => {
+            if field == .ConId && v == "__focused__" {
+                // Sway snapshots the container ID when parsing; zero unsets it.
+                return if focused_con_id is .Some(id) && id != 0 { .Some(.Number(id)) } else { .None }
+            }
+            let requirement = if field == .ConId { "'__focused__' or numeric" } else { "numeric" }
+            let .Some(n) = criteria_number(v, if field == .Pid { 2_147_483_647 } else { 4_294_967_295 }) else {
+                fail CriteriaError { message: "The value for '$name' should be $requirement" }
+            }
+            if n == 0 { .None } else { .Some(.Number(n)) }
+        },
+        .Urgent => match v {
+            "oldest" | "first" => .Some(.Oldest),
+            "latest" | "newest" | "last" | "recent" => .Some(.Latest),
+            _ => { fail CriteriaError { message: "The value for 'urgent' must be 'first', 'last', 'latest', 'newest', 'oldest' or 'recent'" } },
+        },
+        .WindowType => {
+            let kind = std.text.ascii_lower_str(v)
+            match kind {
+                "normal" | "dialog" | "utility" | "toolbar" | "splash" | "menu" | "dropdown_menu" |
+                "popup_menu" | "tooltip" | "notification" => .Some(.Type(kind)),
+                _ => .None, // Sway's unknown type is ATOM_LAST (unset).
+            }
+        },
+        _ => {
+            if v == "__focused__" { return .Some(.Focused) }
+            try { .Some(.Pattern(regex.compile_pcre(v)?)) }
+            catch { e => { let why = criteria_regex_reason(v, e.why); fail CriteriaError { message: "Regex compilation for '$v' failed: $why" } } }
+        },
+    }
+}
+
+// PCRE2-compatible wording where the refusal diagnoses the same syntax error.
+// pkg/regex's bounded PCRE-compatible engine is not libpcre2. Surface
+// unsupported syntax and compilation-budget refusals as parse errors.
+priv fn criteria_regex_reason(pattern: str, why: str) -> str {
+    match why {
+        "an unclosed character class" => "missing terminating ] for character class",
+        "an unmatched `)`" => "unmatched closing parenthesis",
+        "a group needs `)`" => "missing closing parenthesis",
+        "a repetition has nothing before it to repeat" => "quantifier does not follow a repeatable item",
+        "an unknown escape" => if pattern.ends_with("\\") { "\\ at end of pattern" } else { "unrecognized character follows \\" },
+        _ => why.clone(),
+    }
+}
+
+/// Missing X11 text properties are treated as empty for regex matching.
+pub struct CriteriaX11 {
+    pub id: u64 = 0, pub class: Option<str> = .None, pub instance: Option<str> = .None,
+    pub window_role: Option<str> = .None, pub window_types: Vec<str> = [],
+}
+pub struct CriteriaView {
+    pub title: Option<str> = .None, pub app_id: Option<str> = .None, pub shell: str = "xdg_shell",
+    pub pid: u64 = 0, pub x11: Option<CriteriaX11> = .None,
+    pub sandbox_engine: Option<str> = .None, pub sandbox_app_id: Option<str> = .None,
+    pub sandbox_instance_id: Option<str> = .None, pub tag: Option<str> = .None,
+    /// Monotonic timestamp in nanoseconds; absent means not urgent.
+    pub urgent_at: Option<u64> = .None,
+}
+pub struct CriteriaNode {
+    pub id: u64, pub view: Option<CriteriaView> = .None, pub marks: Vec<str> = [],
+    pub workspace: Option<str> = .None, pub floating: bool = false,
+}
+@derive(Copy)
+pub struct CriteriaUrgency { pub oldest: Option<u64> = .None, pub latest: Option<u64> = .None }
+
+priv fn matches_text(term: Predicate, value: Option<str>, focus: Option<str>, empty_on_absence: bool = false) -> bool {
+    if !empty_on_absence && value.is_none() { return false }
+    let text = value ?? ""
+    match term {
+        .Focused => focus is .Some(other) && text == other,
+        .Pattern(re) => re.is_match(text),
+        _ => false,
+    }
+}
+
+// ref: sway/criteria.c:criteria_matches_container, criteria_matches_view
+pub fn Criteria.matches_node(c: Criteria, n: CriteriaNode, focus: Option<CriteriaNode>, urgency: CriteriaUrgency) -> bool {
+    let has_view = n.view.is_some()
+    let admits_group = false
+    for (field, term) in c.terms {
+        match field {
+            .ConId => {
+                admits_group = true
+                if !(match term {
+                    .Number(id) => n.id == id,
+                    _ => false,
+                }) { return false }
+            },
+            .ConMark => {
+                admits_group = true
+                // Sway has no focused-mark comparison (it only searches a regex).
+                let .Pattern(re) = term else { return false }
+                let found = for mark in n.marks { if re.is_match(mark) { break true } } else { false }
+                if !found { return false }
+            },
+            _ => if has_view && !view_matches(field, term, n, focus, urgency) { return false },
+        }
+    }
+    // Sway admits groups by container selectors alone, ignoring view-only fields on them.
+    has_view || admits_group
+}
+
+priv fn view_matches(field: Field, term: Predicate, n: CriteriaNode, focus: Option<CriteriaNode>, urgency: CriteriaUrgency) -> bool {
+    let .Some(v) = n.view else { return false }
+    let fv: Option<CriteriaView> = if focus is .Some(f) { f.view } else { .None }
+    match field {
+        .All => true,
+        .Floating => n.floating,
+        .Tiling => !n.floating,
+        .Pid => term is .Number(pid) && pid == v.pid,
+        .Urgent => v.urgent_at.is_some() && (if term is .Oldest { urgency.oldest } else { urgency.latest }) == .Some(n.id),
+        .Title => matches_text(term, v.title, if fv is .Some(f) { f.title } else { .None }, true),
+        .AppId => matches_text(term, v.app_id, if fv is .Some(f) { f.app_id } else { .None }, true),
+        .Shell => matches_text(term, .Some(v.shell.clone()), if fv is .Some(f) { .Some(f.shell.clone()) } else { .None }),
+        .Workspace => matches_text(term, n.workspace, if fv.is_some() && focus is .Some(f) { f.workspace } else { .None }),
+        .SandboxEngine => matches_text(term, v.sandbox_engine, if fv is .Some(f) { f.sandbox_engine } else { .None }),
+        .SandboxAppId => matches_text(term, v.sandbox_app_id, if fv is .Some(f) { f.sandbox_app_id } else { .None }),
+        .SandboxInstanceId => matches_text(term, v.sandbox_instance_id, if fv is .Some(f) { f.sandbox_instance_id } else { .None }),
+        .Tag => matches_text(term, v.tag, if fv is .Some(f) { f.tag } else { .None }),
+        .Class | .Id | .Instance | .WindowRole | .WindowType => {
+            if v.x11.is_none() && !(term is .Pattern(_)) { return false }
+            let x = v.x11 ?? CriteriaX11 {}
+            let fx: Option<CriteriaX11> = if fv is .Some(f) { f.x11 } else { .None }
+            match field {
+                .Id => term is .Number(id) && id == x.id,
+                .WindowType => term is .Type(kind) && x.window_types.contains(kind),
+                .Class => matches_text(term, x.class, if fx is .Some(f) { f.class } else { .None }, true),
+                .Instance => matches_text(term, x.instance, if fx is .Some(f) { f.instance } else { .None }, true),
+                .WindowRole => matches_text(term, x.window_role, if fx is .Some(f) { f.window_role } else { .None }, true),
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Oldest/last in a stable sort; ties use the first and last traversed view.
+/// Compute over the whole snapshot, not only views matching the other terms.
+/// ref: sway/criteria.c:find_urgent_iterator, cmp_urgent
+pub fn criteria_urgency(nodes: [CriteriaNode]) -> CriteriaUrgency {
+    let (result, low, high) = (CriteriaUrgency {}, std.u64.MAX, 0u64)
+    for n in nodes {
+        if n.view is .Some(v) && v.urgent_at is .Some(stamp) {
+            if result.oldest.is_none() || stamp < low { result.oldest = .Some(n.id); low = stamp }
+            if stamp >= high { result.latest = .Some(n.id); high = stamp }
+        }
+    }
+    result
+}
+
+/// Select in traversal order, not by public ID or SlotMap storage order.
+pub fn Criteria.select(c: Criteria, nodes: [CriteriaNode], focused: Option<u64>) -> Vec<u64> {
+    let (focus, out) = (Option<CriteriaNode>.None, Vec.new<u64>())
+    for n in nodes { if focused == .Some(n.id) { focus = .Some(n.clone()); break } }
+    let urgency = criteria_urgency(nodes)
+    for n in nodes { if c.matches_node(n, focus, urgency) { out.push(n.id) } }
+    out
+}
+
+
+// ref: sway/tree/root.c:root_for_each_container, sway/tree/workspace.c:workspace_for_each_container
+priv fn criteria_order(t: bloodward.tree.Tree) -> Vec<std.SlotMap.Key<bloodward.tree.Container>> {
+    let (keys, stack) = (Vec.new<std.SlotMap.Key<bloodward.tree.Container>>(), Vec.new<std.SlotMap.Key<bloodward.tree.Container>>())
+    for output in t.outputs { criteria_output(t, output, mut keys, mut stack) }
+    for k in t.scratchpad {
+        if t.container_is_scratchpad_hidden(k) { criteria_branch(t, k, mut keys, mut stack) }
+    }
+    criteria_output(t, t.fallback_output, mut keys, mut stack)
+    keys
+}
+priv fn criteria_output(t: bloodward.tree.Tree, output: std.SlotMap.Key<bloodward.tree.Output>, mut keys: Vec<std.SlotMap.Key<bloodward.tree.Container>>, mut stack: Vec<std.SlotMap.Key<bloodward.tree.Container>>) {
+    let .Some(o) = t.outputs_map.get_view(output) else { return }
+    for ws in o.workspaces {
+        let .Some(w) = t.workspaces_map.get_view(ws) else { continue }
+        if w.destroying { continue }
+        for k in w.tiling { criteria_branch(t, k, mut keys, mut stack) }
+        for k in w.floating { criteria_branch(t, k, mut keys, mut stack) }
+    }
+}
+priv fn criteria_branch(t: bloodward.tree.Tree, root: std.SlotMap.Key<bloodward.tree.Container>, mut keys: Vec<std.SlotMap.Key<bloodward.tree.Container>>, mut stack: Vec<std.SlotMap.Key<bloodward.tree.Container>>) {
+    stack.push(root)
+    while !stack.is_empty() {
+        let .Some(k) = (try stack.pop()).ok() else { break }
+        let .Some(n) = t.containers_map.get_view(k) else { continue }
+        if n.destroying { continue }
+        keys.push(k)
+        let i = n.pending.children.len()
+        while i > 0 { i = i - 1; stack.push(n.pending.children[i]) }
+    }
+}
+
+/// Snapshot stable keys for a semicolon group; revalidate before each use.
+/// View owners can supply X11/sandbox properties and urgency timestamps via
+/// metadata keyed by container ID; the Phase 1 tree only stores an urgent bit.
+pub fn criteria_targets(c: Criteria, t: bloodward.tree.Tree, seat: std.SlotMap.Key<bloodward.tree.Seat>, metadata: Map<u64, CriteriaView> = Map.new<u64, CriteriaView>()) -> Vec<std.SlotMap.Key<bloodward.tree.Container>> {
+    let (nodes, out, focus) = (Vec.new<CriteriaNode>(), Vec.new<std.SlotMap.Key<bloodward.tree.Container>>(), Option<u64>.None)
+    let focused = t.seat_focus(seat)
+    for k in criteria_order(t) {
+        let .Some(n) = t.containers_map.get_view(k) else { continue }
+        let ws: Option<str> = if n.pending.workspace is .Some(w) && t.workspaces_map.get_view(w) is .Some(workspace) { .Some(workspace.name.clone()) } else { .None }
+        let view: Option<CriteriaView> = if n.view_id.is_some() {
+            .Some(metadata.lookup(n.id) ?? CriteriaView {
+                title: .Some(n.title.clone()), app_id: .Some(n.app_id.clone()),
+                pid: if n.pid > 0 { n.pid.to_u64() } else { 0 }, urgent_at: if n.urgent { .Some(0) } else { .None },
+            })
+        } else { .None }
+        nodes.push(CriteriaNode { id: n.id, view, marks: n.marks.clone(), workspace: ws, floating: n.scratchpad || t.container_is_floating(k) })
+        if focused == .Some(.Container(k)) { focus = .Some(n.id) }
+    }
+    for id in c.select(nodes, focus) {
+        if t.id_to_node.lookup(id) is .Some(.Container(k)) { out.push(k) }
+    }
+    out
+}
+
+test "criteria traverse floating children, hidden scratchpad and saved workspaces" {
+    let t = bloodward.tree.Tree.new()
+    let o = t.add_output("o", .{}, true)?
+    let ws = t.create_workspace(o, "visible")?
+    let saved = t.create_workspace(t.fallback_output, "saved")?
+    let hidden = t.create_view(1, "hidden", "term")?
+    let group = t.create_group(.Horiz)?
+    let child = t.create_view(2, "nested", "term")?
+    let floating = t.create_view(3, "visible float", "term")?
+    let fallback = t.create_view(4, "visible fallback", "term")?
+    t.add_floating(ws, group)?
+    t.insert_child(group, child, 0)?
+    t.add_floating(ws, floating)?
+    t.insert_tiling(saved, fallback, 0)?
+    t.containers_map.update(hidden) { mut n => n.scratchpad = true }?
+    t.scratchpad.push(hidden)
+    t.mark_add(group, "my group")?
+    let all = parse_criteria("[all]")?
+    let floats = parse_criteria("[floating]")?
+    let tiles = parse_criteria("[tiling]")?
+    let marks = parse_criteria(r#"[con_mark=" group" title=never]"#)?
+    assert criteria_targets(all, t, t.default_seat) == [child, floating, hidden, fallback]
+    assert criteria_targets(floats, t, t.default_seat) == [floating, hidden]
+    assert criteria_targets(tiles, t, t.default_seat) == [child, fallback]
+    assert criteria_targets(marks, t, t.default_seat) == [group]
+}
+
+test "criteria unset an unfocused con_id" {
+    match try parse_criteria("[con_id=__focused__]") {
+        .Err(e) => assert e.message == "Criteria is empty",
+        .Ok(_) => assert false,
+    }
+}
+
+test "criteria combine an unfocused con_id with app_id" {
+    let nodes: Vec<CriteriaNode> = [.{ id: 9, view: .Some(.{ app_id: .Some("probe") }) }, .{ id: 4, view: .Some(.{ app_id: .Some("other") }) }]
+    assert (parse_criteria("[con_id=__focused__ app_id=probe]")?).select(nodes, .None) == [9u64]
+}
+
+test "criteria match PCRE2 constructs and final newline" {
+    let nodes: Vec<CriteriaNode> = [.{ id: 1, view: .Some(.{ title: .Some("foo\n") }) },
+        .{ id: 2, view: .Some(.{ title: .Some("a") }) }, .{ id: 3, view: .Some(.{ title: .Some("c") }) }]
+    assert (parse_criteria("[title=^(?!foo$).*]")?).select(nodes, .None) == [2u64, 3u64]
+    assert (parse_criteria(r#"[title="[a&&b]"]"#)?).select(nodes, .None) == [2u64]
+    assert (parse_criteria("[title=foo$]")?).select(nodes, .None) == [1u64]
+}
+
+test "criteria distinguish X11 metadata and compare focused properties" {
+    let nodes: Vec<CriteriaNode> = [
+        .{ id: 9, view: .Some(.{ app_id: .Some("term"), pid: 42 }) },
+        .{ id: 4, view: .Some(.{ app_id: .Some("term"), shell: "xwayland", pid: 42,
+            x11: .Some(.{ id: 75, class: .Some("XTerm"), instance: .Some("term"), window_role: .Some("dialogue"), window_types: ["dialog"] }) }) },
+    ]
+    let x11 = parse_criteria("[class=erm instance=term id=75 window_role=log window_type=DIALOG shell=xwayland pid=42]")?
+    let focus = parse_criteria("[app_id=__focused__]")?
+    let duplicate = parse_criteria("[pid=9 pid=42]")?
+    assert x11.select(nodes, .None) == [4u64]
+    assert focus.select(nodes, .Some(9)) == [9u64, 4u64] && focus.select(nodes, .None).is_empty()
+    for raw in [r#"[class=".*"]"#, r#"[class="^$"]"#, r#"[window_role=".*"]"#, r#"[instance=""]"#] {
+        let expected: Vec<u64> = if raw == r#"[class="^$"]"# { [9u64] } else { [9u64, 4u64] }
+        assert (parse_criteria(raw)?).select(nodes, .None) == expected
+    }
+    assert duplicate.select(nodes, .None) == [9u64, 4u64]
+}

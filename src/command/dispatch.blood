@@ -1,0 +1,206 @@
+namespace bloodward.command
+
+// ref: sway/commands.c:find_core_handler (88869399).
+@derive(Copy, Eq) pub enum CommandTable { Shared, ConfigOnly, RuntimeOnly }
+@derive(Copy, Eq) pub enum CommandContext { ConfigRead, DeferredBoot, Live, Rule }
+
+/// Owning implementation. p2-cmd-tree implements Tree routes; p2-cmd-config
+/// supplies Session, Settings and Bindings routes. See dispatch_registered.
+@derive(Copy, Eq) pub enum CommandOwner { Tree, Session, Settings, Bindings, Noop }
+@derive(Copy, Eq) pub enum CommandArguments { Handler, Exactly(u64), AtLeast(u64), AtMost(u64), Range(u64, u64) }
+
+pub struct CommandRoute {
+    pub table: CommandTable, pub name: str, pub owner: CommandOwner, pub arguments: CommandArguments,
+}
+
+priv const COMMAND_ROUTES: [CommandRoute; 90] = [
+    CommandRoute { table: .Shared, name: "assign", owner: .Session, arguments: .AtLeast(2) },
+    CommandRoute { table: .Shared, name: "bar", owner: .Settings, arguments: .AtLeast(2) },
+    CommandRoute { table: .Shared, name: "bindcode", owner: .Bindings, arguments: .Handler },
+    CommandRoute { table: .Shared, name: "bindgesture", owner: .Bindings, arguments: .Handler },
+    CommandRoute { table: .Shared, name: "bindswitch", owner: .Bindings, arguments: .Handler },
+    CommandRoute { table: .Shared, name: "bindsym", owner: .Bindings, arguments: .Handler },
+    CommandRoute { table: .Shared, name: "client.background", owner: .Noop, arguments: .Handler },
+    CommandRoute { table: .Shared, name: "client.focused", owner: .Settings, arguments: .Range(3, 5) },
+    CommandRoute { table: .Shared, name: "client.focused_inactive", owner: .Settings, arguments: .Range(3, 5) },
+    CommandRoute { table: .Shared, name: "client.focused_tab_title", owner: .Settings, arguments: .Range(3, 5) },
+    CommandRoute { table: .Shared, name: "client.placeholder", owner: .Noop, arguments: .Handler },
+    CommandRoute { table: .Shared, name: "client.unfocused", owner: .Settings, arguments: .Range(3, 5) },
+    CommandRoute { table: .Shared, name: "client.urgent", owner: .Settings, arguments: .Range(3, 5) },
+    CommandRoute { table: .Shared, name: "default_border", owner: .Settings, arguments: .AtLeast(1) },
+    CommandRoute { table: .Shared, name: "default_floating_border", owner: .Settings, arguments: .AtLeast(1) },
+    CommandRoute { table: .Shared, name: "exec", owner: .Session, arguments: .Handler },
+    CommandRoute { table: .Shared, name: "exec_always", owner: .Session, arguments: .Handler },
+    CommandRoute { table: .Shared, name: "floating_maximum_size", owner: .Settings, arguments: .Exactly(3) },
+    CommandRoute { table: .Shared, name: "floating_minimum_size", owner: .Settings, arguments: .Exactly(3) },
+    CommandRoute { table: .Shared, name: "floating_modifier", owner: .Settings, arguments: .AtLeast(1) },
+    CommandRoute { table: .Shared, name: "focus", owner: .Tree, arguments: .Handler },
+    CommandRoute { table: .Shared, name: "focus_follows_mouse", owner: .Settings, arguments: .Exactly(1) },
+    CommandRoute { table: .Shared, name: "focus_on_window_activation", owner: .Settings, arguments: .Exactly(1) },
+    CommandRoute { table: .Shared, name: "focus_wrapping", owner: .Settings, arguments: .Exactly(1) },
+    CommandRoute { table: .Shared, name: "font", owner: .Settings, arguments: .AtLeast(1) },
+    CommandRoute { table: .Shared, name: "for_window", owner: .Session, arguments: .AtLeast(2) },
+    CommandRoute { table: .Shared, name: "force_display_urgency_hint", owner: .Settings, arguments: .AtLeast(1) },
+    CommandRoute { table: .Shared, name: "force_focus_wrapping", owner: .Settings, arguments: .Exactly(1) },
+    CommandRoute { table: .Shared, name: "fullscreen", owner: .Tree, arguments: .AtMost(2) },
+    CommandRoute { table: .Shared, name: "gaps", owner: .Settings, arguments: .AtLeast(2) },
+    CommandRoute { table: .Shared, name: "hide_edge_borders", owner: .Settings, arguments: .AtLeast(1) },
+    CommandRoute { table: .Shared, name: "input", owner: .Settings, arguments: .AtLeast(2) },
+    CommandRoute { table: .Shared, name: "mode", owner: .Bindings, arguments: .AtLeast(1) },
+    CommandRoute { table: .Shared, name: "mouse_warping", owner: .Settings, arguments: .Exactly(1) },
+    CommandRoute { table: .Shared, name: "new_float", owner: .Settings, arguments: .Handler },
+    CommandRoute { table: .Shared, name: "new_window", owner: .Settings, arguments: .Handler },
+    CommandRoute { table: .Shared, name: "no_focus", owner: .Session, arguments: .AtLeast(1) },
+    CommandRoute { table: .Shared, name: "output", owner: .Settings, arguments: .AtLeast(1) },
+    CommandRoute { table: .Shared, name: "popup_during_fullscreen", owner: .Settings, arguments: .Exactly(1) },
+    CommandRoute { table: .Shared, name: "seat", owner: .Settings, arguments: .AtLeast(2) },
+    CommandRoute { table: .Shared, name: "set", owner: .Session, arguments: .AtLeast(2) },
+    CommandRoute { table: .Shared, name: "show_marks", owner: .Settings, arguments: .AtLeast(1) },
+    CommandRoute { table: .Shared, name: "smart_borders", owner: .Settings, arguments: .Exactly(1) },
+    CommandRoute { table: .Shared, name: "smart_gaps", owner: .Settings, arguments: .AtLeast(1) },
+    CommandRoute { table: .Shared, name: "tiling_drag", owner: .Settings, arguments: .Exactly(1) },
+    CommandRoute { table: .Shared, name: "tiling_drag_threshold", owner: .Settings, arguments: .Exactly(1) },
+    CommandRoute { table: .Shared, name: "title_align", owner: .Settings, arguments: .AtLeast(1) },
+    CommandRoute { table: .Shared, name: "titlebar_border_thickness", owner: .Settings, arguments: .Exactly(1) },
+    CommandRoute { table: .Shared, name: "titlebar_padding", owner: .Settings, arguments: .AtLeast(1) },
+    CommandRoute { table: .Shared, name: "unbindcode", owner: .Bindings, arguments: .Handler },
+    CommandRoute { table: .Shared, name: "unbindgesture", owner: .Bindings, arguments: .Handler },
+    CommandRoute { table: .Shared, name: "unbindswitch", owner: .Bindings, arguments: .Handler },
+    CommandRoute { table: .Shared, name: "unbindsym", owner: .Bindings, arguments: .Handler },
+    CommandRoute { table: .Shared, name: "workspace", owner: .Tree, arguments: .AtLeast(1) },
+    CommandRoute { table: .Shared, name: "workspace_auto_back_and_forth", owner: .Settings, arguments: .Exactly(1) },
+    CommandRoute { table: .ConfigOnly, name: "default_orientation", owner: .Settings, arguments: .Exactly(1) },
+    CommandRoute { table: .ConfigOnly, name: "include", owner: .Session, arguments: .AtLeast(1) },
+    CommandRoute { table: .ConfigOnly, name: "primary_selection", owner: .Settings, arguments: .Exactly(1) },
+    CommandRoute { table: .ConfigOnly, name: "swaybg_command", owner: .Settings, arguments: .AtLeast(1) },
+    CommandRoute { table: .ConfigOnly, name: "swaynag_command", owner: .Settings, arguments: .AtLeast(1) },
+    CommandRoute { table: .ConfigOnly, name: "workspace_layout", owner: .Settings, arguments: .Exactly(1) },
+    CommandRoute { table: .ConfigOnly, name: "xwayland", owner: .Settings, arguments: .Exactly(1) },
+    CommandRoute { table: .RuntimeOnly, name: "allow_tearing", owner: .Settings, arguments: .AtLeast(1) },
+    CommandRoute { table: .RuntimeOnly, name: "border", owner: .Settings, arguments: .AtLeast(1) },
+    CommandRoute { table: .RuntimeOnly, name: "create_output", owner: .Settings, arguments: .Handler },
+    CommandRoute { table: .RuntimeOnly, name: "exit", owner: .Session, arguments: .Exactly(0) },
+    CommandRoute { table: .RuntimeOnly, name: "floating", owner: .Tree, arguments: .Handler },
+    CommandRoute { table: .RuntimeOnly, name: "fullscreen", owner: .Tree, arguments: .AtMost(2) },
+    CommandRoute { table: .RuntimeOnly, name: "inhibit_idle", owner: .Settings, arguments: .Exactly(1) },
+    CommandRoute { table: .RuntimeOnly, name: "kill", owner: .Tree, arguments: .Handler },
+    CommandRoute { table: .RuntimeOnly, name: "layout", owner: .Tree, arguments: .Handler },
+    CommandRoute { table: .RuntimeOnly, name: "mark", owner: .Tree, arguments: .AtLeast(1) },
+    CommandRoute { table: .RuntimeOnly, name: "max_render_time", owner: .Settings, arguments: .Handler },
+    CommandRoute { table: .RuntimeOnly, name: "move", owner: .Tree, arguments: .Handler },
+    CommandRoute { table: .RuntimeOnly, name: "nop", owner: .Noop, arguments: .Handler },
+    CommandRoute { table: .RuntimeOnly, name: "opacity", owner: .Settings, arguments: .AtLeast(1) },
+    CommandRoute { table: .RuntimeOnly, name: "reload", owner: .Session, arguments: .Exactly(0) },
+    CommandRoute { table: .RuntimeOnly, name: "rename", owner: .Tree, arguments: .Handler },
+    CommandRoute { table: .RuntimeOnly, name: "resize", owner: .Tree, arguments: .Handler },
+    CommandRoute { table: .RuntimeOnly, name: "scratchpad", owner: .Tree, arguments: .Handler },
+    CommandRoute { table: .RuntimeOnly, name: "shortcuts_inhibitor", owner: .Settings, arguments: .Exactly(1) },
+    CommandRoute { table: .RuntimeOnly, name: "split", owner: .Tree, arguments: .Handler },
+    CommandRoute { table: .RuntimeOnly, name: "splith", owner: .Tree, arguments: .Exactly(0) },
+    CommandRoute { table: .RuntimeOnly, name: "splitt", owner: .Tree, arguments: .Exactly(0) },
+    CommandRoute { table: .RuntimeOnly, name: "splitv", owner: .Tree, arguments: .Exactly(0) },
+    CommandRoute { table: .RuntimeOnly, name: "sticky", owner: .Tree, arguments: .Exactly(1) },
+    CommandRoute { table: .RuntimeOnly, name: "swap", owner: .Tree, arguments: .Handler },
+    CommandRoute { table: .RuntimeOnly, name: "title_format", owner: .Settings, arguments: .AtLeast(1) },
+    CommandRoute { table: .RuntimeOnly, name: "unmark", owner: .Tree, arguments: .Handler },
+    CommandRoute { table: .RuntimeOnly, name: "urgent", owner: .Tree, arguments: .Exactly(1) },
+]
+
+/// Exact table lookup for inventories; command names are ASCII case-insensitive.
+pub fn command_in_table(table: CommandTable, name: str) -> Option<CommandRoute> {
+    let lower = std.text.ascii_lower_str(name)
+    for route in COMMAND_ROUTES {
+        if route.table == table && route.name == lower { return .Some(route.clone()) }
+    }
+    .None
+}
+
+/// The context-specific table takes priority over the shared table. Runtime-only
+/// handlers are also available to deferred startup and explicit rules once active.
+pub fn command_route(context: CommandContext, name: str) -> Option<CommandRoute> {
+    let table: CommandTable = if context == .ConfigRead { .ConfigOnly } else { .RuntimeOnly }
+    if command_in_table(table, name) is .Some(route) { return .Some(route) }
+    command_in_table(.Shared, name)
+}
+
+@derive(std.Json)
+pub struct CommandResult {
+    pub success: bool,
+    @std.Json(omit_empty) pub parse_error: Option<bool> = .None,
+    @std.Json(omit_empty) pub error: Option<str> = .None,
+}
+
+pub fn CommandResult.ok() -> CommandResult { CommandResult { success: true } }
+pub fn CommandResult.invalid(message: str) -> CommandResult {
+    CommandResult { success: false, parse_error: .Some(true), error: .Some(message.clone()) }
+}
+pub fn CommandResult.failure(message: str) -> CommandResult {
+    CommandResult { success: false, parse_error: .Some(false), error: .Some(message.clone()) }
+}
+
+// ref: sway/commands.c:checkarg. Handler-owned schemas cover subcommands and
+// commands whose arity depends on context. No generic argc check for those.
+priv fn arity_error(route: CommandRoute, count: u64) -> Option<str> {
+    let limit: Option<(str, u64)> = match route.arguments {
+        .Exactly(n) => if count != n { .Some(("", n)) } else { .None },
+        .AtLeast(n) => if count < n { .Some(("at least ", n)) } else { .None },
+        .AtMost(n) => if count > n { .Some(("at most ", n)) } else { .None },
+        .Range(lo, hi) => if count < lo { .Some(("at least ", lo)) } else if count > hi { .Some(("at most ", hi)) } else { .None },
+        .Handler => Option<(str, u64)>.None,
+    }
+    let .Some((what, n)) = limit else { return .None }
+    let suffix = if n == 1 { "" } else { "s" }
+    .Some("Invalid ${route.name} command (expected $what$n argument$suffix, got $count)")
+}
+
+/// Resolve and validate a single command before invoking its owner. Callers
+/// executing a criteria group should resolve the name before checking for
+/// matches, then dispatch once per live target (including argument checks).
+/// The callback owns model mutation, argument cooking and command-specific
+/// capabilities. An owner with no implementation yet declines its route;
+/// only Sway's actual no-op commands can succeed without a callback.
+pub fn dispatch_registered(context: CommandContext, name: str, args: [str], invoke: |CommandRoute, [str]| -> Option<CommandResult>) -> CommandResult {
+    let .Some(route) = command_route(context, name) else { return CommandResult.invalid("Unknown/invalid command '$name'") }
+    if arity_error(route, args.len()) is .Some(message) { return CommandResult.invalid(message) }
+    if route.owner == .Noop { return CommandResult.ok() }
+    if invoke(route, args) is .Some(result) { return result }
+    CommandResult.failure("Command '${route.name}' is not implemented")
+}
+
+// Independent portable snapshot of oracle/sway-ipc/command-coverage.toml
+// (commit = 88869399f421d9180dd8b6ed0b5a1f4a3585d252). To refresh: group
+// [[command]] names by table in source order. Do not generate from COMMAND_ROUTES.
+priv const CENSUS_SHARED: str = "assign bar bindcode bindgesture bindswitch bindsym client.background client.focused client.focused_inactive client.focused_tab_title client.placeholder client.unfocused client.urgent default_border default_floating_border exec exec_always floating_maximum_size floating_minimum_size floating_modifier focus focus_follows_mouse focus_on_window_activation focus_wrapping font for_window force_display_urgency_hint force_focus_wrapping fullscreen gaps hide_edge_borders input mode mouse_warping new_float new_window no_focus output popup_during_fullscreen seat set show_marks smart_borders smart_gaps tiling_drag tiling_drag_threshold title_align titlebar_border_thickness titlebar_padding unbindcode unbindgesture unbindswitch unbindsym workspace workspace_auto_back_and_forth"
+priv const CENSUS_CONFIGONLY: str = "default_orientation include primary_selection swaybg_command swaynag_command workspace_layout xwayland"
+priv const CENSUS_RUNTIMEONLY: str = "allow_tearing border create_output exit floating fullscreen inhibit_idle kill layout mark max_render_time move nop opacity reload rename resize scratchpad shortcuts_inhibitor split splith splitt splitv sticky swap title_format unmark urgent"
+
+test "command_census resize leaves one argument to the handler" {
+    let result = dispatch_registered(.Live, "resize", ["nonsense"], { route, args =>
+        assert route.owner == .Tree && args == ["nonsense"]
+        .Some(CommandResult.invalid("Cannot resize nothing"))
+    })
+    assert result.error == .Some("Cannot resize nothing") && result.parse_error == .Some(true)
+}
+
+test "command_census" {
+    let total = 0u64
+    for (table, names) in [(CommandTable.Shared, CENSUS_SHARED), (CommandTable.ConfigOnly, CENSUS_CONFIGONLY), (CommandTable.RuntimeOnly, CENSUS_RUNTIMEONLY)] {
+        for name in raw_words(names) {
+            assert command_in_table(table, name).is_some()
+            total = total + 1
+        }
+    }
+    assert total == 90 && total == COMMAND_ROUTES.len()
+    assert command_route(.ConfigRead, "FULLSCREEN") is .Some(c) && c.table == .Shared
+    assert command_route(.DeferredBoot, "fullscreen") is .Some(b) && b.table == .RuntimeOnly
+    assert command_route(.Rule, "fullscreen") is .Some(r) && r.table == .RuntimeOnly
+    assert command_route(.ConfigRead, "include").is_some() && command_route(.Live, "include").is_none()
+    assert command_route(.ConfigRead, "exit").is_none() && command_route(.Live, "exit").is_some()
+    assert dispatch_registered(.Live, "splith", ["v"], { _route, _args => .None }).error == .Some("Invalid splith command (expected 0 arguments, got 1)")
+    assert dispatch_registered(.Live, "split", ["v"], { _route, _args => .None }).error == .Some("Command 'split' is not implemented")
+    assert dispatch_registered(.Live, "nop", ["arbitrary"], { _route, _args => .None }).success
+    assert dispatch_registered(.Live, "SPLIT", ["v"], { r, a =>
+        assert r.owner == .Tree && r.name == "split" && a[0] == "v"
+        .Some(CommandResult.ok())
+    }).success
+}
