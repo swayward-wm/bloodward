@@ -1,0 +1,160 @@
+// Bounded `Reparent x lifecycle` model + Tree conformance + mutant tests (Spec 04 §1).
+namespace bloodward.verify_tests
+
+// Owners: 0=Absent, 1=Parked, 2=Workspace, 3=g0, 4=g1. Focus: 0=none, 1=g0, 2=g1, 3=leaf.
+@derive(Copy, Eq, Hash) priv struct RepState { o0: u8, o1: u8, o2: u8, swapped: bool, leaf_gen: u8, focus: u8, marked: bool }
+@derive(Copy, Eq) priv enum RepAct { MapLeaf, UnmapLeaf, NewGrp(u8), SplitLeaf, Reap(u8), Move(u8, u8), Swap, Focus(u8), Mark, Stale }
+// mutant: 0=good, 1=ancestor-reparent cycle, 2=stale focus on destroy, 3=stale mark on unmap.
+@derive(Copy) priv struct RepModel { mutant: u8 = 0u8 }
+
+priv fn ow_of(s: RepState, n: u8) -> u8 { if n == 0u8 { s.o0 } else if n == 1u8 { s.o1 } else { s.o2 } }
+priv fn set_ow(s: RepState, n: u8, ow: u8) -> RepState { if n == 0u8 { RepState { o0: ow, ..s } } else if n == 1u8 { RepState { o1: ow, ..s } } else { RepState { o2: ow, ..s } } }
+priv fn cnt(s: RepState, ow: u8) -> u8 { (if s.o0 == ow { 1u8 } else { 0u8 }) + (if s.o1 == ow { 1u8 } else { 0u8 }) + (if s.o2 == ow { 1u8 } else { 0u8 }) }
+priv fn pair_ow(s: RepState) -> u8 { if cnt(s, 2u8) == 2u8 { 2u8 } else if cnt(s, 3u8) == 2u8 { 3u8 } else if cnt(s, 4u8) == 2u8 { 4u8 } else { 0u8 } }
+priv fn keep_sw(old: RepState, next: RepState) -> bool { let po = pair_ow(old); old.swapped && po != 0u8 && pair_ow(next) == po }
+priv fn pfoc(ow: u8) -> u8 { if ow == 3u8 { 1u8 } else if ow == 4u8 { 2u8 } else { 0u8 } }
+priv fn is_cyc(s: RepState, n: u8, ow: u8) -> bool { (n == 0u8 && (ow == 3u8 || (ow == 4u8 && s.o1 == 3u8))) || (n == 1u8 && (ow == 4u8 || (ow == 3u8 && s.o0 == 4u8))) }
+
+impl verify.Named<RepAct> for RepModel {
+    fn action_name(_m: Self, a: RepAct) -> str { match a { .MapLeaf => "map", .UnmapLeaf => "unmap", .NewGrp(g) => "new_g${g}", .SplitLeaf => "split", .Reap(g) => "reap_g${g}", .Move(n, o) => "move_${n}_${o}", .Swap => "swap", .Focus(f) => "focus_${f}", .Mark => "mark", .Stale => "stale" } }
+}
+impl verify.Model<RepState, RepAct> for RepModel {
+    fn init(_m: Self, mut out: Vec<RepState>) { out.push(RepState { o0: 0u8, o1: 0u8, o2: 0u8, swapped: false, leaf_gen: 0u8, focus: 0u8, marked: false }) }
+    fn actions(_m: Self, s: RepState, mut out: Vec<RepAct>) {
+        let ws_sw = s.swapped && cnt(s, 2u8) == 2u8
+        if s.o2 == 0u8 && s.leaf_gen <= 1u8 && !ws_sw { out.push(.MapLeaf) }
+        if s.o2 != 0u8 { out.push(.UnmapLeaf); out.push(.Mark) }
+        if s.o0 == 0u8 && !ws_sw { out.push(.NewGrp(0u8)) }; if s.o1 == 0u8 && !ws_sw { out.push(.NewGrp(1u8)) }
+        if s.o2 >= 2u8 && cnt(s, s.o2) >= 2u8 && (s.o0 == 0u8 || s.o1 == 0u8) { out.push(.SplitLeaf) }
+        if s.o0 != 0u8 && cnt(s, 3u8) == 0u8 { out.push(.Reap(0u8)) }; if s.o1 != 0u8 && cnt(s, 4u8) == 0u8 { out.push(.Reap(1u8)) }
+        for n in 0u8..3u8 {
+            let cur = ow_of(s, n); if cur == 0u8 { continue }
+            for ow in 1u8..5u8 { if ow != cur && !(ow == 3u8 && s.o0 == 0u8) && !(ow == 4u8 && s.o1 == 0u8) && !(ow >= 2u8 && s.swapped && cnt(s, ow) == 2u8) { out.push(.Move(n, ow)) } }
+        }
+        if pair_ow(s) != 0u8 { out.push(.Swap) }
+        for f in 1u8..4u8 { if ow_of(s, f - 1u8) != 0u8 && s.focus != f { out.push(.Focus(f)) } }
+        if s.leaf_gen >= 1u8 { out.push(.Stale) }
+    }
+    fn step(m: Self, s: RepState, a: RepAct) -> Option<RepState> {
+        match a {
+            .MapLeaf => .Some(RepState { o2: 2u8, leaf_gen: if s.leaf_gen == 1u8 { 2u8 } else { 0u8 }, ..s }),
+            .UnmapLeaf => { let ns = RepState { o2: 0u8, leaf_gen: if s.leaf_gen == 0u8 { 1u8 } else { s.leaf_gen }, focus: if m.mutant != 2u8 && s.focus == 3u8 { pfoc(s.o2) } else { s.focus }, marked: if m.mutant != 3u8 { false } else { s.marked }, ..s }; .Some(RepState { swapped: keep_sw(s, ns), ..ns }) },
+            .NewGrp(g) => .Some(set_ow(s, g, 2u8)),
+            .SplitLeaf => { let g = if s.o0 == 0u8 { 0u8 } else { 1u8 }; let ns = set_ow(RepState { o2: g + 3u8, ..s }, g, s.o2); let sw = if g == 0u8 && s.o1 == s.o2 { !s.swapped } else if g == 1u8 && s.o0 == s.o2 { s.swapped } else { false }; .Some(RepState { swapped: sw, ..ns }) },
+            .Reap(g) => {
+                let (ow, oth) = (ow_of(s, g), 1u8 - g); let ns = set_ow(s, g, 0u8); let both = ow == oth + 3u8 && cnt(ns, ow) == 0u8
+                if both { ns = set_ow(ns, oth, 0u8) }
+                let foc = if m.mutant == 2u8 { s.focus } else if s.focus == g + 1u8 { if both { 0u8 } else { pfoc(ow) } } else if both && s.focus == oth + 1u8 { 0u8 } else { s.focus }
+                .Some(RepState { focus: foc, swapped: keep_sw(s, ns), ..ns })
+            },
+            .Move(n, ow) => if is_cyc(s, n, ow) && m.mutant != 1u8 { .None } else { let ns = set_ow(s, n, ow); .Some(RepState { swapped: keep_sw(s, ns), ..ns }) },
+            .Swap => .Some(RepState { swapped: !s.swapped, ..s }), .Focus(f) => .Some(RepState { focus: f, ..s }), .Mark => .Some(RepState { marked: !s.marked, ..s }), .Stale => .Some(s),
+        }
+    }
+    fn check(_m: Self, s: RepState, mut broken: Vec<verify.FailureId>) {
+        if s.o0 == 3u8 || s.o1 == 4u8 || (s.o0 == 4u8 && s.o1 == 3u8) { broken.push(verify.FailureId.invariant("tree", .Custom("cycle"))) }
+        if (s.o0 == 4u8 && s.o1 == 0u8) || (s.o1 == 3u8 && s.o0 == 0u8) || (s.o2 == 3u8 && s.o0 == 0u8) || (s.o2 == 4u8 && s.o1 == 0u8) { broken.push(verify.FailureId.invariant("tree", .Custom("absent_owner"))) }
+        if s.focus > 0u8 && ow_of(s, s.focus - 1u8) == 0u8 { broken.push(verify.FailureId.invariant("seat", .Custom("stale_focus"))) }
+        if s.marked && s.o2 == 0u8 { broken.push(verify.FailureId.invariant("mark", .Custom("stale_mark"))) }
+    }
+}
+priv struct TreeSut {
+    tree: bloodward.tree.Tree, ws: std.SlotMap.Key<bloodward.tree.Workspace>, stale_id: u64 = 0u64, leaf_gen: u8 = 0u8,
+    g0: Option<std.SlotMap.Key<bloodward.tree.Container>> = .None, g1: Option<std.SlotMap.Key<bloodward.tree.Container>> = .None,
+    leaf: Option<std.SlotMap.Key<bloodward.tree.Container>> = .None, stale_key: Option<std.SlotMap.Key<bloodward.tree.Container>> = .None,
+}
+priv fn sut_init(mut t: bloodward.tree.Tree) -> std.SlotMap.Key<bloodward.tree.Workspace> fails { bloodward.tree.TreeError } { let out = t.add_output("HEADLESS-1", bloodward.tree.Rect { width: 1280, height: 720 }, true)?; t.create_workspace(out, "1")? }
+priv fn TreeSut.new() -> TreeSut { let t = bloodward.tree.Tree.new(); TreeSut { ws: match try sut_init(mut t) { .Ok(w) => w, .Err(_) => t.workspaces_map.insert(bloodward.tree.Workspace { id: 99u64, name: "1" }) }, tree: t } }
+priv fn sut_k(sut: TreeSut, n: u8) -> std.SlotMap.Key<bloodward.tree.Container> fails { bloodward.tree.TreeError } { match (if n == 0u8 { sut.g0 } else if n == 1u8 { sut.g1 } else { sut.leaf }) { .Some(k) => k, .None => fail bloodward.tree.TreeError.NotFound {} } }
+priv fn sut_rank(sut: TreeSut, k: std.SlotMap.Key<bloodward.tree.Container>) -> u8 { if sut.g0 == .Some(k) { 0u8 } else if sut.g1 == .Some(k) { 1u8 } else { 2u8 } }
+priv fn sut_kids(sut: TreeSut, ow: u8) -> Vec<std.SlotMap.Key<bloodward.tree.Container>> {
+    if ow == 2u8 { match sut.tree.workspaces_map.get_view(sut.ws) { .Some(w) => w.tiling.clone(), .None => [] } }
+    else { match (if ow == 3u8 { sut.g0 } else { sut.g1 }) { .Some(gk) => match sut.tree.containers_map.get_view(gk) { .Some(g) => g.pending.children.clone(), .None => [] }, .None => [] } }
+}
+priv fn sut_attach(mut sut: TreeSut, ow: u8, n: u8, k: std.SlotMap.Key<bloodward.tree.Container>) fails { bloodward.tree.TreeError } {
+    if ow == 1u8 { sut.tree.detach_container(k)?; return }
+    let idx = 0u64; for x in sut_kids(sut, ow) { if sut_rank(sut, x) < n { idx = idx + 1u64 } }
+    if ow == 2u8 { sut.tree.insert_tiling(sut.ws, k, idx)? } else { sut.tree.insert_child(sut_k(sut, ow - 3u8)?, k, idx)? }
+}
+priv fn sut_focus(mut sut: TreeSut, k: std.SlotMap.Key<bloodward.tree.Container>) fails { bloodward.tree.TreeError } {
+    let ws = sut.ws; let _ = try { sut.tree.seats_map.update(sut.tree.default_seat) { mut s => s.focus_stack = [.Workspace(ws)] }?; true } catch { std.NotFound {} => false }
+    sut.tree.seat_set_focus(sut.tree.default_seat, .Container(k))?
+}
+priv fn sut_step(mut sut: TreeSut, act: RepAct) -> bool fails { bloodward.tree.TreeError } {
+    match act {
+        .MapLeaf => { let k = sut.tree.create_view(1u64, "v", "app")?; sut_attach(mut sut, 2u8, 2u8, k)?; sut.leaf = .Some(k); if sut.leaf_gen == 1u8 { sut.leaf_gen = 2u8 } },
+        .UnmapLeaf => { let k = sut_k(sut, 2u8)?; if sut.leaf_gen == 0u8 { sut.stale_key = .Some(k); sut.leaf_gen = 1u8; sut.stale_id = match sut.tree.containers_map.get_view(k) { .Some(c) => c.id, .None => 0u64 } }; sut.tree.begin_destroy_container(k)?; sut.leaf = .None },
+        .NewGrp(g) => { let k = sut.tree.create_group(.Horiz)?; sut_attach(mut sut, 2u8, g, k)?; if g == 0u8 { sut.g0 = .Some(k) } else { sut.g1 = .Some(k) } },
+        .SplitLeaf => { let w = sut.tree.split_container(sut_k(sut, 2u8)?, .Vert)?; if sut.g0.is_none() { sut.g0 = .Some(w) } else { sut.g1 = .Some(w) } },
+        .Reap(g) => { if sut.tree.reap_empty(sut_k(sut, g)?)? == 0u64 { fail bloodward.tree.TreeError.InvalidTarget {} }; if sut.g0 is .Some(k0) && !sut.tree.is_live_container(k0) { sut.g0 = .None }; if sut.g1 is .Some(k1) && !sut.tree.is_live_container(k1) { sut.g1 = .None } },
+        .Move(n, ow) => { let k = sut_k(sut, n)?; let foc = sut.tree.seat_focus(sut.tree.default_seat) == .Some(.Container(k)); sut_attach(mut sut, ow, n, k)?; if foc { sut_focus(mut sut, k)? } },
+        .Swap => { let xs = if sut_kids(sut, 2u8).len() == 2u64 { sut_kids(sut, 2u8) } else if sut_kids(sut, 3u8).len() == 2u64 { sut_kids(sut, 3u8) } else if sut_kids(sut, 4u8).len() == 2u64 { sut_kids(sut, 4u8) } else { fail bloodward.tree.TreeError.InvalidTarget {} }; sut.tree.swap_containers(xs[0], xs[1])? },
+        .Focus(f) => sut_focus(mut sut, sut_k(sut, f - 1u8)?)?,
+        .Mark => { let k = sut_k(sut, 2u8)?; if sut.tree.container_by_mark("m") == .Some(k) { let _ = sut.tree.mark_remove(k, "m")? } else { sut.tree.mark_add(k, "m")? } },
+        .Stale => { let .Some(sk) = sut.stale_key else { fail bloodward.tree.TreeError.InvalidTarget {} }; if sut.tree.is_live_container(sk) || sut.tree.node_by_id(sut.stale_id).is_some() { fail bloodward.tree.TreeError.InvalidTarget {} } },
+    }
+    sut.tree.check_invariants().is_none()
+}
+priv fn obs_ow(sut: TreeSut, k_opt: Option<std.SlotMap.Key<bloodward.tree.Container>>) -> u8 {
+    let .Some(k) = k_opt else { return 0u8 }; let .Some(c) = sut.tree.containers_map.get_view(k) else { return 0u8 }
+    if c.destroying { 0u8 } else if c.pending.parent == sut.g0 && sut.g0.is_some() { 3u8 } else if c.pending.parent == sut.g1 && sut.g1.is_some() { 4u8 } else if c.pending.workspace == .Some(sut.ws) { 2u8 } else { 1u8 }
+}
+impl verify.Sut<RepState, RepAct> for TreeSut {
+    fn reset(mut sut: Self) { sut = TreeSut.new() }
+    fn apply(mut sut: Self, a: RepAct) fails { verify.Refused } { try { if !sut_step(mut sut, a)? { fail verify.Refused {} } } catch { _ => fail verify.Refused {} } }
+    fn observe(sut: Self) -> RepState {
+        let sw = false; for ow in 2u8..5u8 { let xs = sut_kids(sut, ow); if xs.len() == 2u64 && sut_rank(sut, xs[0]) > sut_rank(sut, xs[1]) { sw = true } }
+        let foc = match sut.tree.seat_focus(sut.tree.default_seat) { .Some(.Container(k)) => sut_rank(sut, k) + 1u8, _ => 0u8 }
+        RepState { o0: obs_ow(sut, sut.g0), o1: obs_ow(sut, sut.g1), o2: obs_ow(sut, sut.leaf), swapped: sw, leaf_gen: sut.leaf_gen, focus: foc, marked: sut.tree.container_by_mark("m").is_some() }
+    }
+}
+
+test "tree_reparent proved and conforms" {
+    let sp = verify.spec<RepModel, RepState, RepAct>(RepModel {}); let space = prove_graph<RepModel, RepState, RepAct>(sp, "tree_reparent"); assert space.states_len() <= 6000u64
+    let (nest, sw, rec, park, mk) = (false, false, false, false, false)
+    for i in 0u64..space.states_len() { if space.get_cloned(i) is .Some(s) { if s.o1 == 3u8 && s.o2 == 4u8 { nest = true }; if s.swapped { sw = true }; if s.leaf_gen == 2u8 { rec = true }; if s.o0 == 1u8 || s.o2 == 1u8 { park = true }; if s.marked { mk = true } } }
+    assert nest && sw && rec && park && mk; let sut = TreeSut.new(); sp.conform(space, mut sut, name: "tree_reparent_sut")
+}
+test "tree_reparent mutants caught" {
+    verify.assert_all_break([
+        mutant_caught<RepModel, RepState, RepAct>("ancestor_reparent", verify.spec<RepModel, RepState, RepAct>(RepModel { mutant: 1u8 }), "tree", "cycle"),
+        mutant_caught<RepModel, RepState, RepAct>("stale_focus", verify.spec<RepModel, RepState, RepAct>(RepModel { mutant: 2u8 }), "seat", "stale_focus"),
+        mutant_caught<RepModel, RepState, RepAct>("stale_mark", verify.spec<RepModel, RepState, RepAct>(RepModel { mutant: 3u8 }), "mark", "stale_mark"),
+    ])
+}
+test "tree_model sway regressions" {
+    let t = bloodward.tree.Tree.new(); let out = t.add_output("O", bloodward.tree.Rect { width: 100, height: 100 }, true)?
+    let (w1, w2) = (t.create_workspace(out, "1")?, t.create_workspace(out, "2")?)
+    let (n, o, x) = (t.create_view(1u64, "n", "a")?, t.create_view(2u64, "o", "a")?, t.create_view(3u64, "x", "a")?)
+    assert t.containers_map.get_view(n) is .Some(nv) && nv.width_fraction == 0.0 && nv.height_fraction == 0.0 // #9 default 0.0
+    t.insert_tiling(w1, n, 0u64)?; t.insert_tiling(w1, o, 1u64)?; t.insert_tiling(w1, x, 2u64)?
+    t.containers_map.update(o) { mut c => c.width_fraction = 0.35; c.height_fraction = 0.65 }?; t.set_fullscreen(o, .Workspace)?; t.replace_container(o, n)? // #1,#5,#9
+    assert t.workspaces_map.get_view(w1) is .Some(wv1) && wv1.tiling == [n, x] && wv1.fullscreen == .Some(n)
+    assert t.containers_map.get_view(n) is .Some(nv2) && nv2.pending.fullscreen_mode == .Workspace && nv2.width_fraction == 0.35 && nv2.height_fraction == 0.65
+    assert t.containers_map.get_view(o) is .Some(ov2) && ov2.pending.fullscreen_mode == .None && t.check_invariants().is_none()
+    let w = t.split_container(n, .Vert)? // #5+#9 split wraps when siblings>=2, transfers fs+frac
+    assert w != n && t.workspaces_map.get_view(w1) is .Some(wv2) && wv2.fullscreen == .Some(w) && t.containers_map.get_view(w) is .Some(wwv) && wwv.pending.fullscreen_mode == .Workspace && wwv.width_fraction == 0.35
+    assert t.split_container(n, .Horiz)? == n && t.containers_map.get_view(w) is .Some(wwv2) && wwv2.pending.layout == .Horiz // #8 lone child in container
+    t.set_fullscreen(n, .Workspace)?; t.detach_container(w)? // #10 detach subtree with ws fs descendant
+    assert t.workspaces_map.get_view(w1) is .Some(wv3) && wv3.fullscreen.is_none() && t.check_invariants().is_none()
+    let b = t.create_view(4u64, "b", "a")?; t.insert_tiling(w2, b, 0u64)?; t.set_fullscreen(b, .Workspace)?; t.insert_tiling(w2, w, 0u64)? // #4+#10
+    assert t.workspaces_map.get_view(w2) is .Some(w2v) && w2v.fullscreen == .Some(n) && t.containers_map.get_view(b) is .Some(bv) && bv.pending.fullscreen_mode == .None && t.check_invariants().is_none()
+    t.set_fullscreen(n, .Global)?; t.detach_container(w)?; assert t.fullscreen_global.is_none() && t.check_invariants().is_none() // #10 global fs desc
+    t.insert_tiling(w2, w, 0u64)?; assert t.fullscreen_global == .Some(n) && t.check_invariants().is_none()
+    t.containers_map.update(b) { mut c => c.width_fraction = 0.2 }?; t.swap_containers(n, b)? // #5+#9 swap fs+frac
+    assert t.fullscreen_global == .Some(b) && t.containers_map.get_view(n) is .Some(nv3) && nv3.pending.fullscreen_mode == .None && nv3.width_fraction == 0.2 && t.check_invariants().is_none()
+    assert t.split_container(x, .Vert)? == x && t.workspaces_map.get_view(w1) is .Some(wv4) && wv4.layout == .Vert // #8 lone child in workspace
+    let mid = t.workspace_wrap_children(w1)? // #7 handle_new_node -> direct_child_focus includes mid
+    assert t.containers_map.get_view(mid) is .Some(mv) && t.direct_child_focus(t.default_seat, .Workspace(w1)) == [mv.id]
+    let (f0, f1, f2, f3) = (t.create_view(5u64, "f0", "a")?, t.create_view(6u64, "f1", "a")?, t.create_view(7u64, "f2", "a")?, t.create_view(8u64, "f3", "a")?)
+    t.add_floating(w1, f0)?; t.add_floating(w1, f1)?; t.add_floating(w1, f2)?; t.replace_container(f1, f3)? // #2 float slot idx
+    assert t.workspaces_map.get_view(w1) is .Some(wv5) && wv5.floating == [f0, f3, f2]
+    t.swap_containers(f0, f3)?; assert t.workspaces_map.get_view(w1) is .Some(wv6) && wv6.floating == [f2, f0, f3] // #3 swap floats
+    assert t.split_container(f2, .Vert)? != f2 && t.check_invariants().is_none() // #8 float wraps
+    let p = t.create_view(9u64, "p", "a")? // #6 forward-edge checks
+    t.workspaces_map.update(w1) { mut ws => ws.tiling.push(p) }?; assert t.check_invariants().is_some()
+    t.workspaces_map.update(w1) { mut ws => let _ = ws.tiling.try_remove(ws.tiling.len() - 1u64); ws.floating.push(p) }?; assert t.check_invariants().is_some()
+    t.workspaces_map.update(w1) { mut ws => let _ = ws.floating.try_remove(ws.floating.len() - 1u64) }?
+    t.containers_map.update(mid) { mut c => c.pending.children.push(p) }?; assert t.check_invariants().is_some()
+    t.containers_map.update(mid) { mut c => let _ = c.pending.children.try_remove(c.pending.children.len() - 1u64) }?; assert t.check_invariants().is_none()
+}

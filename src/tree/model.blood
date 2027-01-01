@@ -1,0 +1,524 @@
+// Sway/i3 container tree data model backed by `std.SlotMap`.
+// ref: sway/tree/node.c, sway/tree/root.c, sway/tree/workspace.c, sway/tree/container.c (88869399)
+namespace bloodward.tree
+
+// ref: sway/tree/node.c:node_init, sway/ipc-json.c:i3_output_id, sway/ipc-json.c:i3_scratch_id
+pub const ROOT_NODE_ID: u64 = 1u64
+pub const I3_SCRATCH_ID: u64 = 2147483646u64
+pub const I3_OUTPUT_ID: u64 = 2147483647u64
+
+@derive(Copy, Eq) pub struct Rect { pub x: i32 = 0, pub y: i32 = 0, pub width: i32 = 0, pub height: i32 = 0 }
+@derive(Copy) pub struct FRect { pub x: f64 = 0.0, pub y: f64 = 0.0, pub width: f64 = 0.0, pub height: f64 = 0.0 }
+@derive(Copy, Eq) pub struct SideGaps { pub top: i32 = 0, pub right: i32 = 0, pub bottom: i32 = 0, pub left: i32 = 0 }
+
+// ref: include/sway/tree/container.h:sway_container_layout, sway_container_border, sway_fullscreen_mode
+@derive(Copy, Eq, Hash, Show) pub enum Layout { None, Horiz, Vert, Stacked, Tabbed }
+@derive(Copy, Eq, Hash, Show) pub enum Border { None, Pixel, Normal, Csd }
+@derive(Copy, Eq, Hash, Show) pub enum FullscreenMode { None, Workspace, Global }
+@derive(Copy, Eq, Show) pub enum TreeError { NotFound, NotAGroup, Cycle, InvalidTarget, SyntheticTarget, IdExhausted }
+
+pub fn Layout.ipc_name(l: Layout) -> str { match l { .None => "none", .Horiz => "splith", .Vert => "splitv", .Stacked => "stacked", .Tabbed => "tabbed" } }
+
+// ref: include/sway/tree/node.h:sway_node_type
+@derive(Copy, Eq, Hash) pub enum NodeRef { Root, Output(std.SlotMap.Key<Output>), Workspace(std.SlotMap.Key<Workspace>), Container(std.SlotMap.Key<Container>) }
+
+// ref: include/sway/output.h:sway_output
+pub struct Output {
+    pub id: u64, pub name: str, pub enabled: bool = true, pub is_fallback: bool = false,
+    pub rect: Rect = Rect {}, pub usable_area: Rect = Rect {}, pub scale: f64 = 1.0,
+    pub workspaces: Vec<std.SlotMap.Key<Workspace>> = [], pub active_workspace: Option<std.SlotMap.Key<Workspace>> = .None,
+    pub dirty: bool = false, pub destroying: bool = false, pub txn_refs: u32 = 0u32,
+}
+
+// ref: include/sway/tree/workspace.h:sway_workspace_state, sway_workspace
+pub struct WorkspaceState {
+    pub fullscreen: Option<std.SlotMap.Key<Container>> = .None, pub rect: Rect = Rect {},
+    pub layout: Layout = .Horiz, pub focused: bool = false, pub output: Option<std.SlotMap.Key<Output>> = .None,
+    pub floating: Vec<std.SlotMap.Key<Container>> = [], pub tiling: Vec<std.SlotMap.Key<Container>> = [],
+}
+pub struct Workspace {
+    pub id: u64, pub name: str, pub output: Option<std.SlotMap.Key<Output>> = .None,
+    pub layout: Layout = .Horiz, pub prev_split_layout: Layout = .Horiz, pub rect: Rect = Rect {},
+    pub tiling: Vec<std.SlotMap.Key<Container>> = [], pub floating: Vec<std.SlotMap.Key<Container>> = [],
+    pub fullscreen: Option<std.SlotMap.Key<Container>> = .None, pub output_priority: Vec<str> = [],
+    pub gaps_inner: i32 = 0, pub gaps_outer: SideGaps = SideGaps {}, pub urgent: bool = false,
+    pub current: WorkspaceState = WorkspaceState {},
+    pub dirty: bool = false, pub destroying: bool = false, pub txn_refs: u32 = 0u32,
+}
+
+// ref: include/sway/tree/container.h:sway_container_state, sway_container
+pub struct ContainerState {
+    pub layout: Layout = .None, pub geom: FRect = FRect {}, pub content: FRect = FRect {},
+    pub fullscreen_mode: FullscreenMode = .None, pub workspace: Option<std.SlotMap.Key<Workspace>> = .None,
+    pub parent: Option<std.SlotMap.Key<Container>> = .None, pub children: Vec<std.SlotMap.Key<Container>> = [],
+    pub focused: bool = false, pub border: Border = .Normal, pub border_thickness: i32 = 2,
+    pub border_top: bool = true, pub border_bottom: bool = true, pub border_left: bool = true, pub border_right: bool = true,
+}
+pub struct Container {
+    pub id: u64, pub view_id: Option<u64> = .None, pub title: str = "", pub app_id: str = "",
+    pub pending: ContainerState = ContainerState {}, pub current: ContainerState = ContainerState {},
+    pub prev_split_layout: Layout = .None, pub is_sticky: bool = false, pub scratchpad: bool = false,
+    pub saved_geom: FRect = FRect {}, pub width_fraction: f64 = 0.0, pub height_fraction: f64 = 0.0,
+    pub alpha: f64 = 1.0, pub urgent: bool = false, pub marks: Vec<str> = [],
+    pub dirty: bool = false, pub destroying: bool = false, pub txn_refs: u32 = 0u32,
+}
+
+// ref: include/sway/input/seat.h:sway_seat
+pub struct Seat { pub name: str, pub focus_stack: Vec<NodeRef> = [], pub prev_workspace_name: Option<str> = .None }
+
+// ref: include/sway/tree/root.h:sway_root
+pub struct Tree {
+    pub root_id: u64 = ROOT_NODE_ID, pub next_id: u64 = 2u64, pub rect: Rect = Rect {},
+    pub outputs_map: std.SlotMap<Output>, pub workspaces_map: std.SlotMap<Workspace>,
+    pub containers_map: std.SlotMap<Container>, pub seats_map: std.SlotMap<Seat>,
+    pub all_outputs: Vec<std.SlotMap.Key<Output>>, pub outputs: Vec<std.SlotMap.Key<Output>>,
+    pub fallback_output: std.SlotMap.Key<Output>, pub scratchpad: Vec<std.SlotMap.Key<Container>>,
+    pub fullscreen_global: Option<std.SlotMap.Key<Container>>, pub default_seat: std.SlotMap.Key<Seat>,
+    pub id_to_node: std.Map<u64, NodeRef>, pub mark_owner: std.Map<str, std.SlotMap.Key<Container>>,
+    pub dirty_nodes: Vec<NodeRef>,
+}
+
+priv fn vec_index_of<T: std.Eq>(v: Vec<T>, item: T) -> Option<u64> { try { .Some(v.index_of(item)?) } catch { std.NotFound {} => .None } }
+priv fn vec_remove_item<T: std.Eq>(mut v: Vec<T>, item: T) -> bool { let .Some(i) = vec_index_of<T>(v, item) else { return false }; let _ = v.try_remove(i); true }
+priv fn vec_insert_clamped<T>(mut v: Vec<T>, idx: u64, move item: T) { if idx >= v.len() { v.push(move item) } else { let _ = try { v.insert(idx, move item)?; true } catch { std.NotFound {} => false } } }
+priv fn vec_move_front<T: std.Eq>(mut v: Vec<T>, move item: T) { let _ = vec_remove_item<T>(mut v, item); vec_insert_clamped<T>(mut v, 0u64, move item) }
+priv fn try_upd<T>(mut m: std.SlotMap<T>, k: std.SlotMap.Key<T>, f: |mut T| -> ()) -> bool { try { m.update(k, f)?; true } catch { std.NotFound {} => false } }
+priv fn upd_req<T>(mut m: std.SlotMap<T>, k: std.SlotMap.Key<T>, f: |mut T| -> ()) fails { TreeError } { if !try_upd<T>(mut m, k, f) { fail TreeError.NotFound {} } }
+
+// ref: sway/tree/root.c:root_create
+pub fn Tree.new() -> Tree {
+    let outputs_map = std.SlotMap.new<Output>()
+    let seats_map = std.SlotMap.new<Seat>()
+    let id_to_node = std.Map.new<u64, NodeRef>()
+    id_to_node.insert(ROOT_NODE_ID, .Root)
+    let fallback_output = outputs_map.insert(Output { id: 2u64, name: "FALLBACK", enabled: false, is_fallback: true })
+    id_to_node.insert(2u64, .Output(fallback_output))
+    let default_seat = seats_map.insert(Seat { name: "seat0" })
+    Tree {
+        next_id: 3u64, outputs_map, workspaces_map: std.SlotMap.new<Workspace>(),
+        containers_map: std.SlotMap.new<Container>(), seats_map,
+        all_outputs: [], outputs: [], fallback_output, scratchpad: [],
+        fullscreen_global: .None, default_seat, id_to_node,
+        mark_owner: std.Map.new<str, std.SlotMap.Key<Container>>(), dirty_nodes: [],
+    }
+}
+
+pub fn Tree.is_synthetic_id(id: u64) -> bool { id == I3_OUTPUT_ID || id == I3_SCRATCH_ID }
+pub fn Tree.node_by_id(t: Tree, id: u64) -> Option<NodeRef> { t.id_to_node.lookup(id) }
+
+// ref: sway/tree/node.c:node_init
+pub fn Tree.alloc_id(mut t: Tree) -> u64 fails { TreeError } {
+    loop (cand: u64 = t.next_id) {
+        if cand == std.u64.MAX { fail TreeError.IdExhausted {} }
+        if Tree.is_synthetic_id(cand) { continue(cand + 1u64) }
+        t.next_id = cand + 1u64; break cand
+    }
+}
+
+// ref: sway/tree/node.c:node_set_dirty
+pub fn Tree.mark_dirty(mut t: Tree, n: NodeRef) {
+    match n {
+        .Root => (),
+        .Output(k) => { let _ = try_upd<Output>(mut t.outputs_map, k) { mut o => if !o.destroying { o.dirty = true } } },
+        .Workspace(k) => { let _ = try_upd<Workspace>(mut t.workspaces_map, k) { mut w => if !w.destroying { w.dirty = true } } },
+        .Container(k) => { let _ = try_upd<Container>(mut t.containers_map, k) { mut c => if !c.destroying { c.dirty = true } } },
+    }
+    if !t.dirty_nodes.contains(n) { t.dirty_nodes.push(n) }
+}
+
+pub fn Tree.add_output(mut t: Tree, name: str, rect: Rect, enabled: bool) -> std.SlotMap.Key<Output> fails { TreeError } {
+    let id = t.alloc_id()?
+    let k = t.outputs_map.insert(Output { id, name: name.clone(), enabled, rect, usable_area: rect })
+    t.all_outputs.push(k); if enabled { t.outputs.push(k) }; t.id_to_node.insert(id, .Output(k)); k
+}
+
+// ref: sway/tree/workspace.c:workspace_create, workspace_detach
+pub fn Tree.create_workspace(mut t: Tree, out_k: std.SlotMap.Key<Output>, name: str) -> std.SlotMap.Key<Workspace> fails { TreeError } {
+    let .Some(ov) = t.outputs_map.get_view(out_k) else { fail TreeError.NotFound {} }
+    if ov.destroying { fail TreeError.NotFound {} }
+    let (rect, id) = (ov.usable_area, t.alloc_id()?)
+    let ws_k = t.workspaces_map.insert(Workspace { id, name: name.clone(), output: .Some(out_k), rect })
+    t.id_to_node.insert(id, .Workspace(ws_k))
+    upd_req<Output>(mut t.outputs_map, out_k) { mut o => o.workspaces.push(ws_k); if o.active_workspace.is_none() { o.active_workspace = .Some(ws_k) } }?
+    t.seat_append_all(.Workspace(ws_k)); t.mark_dirty(.Output(out_k)); t.mark_dirty(.Workspace(ws_k)); ws_k
+}
+pub fn Tree.detach_workspace(mut t: Tree, ws_k: std.SlotMap.Key<Workspace>) fails { TreeError } {
+    let .Some(wv) = t.workspaces_map.get_view(ws_k) else { fail TreeError.NotFound {} }
+    let .Some(out_k) = wv.output else { return }
+    let _ = try_upd<Output>(mut t.outputs_map, out_k) { mut o =>
+        let _ = vec_remove_item<std.SlotMap.Key<Workspace>>(mut o.workspaces, ws_k)
+        if o.active_workspace == .Some(ws_k) { o.active_workspace = if o.workspaces.len() > 0u64 { .Some(o.workspaces[0]) } else { .None } }
+    }
+    let _ = try_upd<Workspace>(mut t.workspaces_map, ws_k) { mut w => w.output = .None }
+    t.mark_dirty(.Workspace(ws_k)); t.mark_dirty(.Output(out_k))
+}
+
+// ref: sway/tree/container.c:container_create
+pub fn Tree.create_view(mut t: Tree, view_id: u64, title: str, app_id: str) -> std.SlotMap.Key<Container> fails { TreeError } {
+    let id = t.alloc_id()?
+    let k = t.containers_map.insert(Container { id, view_id: .Some(view_id), title: title.clone(), app_id: app_id.clone() })
+    t.id_to_node.insert(id, .Container(k)); t.seat_append_all(.Container(k)); k
+}
+pub fn Tree.create_group(mut t: Tree, layout: Layout) -> std.SlotMap.Key<Container> fails { TreeError } {
+    let id = t.alloc_id()?
+    let k = t.containers_map.insert(Container { id, pending: ContainerState { layout } })
+    t.id_to_node.insert(id, .Container(k)); t.seat_append_all(.Container(k)); k
+}
+
+pub fn Tree.is_live_container(t: Tree, k: std.SlotMap.Key<Container>) -> bool { match t.containers_map.get_view(k) { .Some(c) => !c.destroying, .None => false } }
+pub fn Tree.container_is_view(t: Tree, k: std.SlotMap.Key<Container>) -> bool { match t.containers_map.get_view(k) { .Some(c) => !c.destroying && c.view_id.is_some(), .None => false } }
+// ref: sway/tree/container.c:container_is_floating
+pub fn Tree.container_is_floating(t: Tree, k: std.SlotMap.Key<Container>) -> bool {
+    let .Some(c) = t.containers_map.get_view(k) else { return false }
+    if c.destroying || c.pending.parent.is_some() { return false }
+    match c.pending.workspace { .Some(wk) => match t.workspaces_map.get_view(wk) { .Some(w) => w.floating.contains(k), .None => false }, .None => false }
+}
+pub fn Tree.container_is_scratchpad_hidden(t: Tree, k: std.SlotMap.Key<Container>) -> bool { match t.containers_map.get_view(k) { .Some(c) => !c.destroying && c.scratchpad && c.pending.workspace.is_none(), .None => false } }
+
+// ref: sway/tree/container.c:container_has_ancestor
+pub fn Tree.has_ancestor(t: Tree, descendant: std.SlotMap.Key<Container>, ancestor: std.SlotMap.Key<Container>) -> bool {
+    loop (cur: std.SlotMap.Key<Container> = descendant, steps: u64 = 0u64) {
+        if steps > t.containers_map.len() { break false }
+        let .Some(cv) = t.containers_map.get_view(cur) else { break false }
+        let .Some(p) = cv.pending.parent else { break false }
+        if p == ancestor { break true }
+        continue(p, steps + 1u64)
+    }
+}
+
+pub fn Tree.sibling_index(t: Tree, k: std.SlotMap.Key<Container>) -> Option<u64> {
+    let .Some(c) = t.containers_map.get_view(k) else { return .None }
+    if c.destroying { return .None }
+    match c.pending.parent {
+        .Some(pk) => match t.containers_map.get_view(pk) { .Some(p) => vec_index_of<std.SlotMap.Key<Container>>(p.pending.children, k), .None => .None },
+        .None => match c.pending.workspace {
+            .Some(wk) => match t.workspaces_map.get_view(wk) {
+                .Some(w) => match vec_index_of<std.SlotMap.Key<Container>>(w.tiling, k) { .Some(i) => .Some(i), .None => vec_index_of<std.SlotMap.Key<Container>>(w.floating, k) },
+                .None => .None,
+            },
+            .None => .None,
+        },
+    }
+}
+
+// ref: sway/tree/container.c:container_fullscreen_disable, container_set_fullscreen
+priv fn Tree.fullscreen_disable(mut t: Tree, k: std.SlotMap.Key<Container>) {
+    let .Some(cv) = t.containers_map.get_view(k) else { return }
+    let (fs, ws_opt) = (cv.pending.fullscreen_mode, cv.pending.workspace)
+    if fs == .None { return }
+    if fs == .Workspace && ws_opt is .Some(wk) { let _ = try_upd<Workspace>(mut t.workspaces_map, wk) { mut w => if w.fullscreen == .Some(k) { w.fullscreen = .None } } }
+    else if fs == .Global && t.fullscreen_global == .Some(k) { t.fullscreen_global = .None }
+    let _ = try_upd<Container>(mut t.containers_map, k) { mut c => c.pending.fullscreen_mode = .None }; t.mark_dirty(.Container(k))
+}
+pub fn Tree.set_fullscreen(mut t: Tree, k: std.SlotMap.Key<Container>, mode: FullscreenMode) fails { TreeError } {
+    let (destroying, cur_fs, ws_opt) = match t.containers_map.get_view(k) { .Some(c) => (c.destroying, c.pending.fullscreen_mode, c.pending.workspace), .None => fail TreeError.NotFound {} }
+    if destroying { fail TreeError.NotFound {} }; if cur_fs == mode { return }
+    match mode {
+        .None => t.fullscreen_disable(k),
+        .Workspace => {
+            if t.fullscreen_global is .Some(gk) { t.fullscreen_disable(gk) }
+            if ws_opt is .Some(wk) {
+                let prev: Option<std.SlotMap.Key<Container>> = match t.workspaces_map.get_view(wk) { .Some(w) => w.fullscreen, .None => .None }
+                if prev is .Some(pk) { t.fullscreen_disable(pk) }
+                let _ = try_upd<Workspace>(mut t.workspaces_map, wk) { mut w => w.fullscreen = .Some(k) }
+            }
+            let _ = try_upd<Container>(mut t.containers_map, k) { mut c => c.pending.fullscreen_mode = .Workspace }; t.mark_dirty(.Container(k))
+        },
+        .Global => {
+            if t.fullscreen_global is .Some(gk) { t.fullscreen_disable(gk) }
+            if cur_fs == .Workspace { t.fullscreen_disable(k) }
+            t.fullscreen_global = .Some(k)
+            let _ = try_upd<Container>(mut t.containers_map, k) { mut c => c.pending.fullscreen_mode = .Global }; t.mark_dirty(.Container(k))
+        },
+    }
+}
+// ref: sway/tree/container.c:container_handle_fullscreen_reparent
+priv fn Tree.repair_fullscreen_reparent(mut t: Tree, k: std.SlotMap.Key<Container>) {
+    let (fs, ws_opt) = match t.containers_map.get_view(k) { .Some(c) => (c.pending.fullscreen_mode, c.pending.workspace), .None => return }
+    match (fs, ws_opt) {
+        (.Workspace, .Some(ws_k)) => {
+            let prev = match t.workspaces_map.get_view(ws_k) { .Some(w) => w.fullscreen, .None => return }
+            if prev == .Some(k) { return }; if prev is .Some(pk) { t.fullscreen_disable(pk) }
+            let _ = try_upd<Workspace>(mut t.workspaces_map, ws_k) { mut w => w.fullscreen = .Some(k) }
+        },
+        (.Global, .Some(_)) => { if t.fullscreen_global is .Some(gk) && gk != k { t.fullscreen_disable(gk) }; t.fullscreen_global = .Some(k) },
+        _ => (),
+    }
+}
+priv fn Tree.propagate_workspace(mut t: Tree, root_k: std.SlotMap.Key<Container>, ws: Option<std.SlotMap.Key<Workspace>>) {
+    let stack: Vec<std.SlotMap.Key<Container>> = [root_k]
+    while stack.len() > 0u64 {
+        let cur = try { stack.pop()? } catch { std.NotFound {} => break }
+        let (old_ws, fs, kids) = match t.containers_map.get_view(cur) { .Some(c) => (c.pending.workspace, c.pending.fullscreen_mode, c.pending.children.clone()), .None => continue }
+        if ws.is_none() {
+            if fs == .Workspace && old_ws is .Some(wk) { let _ = try_upd<Workspace>(mut t.workspaces_map, wk) { mut w => if w.fullscreen == .Some(cur) { w.fullscreen = .None } } }
+            if fs == .Global && t.fullscreen_global == .Some(cur) { t.fullscreen_global = .None }
+        }
+        let _ = try_upd<Container>(mut t.containers_map, cur) { mut c => c.pending.workspace = ws }
+        if ws.is_some() { t.repair_fullscreen_reparent(cur) }
+        for kid in kids { stack.push(kid) }
+    }
+}
+priv fn Tree.detach_if_attached(mut t: Tree, child: std.SlotMap.Key<Container>) fails { TreeError } {
+    if t.containers_map.get_view(child) is .Some(c) && (c.pending.parent.is_some() || c.pending.workspace.is_some()) { t.detach_container(child)? }
+}
+
+// ref: sway/tree/container.c:container_detach
+pub fn Tree.detach_container(mut t: Tree, child: std.SlotMap.Key<Container>) fails { TreeError } {
+    let .Some(cv) = t.containers_map.get_view(child) else { fail TreeError.NotFound {} }
+    let (old_parent, old_ws) = (cv.pending.parent, cv.pending.workspace)
+    match old_parent {
+        .Some(pk) => { let _ = try_upd<Container>(mut t.containers_map, pk) { mut p => let _ = vec_remove_item<std.SlotMap.Key<Container>>(mut p.pending.children, child) }; t.mark_dirty(.Container(pk)) },
+        .None => if old_ws is .Some(wk) {
+            let _ = try_upd<Workspace>(mut t.workspaces_map, wk) { mut w => if !vec_remove_item<std.SlotMap.Key<Container>>(mut w.tiling, child) { let _ = vec_remove_item<std.SlotMap.Key<Container>>(mut w.floating, child) } }
+            t.mark_dirty(.Workspace(wk))
+        },
+    }
+    let _ = try_upd<Container>(mut t.containers_map, child) { mut c => c.pending.parent = .None }
+    t.propagate_workspace(child, .None); t.mark_dirty(.Container(child))
+}
+priv fn Tree.attach_ws_root(mut t: Tree, ws_k: std.SlotMap.Key<Workspace>, child: std.SlotMap.Key<Container>, floating: bool, idx: u64) fails { TreeError } {
+    if !t.is_live_container(child) { fail TreeError.NotFound {} }
+    let .Some(wv) = t.workspaces_map.get_view(ws_k) else { fail TreeError.NotFound {} }
+    if wv.destroying { fail TreeError.NotFound {} }
+    t.detach_if_attached(child)?
+    upd_req<Workspace>(mut t.workspaces_map, ws_k) { mut w => if floating { vec_insert_clamped<std.SlotMap.Key<Container>>(mut w.floating, idx, child) } else { vec_insert_clamped<std.SlotMap.Key<Container>>(mut w.tiling, idx, child) } }?
+    let _ = try_upd<Container>(mut t.containers_map, child) { mut c => c.pending.parent = .None }
+    t.propagate_workspace(child, .Some(ws_k)); t.mark_dirty(.Workspace(ws_k)); t.mark_dirty(.Container(child))
+}
+
+// ref: sway/tree/workspace.c:workspace_insert_tiling_direct, workspace_add_floating
+pub fn Tree.insert_tiling(mut t: Tree, ws_k: std.SlotMap.Key<Workspace>, child: std.SlotMap.Key<Container>, idx: u64) fails { TreeError } { t.attach_ws_root(ws_k, child, false, idx)? }
+pub fn Tree.add_floating(mut t: Tree, ws_k: std.SlotMap.Key<Workspace>, child: std.SlotMap.Key<Container>) fails { TreeError } { t.attach_ws_root(ws_k, child, true, std.u64.MAX)? }
+
+pub fn Tree.raise_floating(mut t: Tree, child: std.SlotMap.Key<Container>) fails { TreeError } {
+    if !t.container_is_floating(child) { fail TreeError.InvalidTarget {} }
+    let .Some(cv) = t.containers_map.get_view(child) else { fail TreeError.NotFound {} }
+    let .Some(ws_k) = cv.pending.workspace else { fail TreeError.InvalidTarget {} }
+    upd_req<Workspace>(mut t.workspaces_map, ws_k) { mut w => if vec_remove_item<std.SlotMap.Key<Container>>(mut w.floating, child) { w.floating.push(child) } }?
+    t.mark_dirty(.Workspace(ws_k))
+}
+
+// ref: sway/tree/container.c:container_insert_child
+pub fn Tree.insert_child(mut t: Tree, parent: std.SlotMap.Key<Container>, child: std.SlotMap.Key<Container>, idx: u64) fails { TreeError } {
+    if !t.is_live_container(parent) || !t.is_live_container(child) { fail TreeError.NotFound {} }
+    if t.container_is_view(parent) { fail TreeError.NotAGroup {} }
+    if parent == child || t.has_ancestor(parent, child) { fail TreeError.Cycle {} }
+    t.detach_if_attached(child)?
+    let parent_ws = match t.containers_map.get_view(parent) { .Some(p) => p.pending.workspace, .None => fail TreeError.NotFound {} }
+    upd_req<Container>(mut t.containers_map, parent) { mut p => vec_insert_clamped<std.SlotMap.Key<Container>>(mut p.pending.children, idx, child) }?
+    let _ = try_upd<Container>(mut t.containers_map, child) { mut c => c.pending.parent = .Some(parent) }
+    t.propagate_workspace(child, parent_ws); t.mark_dirty(.Container(parent)); t.mark_dirty(.Container(child))
+}
+
+// ref: sway/tree/container.c:container_add_sibling
+priv fn Tree.attach_slot(mut t: Tree, child: std.SlotMap.Key<Container>, p: Option<std.SlotMap.Key<Container>>, ws: Option<std.SlotMap.Key<Workspace>>, is_float: bool, idx: u64) fails { TreeError } {
+    match p { .Some(pk) => t.insert_child(pk, child, idx)?, .None => if ws is .Some(wk) { t.attach_ws_root(wk, child, is_float, idx)? } }
+}
+
+// ref: sway/tree/container.c:container_replace
+pub fn Tree.replace_container(mut t: Tree, old_k: std.SlotMap.Key<Container>, new_k: std.SlotMap.Key<Container>) fails { TreeError } {
+    if !t.is_live_container(old_k) || !t.is_live_container(new_k) { fail TreeError.NotFound {} }
+    if old_k == new_k || t.has_ancestor(old_k, new_k) { fail TreeError.Cycle {} }
+    let .Some(ov0) = t.containers_map.get_view(old_k) else { fail TreeError.NotFound {} }
+    let (fs, wf, hf, attached) = (ov0.pending.fullscreen_mode, ov0.width_fraction, ov0.height_fraction, ov0.pending.parent.is_some() || ov0.pending.workspace.is_some())
+    if fs != .None { t.fullscreen_disable(old_k) }
+    if attached {
+        t.detach_if_attached(new_k)?
+        let .Some(ov) = t.containers_map.get_view(old_k) else { fail TreeError.NotFound {} }
+        let (old_parent, old_ws, was_float, idx) = (ov.pending.parent, ov.pending.workspace, t.container_is_floating(old_k), t.sibling_index(old_k) ?? 0u64)
+        t.detach_container(old_k)?; t.attach_slot(new_k, old_parent, old_ws, was_float, idx)?
+        let _ = try_upd<Container>(mut t.containers_map, new_k) { mut c => c.width_fraction = wf; c.height_fraction = hf }
+    }
+    if fs != .None { t.set_fullscreen(new_k, fs)? }
+}
+
+// ref: sway/tree/workspace.c:workspace_wrap_children
+pub fn Tree.workspace_wrap_children(mut t: Tree, ws_k: std.SlotMap.Key<Workspace>) -> std.SlotMap.Key<Container> fails { TreeError } {
+    let .Some(wv) = t.workspaces_map.get_view(ws_k) else { fail TreeError.NotFound {} }
+    if wv.destroying { fail TreeError.NotFound {} }
+    let (fs, layout, kids) = (wv.fullscreen, wv.layout, wv.tiling.clone())
+    let middle = t.create_group(layout)?
+    for kid in kids { t.detach_container(kid)?; t.insert_child(middle, kid, std.u64.MAX)? }
+    t.insert_tiling(ws_k, middle, 0u64)?
+    let _ = try_upd<Workspace>(mut t.workspaces_map, ws_k) { mut w => w.fullscreen = fs }; middle
+}
+
+// ref: sway/tree/container.c:container_split
+pub fn Tree.split_container(mut t: Tree, child: std.SlotMap.Key<Container>, layout: Layout) -> std.SlotMap.Key<Container> fails { TreeError } {
+    let .Some(cv) = t.containers_map.get_view(child) else { fail TreeError.NotFound {} }
+    if cv.destroying { fail TreeError.NotFound {} }
+    let (geom, wf, hf) = (cv.pending.geom, cv.width_fraction, cv.height_fraction)
+    match cv.pending.parent {
+        .Some(pk) => if t.containers_map.get_view(pk) is .Some(p) && p.pending.children.len() == 1u64 && (p.pending.layout == .Horiz || p.pending.layout == .Vert) {
+            let _ = try_upd<Container>(mut t.containers_map, pk) { mut pc => pc.pending.layout = layout }; t.mark_dirty(.Container(pk)); return child
+        },
+        .None => if !t.container_is_floating(child) && cv.pending.workspace is .Some(wk) {
+            if t.workspaces_map.get_view(wk) is .Some(w) && w.tiling.len() == 1u64 && (w.layout == .Horiz || w.layout == .Vert) {
+                let _ = try_upd<Workspace>(mut t.workspaces_map, wk) { mut ws => ws.layout = layout }; t.mark_dirty(.Workspace(wk)); return child
+            }
+        },
+    }
+    let wrap = t.create_group(layout)?
+    let _ = try_upd<Container>(mut t.containers_map, wrap) { mut c => c.pending.geom = geom; c.width_fraction = wf; c.height_fraction = hf }
+    t.replace_container(child, wrap)?; t.insert_child(wrap, child, 0u64)?; wrap
+}
+
+pub fn Tree.pin_container(mut t: Tree, k: std.SlotMap.Key<Container>) fails { TreeError } { upd_req<Container>(mut t.containers_map, k) { mut c => c.txn_refs = c.txn_refs + 1u32 }? }
+pub fn Tree.unpin_container(mut t: Tree, k: std.SlotMap.Key<Container>) fails { TreeError } {
+    let drop_now = false
+    upd_req<Container>(mut t.containers_map, k) { mut c => if c.txn_refs > 0u32 { c.txn_refs = c.txn_refs - 1u32 }; if c.txn_refs == 0u32 && c.destroying { drop_now = true } }?
+    if drop_now { let _ = t.containers_map.remove(k) }
+}
+
+// ref: sway/tree/container.c:container_begin_destroy, container_reap_empty
+pub fn Tree.begin_destroy_container(mut t: Tree, k: std.SlotMap.Key<Container>) fails { TreeError } {
+    let .Some(cv) = t.containers_map.get_view(k) else { fail TreeError.NotFound {} }
+    if cv.destroying { fail TreeError.NotFound {} }
+    let (id, marks, kids, txn_refs) = (cv.id, cv.marks.clone(), cv.pending.children.clone(), cv.txn_refs)
+    for m in marks { let _ = t.mark_owner.remove(m) }
+    let _ = t.id_to_node.remove(id); let _ = vec_remove_item<std.SlotMap.Key<Container>>(mut t.scratchpad, k); t.seat_remove_all(.Container(k))
+    for kid in kids { t.detach_container(kid)? }; t.detach_container(k)?
+    let _ = try_upd<Container>(mut t.containers_map, k) { mut c => c.marks.clear(); c.scratchpad = false; c.pending.fullscreen_mode = .None; c.destroying = true }
+    if txn_refs == 0u32 { let _ = t.containers_map.remove(k) }
+}
+pub fn Tree.reap_empty(mut t: Tree, start: std.SlotMap.Key<Container>) -> u64 fails { TreeError } {
+    if !t.is_live_container(start) { fail TreeError.NotFound {} }
+    loop (cur_opt: Option<std.SlotMap.Key<Container>> = .Some(start), reaped: u64 = 0u64) {
+        let .Some(cur) = cur_opt else { break reaped }
+        let .Some(cv) = t.containers_map.get_view(cur) else { break reaped }
+        if cv.destroying || cv.view_id.is_some() || cv.pending.children.len() > 0u64 { break reaped }
+        let parent = cv.pending.parent; t.begin_destroy_container(cur)?; continue(parent, reaped + 1u64)
+    }
+}
+
+// ref: sway/tree/container.c:container_swap, swap_places
+pub fn Tree.swap_containers(mut t: Tree, a: std.SlotMap.Key<Container>, b: std.SlotMap.Key<Container>) fails { TreeError } {
+    if !t.is_live_container(a) || !t.is_live_container(b) { fail TreeError.NotFound {} }
+    if a == b || t.has_ancestor(a, b) || t.has_ancestor(b, a) { fail TreeError.Cycle {} }
+    let .Some(av) = t.containers_map.get_view(a) else { fail TreeError.NotFound {} }
+    let .Some(bv) = t.containers_map.get_view(b) else { fail TreeError.NotFound {} }
+    let (pa, wsa, fa, fsa, ga, wfa, hfa) = (av.pending.parent, av.pending.workspace, t.container_is_floating(a), av.pending.fullscreen_mode, av.pending.geom, av.width_fraction, av.height_fraction)
+    let (pb, wsb, fb, fsb, gb, wfb, hfb) = (bv.pending.parent, bv.pending.workspace, t.container_is_floating(b), bv.pending.fullscreen_mode, bv.pending.geom, bv.width_fraction, bv.height_fraction)
+    let .Some(ia) = t.sibling_index(a) else { fail TreeError.InvalidTarget {} }
+    let .Some(ib) = t.sibling_index(b) else { fail TreeError.InvalidTarget {} }
+    if fsa != .None { t.fullscreen_disable(a) }
+    if fsb != .None { t.fullscreen_disable(b) }
+    let _ = try_upd<Container>(mut t.containers_map, a) { mut c => c.pending.geom = gb; c.width_fraction = wfb; c.height_fraction = hfb }
+    let _ = try_upd<Container>(mut t.containers_map, b) { mut c => c.pending.geom = ga; c.width_fraction = wfa; c.height_fraction = hfa }
+    if pa == pb && wsa == wsb && !fa && !fb {
+        match pa {
+            .Some(pk) => { let _ = try_upd<Container>(mut t.containers_map, pk) { mut p => p.pending.children.swap(ia, ib) }; t.mark_dirty(.Container(pk)) },
+            .None => if wsa is .Some(wk) { let _ = try_upd<Workspace>(mut t.workspaces_map, wk) { mut w => w.tiling.swap(ia, ib) }; t.mark_dirty(.Workspace(wk)) },
+        }
+    } else {
+        t.detach_container(a)?; t.detach_container(b)?
+        if fb { if wsb is .Some(wk) { t.add_floating(wk, a)? } } else { t.attach_slot(a, pb, wsb, false, ib)? }
+        if fa { if wsa is .Some(wk) { t.add_floating(wk, b)? } } else { t.attach_slot(b, pa, wsa, false, ia)? }
+    }
+    if fsa != .None { t.set_fullscreen(b, fsa)? }
+    if fsb != .None { t.set_fullscreen(a, fsb)? }
+}
+
+// ref: sway/tree/container.c:container_mark_add, container_mark_remove
+pub fn Tree.mark_add(mut t: Tree, con_k: std.SlotMap.Key<Container>, mark: str) fails { TreeError } {
+    if !t.is_live_container(con_k) { fail TreeError.NotFound {} }
+    if t.mark_owner.lookup(mark) is .Some(prev) {
+        if prev == con_k { return }
+        let _ = try_upd<Container>(mut t.containers_map, prev) { mut c => let _ = vec_remove_item<str>(mut c.marks, mark) }
+    }
+    upd_req<Container>(mut t.containers_map, con_k) { mut c => if !c.marks.contains(mark) { c.marks.push(mark.clone()) } }?
+    t.mark_owner.insert(mark.clone(), con_k)
+}
+pub fn Tree.mark_remove(mut t: Tree, con_k: std.SlotMap.Key<Container>, mark: str) -> bool fails { TreeError } {
+    if !t.is_live_container(con_k) { fail TreeError.NotFound {} }
+    let removed = false
+    upd_req<Container>(mut t.containers_map, con_k) { mut c => removed = vec_remove_item<str>(mut c.marks, mark) }?
+    if removed { let _ = t.mark_owner.remove(mark) }; removed
+}
+pub fn Tree.container_by_mark(t: Tree, mark: str) -> Option<std.SlotMap.Key<Container>> { t.mark_owner.lookup(mark) }
+
+priv fn Tree.is_live_node(t: Tree, n: NodeRef) -> bool {
+    match n {
+        .Root => true, .Container(k) => t.is_live_container(k),
+        .Output(k) => match t.outputs_map.get_view(k) { .Some(o) => !o.destroying, .None => false },
+        .Workspace(k) => match t.workspaces_map.get_view(k) { .Some(w) => !w.destroying, .None => false },
+    }
+}
+// ref: sway/input/seat.c:handle_new_node, seat_node_from_node
+priv fn Tree.seat_append_all(mut t: Tree, target: NodeRef) { for sk in t.seats_map.keys_view().to_vec() { let _ = try_upd<Seat>(mut t.seats_map, sk) { mut s => if !s.focus_stack.contains(target) { s.focus_stack.push(target) } } } }
+priv fn Tree.seat_remove_all(mut t: Tree, target: NodeRef) { for sk in t.seats_map.keys_view().to_vec() { let _ = try_upd<Seat>(mut t.seats_map, sk) { mut s => let _ = vec_remove_item<NodeRef>(mut s.focus_stack, target) } } }
+
+// ref: sway/input/seat.c:seat_set_focus
+pub fn Tree.seat_set_focus(mut t: Tree, seat_k: std.SlotMap.Key<Seat>, target: NodeRef) fails { TreeError } {
+    if !t.is_live_node(target) { fail TreeError.NotFound {} }
+    let chain: Vec<NodeRef> = [target]
+    match target {
+        .Container(ck) => {
+            let ws_opt: Option<std.SlotMap.Key<Workspace>> = match t.containers_map.get_view(ck) { .Some(c) => c.pending.workspace, .None => .None }
+            loop (cur: std.SlotMap.Key<Container> = ck, steps: u64 = 0u64) {
+                if steps > t.containers_map.len() { break }
+                let .Some(cv) = t.containers_map.get_view(cur) else { break }
+                let .Some(p) = cv.pending.parent else { break }
+                chain.push(.Container(p)); continue(p, steps + 1u64)
+            }
+            if ws_opt is .Some(wk) {
+                chain.push(.Workspace(wk))
+                if t.workspaces_map.get_view(wk) is .Some(w) && w.output is .Some(ok) { chain.push(.Output(ok)) }
+            }
+        },
+        .Workspace(wk) => if t.workspaces_map.get_view(wk) is .Some(w) && w.output is .Some(ok) { chain.push(.Output(ok)) },
+        .Output(_) | .Root => (),
+    }
+    upd_req<Seat>(mut t.seats_map, seat_k) { mut s => let i = chain.len(); while i > 0u64 { i = i - 1u64; vec_move_front<NodeRef>(mut s.focus_stack, chain[i]) } }?
+}
+pub fn Tree.seat_focus(t: Tree, seat_k: std.SlotMap.Key<Seat>) -> Option<NodeRef> { match t.seats_map.get_view(seat_k) { .Some(s) => if s.focus_stack.len() > 0u64 { .Some(s.focus_stack[0]) } else { .None }, .None => .None } }
+// ref: sway/ipc-json.c:ipc_json_describe_node_recursive
+pub fn Tree.direct_child_focus(t: Tree, seat_k: std.SlotMap.Key<Seat>, parent: NodeRef) -> Vec<u64> {
+    let out: Vec<u64> = []; let .Some(s) = t.seats_map.get_view(seat_k) else { return out }
+    for n in s.focus_stack {
+        match (parent, n) {
+            (.Workspace(wk), .Container(ck)) => if t.containers_map.get_view(ck) is .Some(c) && !c.destroying && c.pending.parent.is_none() && c.pending.workspace == .Some(wk) { out.push(c.id) },
+            (.Container(pk), .Container(ck)) => if t.containers_map.get_view(ck) is .Some(c) && !c.destroying && c.pending.parent == .Some(pk) { out.push(c.id) },
+            (.Output(ok), .Workspace(wk)) => if t.workspaces_map.get_view(wk) is .Some(w) && !w.destroying && w.output == .Some(ok) { out.push(w.id) },
+            _ => (),
+        }
+    }
+    out
+}
+// Structural invariant audit: acyclicity, unique ownership, forward+back links, marks, IDs, focus, fullscreen.
+pub fn Tree.check_invariants(t: Tree) -> Option<str> {
+    let seen = std.Set.new<std.SlotMap.Key<Container>>()
+    for ck in t.containers_map.keys_view() {
+        let .Some(c) = t.containers_map.get_view(ck) else { return .Some("missing container") }
+        if c.destroying { continue }
+        if t.has_ancestor(ck, ck) { return .Some("cycle") }
+        if c.view_id.is_some() && c.pending.children.len() > 0u64 { return .Some("view has children") }
+        if t.id_to_node.lookup(c.id) != .Some(.Container(ck)) { return .Some("stale id_to_node") }
+        for m in c.marks { if t.mark_owner.lookup(m) != .Some(ck) { return .Some("mark owner mismatch") } }
+        match c.pending.parent {
+            .Some(pk) => if !(t.containers_map.get_view(pk) is .Some(p) && !p.destroying && p.view_id.is_none() && p.pending.children.contains(ck) && c.pending.workspace == p.pending.workspace) { return .Some("parent backlink mismatch") },
+            .None => if c.pending.workspace is .Some(wk) { if !(t.workspaces_map.get_view(wk) is .Some(w) && !w.destroying && w.tiling.contains(ck) != w.floating.contains(ck)) { return .Some("workspace membership mismatch") } },
+        }
+        if c.pending.workspace is .Some(wk) {
+            if c.pending.fullscreen_mode == .Workspace && !(t.workspaces_map.get_view(wk) is .Some(w) && w.fullscreen == .Some(ck)) { return .Some("untracked ws fullscreen") }
+            if c.pending.fullscreen_mode == .Global && t.fullscreen_global != .Some(ck) { return .Some("untracked global fullscreen") }
+        }
+        for kid in c.pending.children {
+            if !seen.insert(kid) { return .Some("duplicate owner") }
+            if !(t.containers_map.get_view(kid) is .Some(kc) && !kc.destroying && kc.pending.parent == .Some(ck) && kc.pending.workspace == c.pending.workspace) { return .Some("child forward mismatch") }
+        }
+    }
+    for wk in t.workspaces_map.keys_view() {
+        let .Some(w) = t.workspaces_map.get_view(wk) else { continue }
+        if w.destroying { continue }
+        for ck in w.tiling { if !seen.insert(ck) || !(t.containers_map.get_view(ck) is .Some(c) && !c.destroying && c.pending.parent.is_none() && c.pending.workspace == .Some(wk)) { return .Some("tiling forward mismatch") } }
+        for ck in w.floating { if !seen.insert(ck) || !(t.containers_map.get_view(ck) is .Some(c) && !c.destroying && c.pending.parent.is_none() && c.pending.workspace == .Some(wk)) { return .Some("floating forward mismatch") } }
+        if w.fullscreen is .Some(fk) && !(t.containers_map.get_view(fk) is .Some(fc) && !fc.destroying && fc.pending.workspace == .Some(wk) && fc.pending.fullscreen_mode == .Workspace) { return .Some("ws fullscreen mismatch") }
+    }
+    if t.fullscreen_global is .Some(gk) && !(t.containers_map.get_view(gk) is .Some(gc) && !gc.destroying && gc.pending.fullscreen_mode == .Global) { return .Some("global fullscreen mismatch") }
+    for m in t.mark_owner.keys_view() { if !(t.mark_owner.lookup(m) is .Some(ck) && t.containers_map.get_view(ck) is .Some(c) && !c.destroying && c.marks.contains(m)) { return .Some("stale mark owner") } }
+    for id in t.id_to_node.keys_view() { if !(t.id_to_node.lookup(id) is .Some(nr) && t.is_live_node(nr)) { return .Some("stale id entry") } }
+    for sk in t.seats_map.keys_view() { if t.seats_map.get_view(sk) is .Some(s) { for n in s.focus_stack { if !t.is_live_node(n) { return .Some("stale seat focus") } } } }
+    .None
+}

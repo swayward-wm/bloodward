@@ -10,4 +10,5 @@ Package {
             libs: ["wayland-server", "xkbcommon"]
         }
     }
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

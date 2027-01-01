@@ -1,0 +1,17 @@
+// Shared `pkg/verify` helpers and `std.SlotMap` contract test (Spec 04 §1).
+namespace bloodward.verify_tests
+pub const MAX_STATES: u64 = 20000u64
+pub fn prove_graph<M: verify.Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(sp: verify.Spec<M, S, A, verify.Exact<M, S>>, name: str) -> verify.Space<S, A, verify.Exact<M, S>> needs { std.test.Asserts } {
+    let found = sp.try_explore(name: name.clone(), max_states: .Some(MAX_STATES)); found.verdict.assert_proved(); assert found.space.states_len() <= MAX_STATES; found.space
+}
+pub fn mutant_caught<M: verify.Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(label: str, sp: verify.Spec<M, S, A, verify.Exact<M, S>>, op: str, kind: str) -> verify.BreakVerdict {
+    verify.breaks(label, sp.try_explore(name: label.clone(), max_states: .Some(MAX_STATES)).verdict, op: .Some(op.clone()), kind: .Some(.Custom(kind.clone())))
+}
+test "slot_map contract" {
+    let m = std.SlotMap.new<u64>(); let (k1, k2, k3) = (m.insert(10u64), m.insert(20u64), m.insert(30u64))
+    assert m.len() == 3u64 && (try { m.update(k2) { mut v => v = 25u64 }?; true } catch { std.NotFound {} => false })
+    assert m.remove(k2) == .Some(25u64) && m.remove(k2) == .None && !m.contains(k2) && m.get_view(k2).is_none()
+    assert !(try { m.update(k2) { mut v => v = 99u64 }?; true } catch { std.NotFound {} => false })
+    assert m.get_view(k1) is .Some(v1) && v1 == 10u64 && m.get_view(k3) is .Some(v3) && v3 == 30u64
+    let k4 = m.insert(40u64); assert k4 != k2 && k4.raw() != k2.raw() && !m.contains(k2) && m.get_view(k4) is .Some(v4) && v4 == 40u64
+}
