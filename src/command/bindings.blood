@@ -1,0 +1,187 @@
+namespace bloodward.command
+
+pub struct BindingMode {
+    pub name: str
+    pub pango: bool = false
+    pub bindings: Vec<str> = []
+    priv parsed: Vec<Binding> = []
+}
+pub struct Binding {
+    pub kind: str
+    pub chord: str
+    pub device: str
+    pub flags: Vec<str>
+    pub command: str
+}
+
+priv fn mode_index(c: SessionConfig, name: str) -> Option<u64> {
+    for i in 0..c.modes.len() { if c.modes[i].name == name { return .Some(i) } }
+    .None
+}
+pub fn Session.sync_modes(mut s: Session) {
+    let names = Vec.new<str>()
+    for m in s.settings.modes { names.push(m.name.clone()) }
+    s.modes = names
+}
+
+// ref: sway/commands/mode.c:cmd_mode. Pango belongs to the mode, not the switch.
+pub fn SessionConfig.binding_command(mut c: SessionConfig, name: str, args: [str], mut current: str) -> CommandResult needs { bloodward.wayland.xkb.Xkb } {
+    let (mode, kind, payload, pango) = if name == "mode" {
+        let i = if args[0] == "--pango_markup" { 1u64 } else { 0u64 }
+        if i == args.len() { return failed("Mode name is missing") }
+        let m = cook(args[i])
+        if args.len() == i + 1 {
+            if mode_index(c, m).is_none() { return invalid("Unknown mode `$m'") }
+            current = m
+            return done()
+        }
+        (m, std.text.ascii_lower_str(args[i + 1]), args[i + 2..args.len()], i != 0)
+    } else { (current.clone(), name.clone(), args, false) }
+    let idx = mode_index(c, mode) ?? c.modes.len()
+    if kind == "set" {
+        if idx == c.modes.len() { c.modes.push(BindingMode { name: mode, pango }) }
+        return c.set_symbol(payload)
+    }
+    let unbind = kind.starts_with("unbind")
+    let k = if unbind { kind[2..kind.len()].clone() } else { kind.clone() }
+    if !(k == "bindsym" || k == "bindcode" || k == "bindswitch" || k == "bindgesture") {
+        return invalid("Unknown/invalid command '$kind'")
+    }
+    let min = if unbind { 1u64 } else { 2u64 }
+    if payload.len() < min {
+        let suffix = if min == 1 { "" } else { "s" }
+        return invalid("Invalid $kind command (expected at least $min argument$suffix, got ${payload.len()})")
+    }
+    // ref: sway/commands/{bind,gesture}.c. Normalize the options that identify a binding;
+    // --no-warn and --no-repeat don't distinguish otherwise identical bindings.
+    let (i, device, flags, border, contents, exclude, mouse) = (0u64, "*", Vec.new<str>(), false, false, false, false)
+    while i < payload.len() && payload[i].starts_with("--") {
+        let opt = payload[i]
+        if opt == "--no-warn" { () }
+        else if k == "bindgesture" {
+            if opt != "--exact" { return failed("Unknown binding option '$opt'") }
+            add_flag(mut flags, opt)
+        } else if k == "bindswitch" {
+            if opt != "--locked" && opt != "--reload" { return failed("Unknown binding option '$opt'") }
+            add_flag(mut flags, opt)
+        } else if opt.starts_with("--input-device=") { device = cook(opt[15..opt.len()]) }
+        else {
+            match opt {
+                "--whole-window" => { border = true; contents = true },
+                "--border" => { border = true },
+                "--exclude-titlebar" => { exclude = true },
+                "--to-code" => if k == "bindsym" { add_flag(mut flags, opt) },
+                "--release" | "--locked" | "--inhibited" | "--no-repeat" => add_flag(mut flags, opt),
+                _ => return invalid("Unknown key or button '$opt'"),
+            }
+        }
+        i = i + 1
+    }
+    if payload.len() - i < min { return failed("Invalid $kind command (expected at least $min non-option arguments, got ${payload.len() - i})") }
+    let key = cook(payload[i])
+    let chord = if k == "bindgesture" {
+        let .Some(gesture) = gesture_chord(key) else { return failed("Invalid gesture '$key'") }
+        gesture
+    } else if k == "bindswitch" {
+        let parts = std.text.split(key, ":")
+        if parts.len() != 2 || !one_of(parts[0], "lid tablet") || !one_of(parts[1], "on off toggle") { return failed("Invalid switch '$key'") }
+        key.clone()
+    } else {
+        let (parts, keys, groups) = (std.text.split(key, "+"), 0u64, 0u64)
+        for j in 0..parts.len() {
+            let part = parts[j]
+            if modifier(part) is .Some(m) { parts[j] = m; continue }
+            if part.starts_with("Group") || part == "Mode_switch" {
+                if groups != 0 || (part != "Mode_switch" && !one_of(part, "Group1 Group2 Group3 Group4")) { return failed("Invalid group") }
+                groups = groups + 1
+                if part == "Mode_switch" { parts[j] = "Group2" }
+                continue
+            }
+            let lower = std.text.ascii_lower_str(part)
+            let button = false
+            if k == "bindcode" {
+                let code = integer(part) ?? 0
+                if code < 8 { return invalid("Invalid keycode or button code '$part'") }
+                button = code >= 272 && code <= 279
+            } else if lower.starts_with("button") {
+                if lower.len() != 7 || lower.byte(6) < '1' || lower.byte(6) > '9' {
+                    return invalid("Only buttons 1-9 are supported. For other mouse buttons, use the name of the event code.")
+                }
+                button = true
+            } else if part.starts_with("BTN_") {
+                if !one_of(part, "BTN_LEFT BTN_RIGHT BTN_MIDDLE BTN_SIDE BTN_EXTRA BTN_FORWARD BTN_BACK BTN_TASK BTN_MOUSE BTN_TOUCH BTN_STYLUS BTN_STYLUS2 BTN_STYLUS3") {
+                    return invalid("Unknown event $part")
+                }
+                button = true
+            } else if !valid_keysym(part) {
+                return invalid("Unknown key${if keys == 0 { " or button" } else { "" }} '$part'")
+            }
+            if (keys != 0 && mouse != button) || (!button && (border || exclude)) { return invalid("Unknown button $part") }
+            mouse = button
+            parts[j] = lower
+            keys = keys + 1
+        }
+        if keys == 0 && (border || exclude) { return invalid("Unknown button $key") }
+        if mouse && !exclude { add_flag(mut flags, "titlebar") }
+        if border { add_flag(mut flags, "border") }
+        if contents { add_flag(mut flags, "contents") }
+        parts.sort()
+        join_words(parts)
+    }
+    flags.sort()
+    let b = Binding { kind: k.clone(), chord, device, flags, command: join_words(payload[i + 1..payload.len()]) }
+    if idx == c.modes.len() { c.modes.push(BindingMode { name: mode, pango }) }
+    let raw = "$k ${join_words(payload)}"
+    for j in 0..c.modes[idx].parsed.len() {
+        let old = c.modes[idx].parsed[j]
+        if old.kind == b.kind && old.chord == b.chord && old.device == b.device && binding_identity(old.flags) == binding_identity(b.flags) {
+            if unbind { let _ = c.modes[idx].bindings.try_remove(j); let _ = c.modes[idx].parsed.try_remove(j) }
+            else { c.modes[idx].parsed[j] = b; c.modes[idx].bindings[j] = raw }
+            return done()
+        }
+    }
+    if unbind { return failed("Could not find binding `$key`") }
+    c.modes[idx].parsed.push(b)
+    c.modes[idx].bindings.push(raw)
+    done()
+}
+// ref: common/gesture.c:gesture_parse; directions form a set, not an ordered chord.
+priv fn gesture_chord(key: str) -> Option<str> {
+    let parts = std.text.split(key, ":")
+    if !one_of(parts[0], "hold pinch swipe") || parts.len() > 3 { return .None }
+    let (n, i, directions) = (0i32, 1u64, Vec.new<str>())
+    if i < parts.len() && parts[i].len() == 1 && (integer(parts[i]) ?? 0) > 0 {
+        n = integer(parts[i]) ?? 0
+        i = i + 1
+    }
+    if parts.len() > i + 1 { return .None }
+    if i < parts.len() {
+        for d in std.text.split(parts[i], "+") {
+            if d == "any" { continue }
+            if !one_of(d, "up down left right inward outward clockwise counterclockwise") { return .None }
+            add_flag(mut directions, d)
+        }
+    }
+    directions.sort()
+    .Some("${parts[0]}:$n:${join_words(directions)}")
+}
+priv fn add_flag(mut flags: Vec<str>, flag: str) { if !flags.contains(flag) { flags.push(flag.clone()) } }
+priv fn binding_identity(flags: [str]) -> str {
+    let identity = Vec.new<str>()
+    for f in flags { if f != "--no-repeat" && f != "--reload" { identity.push(f.clone()) } }
+    join_words(identity)
+}
+priv fn valid_keysym(name: str) -> bool needs { bloodward.wayland.xkb.Xkb } {
+    provide { std.mem.Arena } {
+        let text = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => return false }
+        bloodward.wayland.xkb.Xkb.keysym_from_name(text, 1) != 0 // XKB_KEYSYM_CASE_INSENSITIVE
+    }
+}
+priv fn modifier(raw: str) -> Option<str> {
+    let name = std.text.ascii_lower_str(raw)
+    match name {
+        "ctrl" | "control" => .Some("control"), "alt" | "mod1" => .Some("mod1"),
+        "logo" | "super" | "mod4" => .Some("mod4"),
+        "shift" | "lock" | "mod2" | "mod3" | "mod5" => .Some(name), _ => .None,
+    }
+}

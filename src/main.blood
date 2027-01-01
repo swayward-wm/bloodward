@@ -11,7 +11,7 @@ const SA_NOCLDWAIT: i32 = 2
 /// Handles queued events, and whatever handling and flushing them queues, until none are
 /// left. The poller must never wait with events queued: a flush that hits a dead socket
 /// destroys its client and removes the fd that would have woken us.
-priv fn drain(q: u64, mut s: wayland.State, mut session: command.Session, mut barrier: tree.Barrier, move spare: ffi.Batch) -> ffi.Batch needs { wl.Shim, wayland.Peer, std.os.Libc, std.sys.Stdio, std.sys.Clock } {
+priv fn drain(q: u64, mut s: wayland.State, mut session: command.Session, mut barrier: tree.Barrier, move spare: ffi.Batch) -> ffi.Batch needs { wayland.xkb.Xkb, wl.Shim, wayland.Peer, std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, ffi.Pango } {
     let batch = ffi.queue_swap(q, move spare)
     while true {
         if batch.events.is_empty() {
@@ -27,7 +27,7 @@ priv fn drain(q: u64, mut s: wayland.State, mut session: command.Session, mut ba
 }
 
 /// Lays windows out after a batch of changes, and sends each the configure it needs.
-priv fn publish(mut s: wayland.State, mut session: command.Session, mut barrier: tree.Barrier) needs { wl.Shim, wayland.Peer, std.sys.Stdio, std.sys.Clock } {
+priv fn publish(mut s: wayland.State, mut session: command.Session, mut barrier: tree.Barrier) needs { wayland.xkb.Xkb, wl.Shim, wayland.Peer, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, ffi.Pango } {
     protocols.xdg_shell.reap(mut s)
     session.sync(mut s.shell, mut barrier, std.sys.Clock.now())
     protocols.xdg_shell.set_states(mut s.shell) { view => session.view_state(view) }
@@ -37,7 +37,7 @@ priv fn publish(mut s: wayland.State, mut session: command.Session, mut barrier:
     protocols.xdg_shell.flush_configures(mut s)
 }
 
-priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayland.State, mut ipc_server: ipc.Server, mut session: command.Session) needs { wl.Shim, wayland.Peer, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayland.State, mut ipc_server: ipc.Server, mut session: command.Session) needs { wayland.xkb.Xkb, wl.Shim, wayland.Peer, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, ffi.Pango } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poller)?
     std.sys.Poll.register(mut poller, wayland_fd, .{ raw: FD_WAYLAND }, std.sys.Interest.of(.Readable))?

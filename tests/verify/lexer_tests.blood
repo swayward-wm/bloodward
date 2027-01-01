@@ -37,7 +37,7 @@ test "lexer preserves protected delimiters and original spelling" (seed: u64, mu
     }
 }
 test "config includes in place, shares symbols and skips canonical cycles" {
-    provide { std.sys.Host } { provide { std.sys.MemFs(), std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/cfg")])?) } {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host } { provide { std.sys.MemFs(), std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/cfg")])?) } {
         std.sys.Fs.make_dir_all("/cfg/conf.d")?
         let original = r#"set $m Mod1
 set $mod Mod4

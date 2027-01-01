@@ -9,15 +9,30 @@ priv fn scan(text: str, at: u64, segment: bool, shell: bool = false) -> u64 {
     let lead = at
     if segment { while lead < text.len() && text.byte(lead) != '\n' && std.bytes.is_space(text.byte(lead)) { lead = lead + 1 } }
     let (i, quote, bracket, escaped) = (lead, 0u8, false, false)
+    let start = lead
+    let (in_word, seen_command, rule) = (false, false, false)
     while i < text.len() {
         let b = text.byte(i)
         if escaped { escaped = false }
         else if b == '\\' && (!shell || quote != '\'') { escaped = true }
         else if quote != 0 { if b == quote { quote = 0 } }
         else if b == '"' || b == '\'' { quote = b }
-        else if b == '[' && !shell && (!segment || i == lead) { bracket = true }
+        else if b == '[' && !shell && (!segment || i == lead || rule && !in_word) { bracket = true }
         else if b == ']' { bracket = false }
-        else if !bracket && (if segment { b == ';' || b == ',' || b == '\n' } else { std.bytes.is_space(b) }) { break }
+        else if !bracket && (if segment { b == ';' || b == ',' || b == '\n' } else { std.bytes.is_space(b) }) {
+            break
+        }
+        if segment {
+            if !in_word && !std.bytes.is_space(b) { start = i; in_word = true }
+            if in_word && !bracket && quote == 0 && !escaped && std.bytes.is_space(b) {
+                if !seen_command && text.byte(start) != '[' {
+                    let command = std.text.ascii_lower_str(text[start..i].clone())
+                    rule = one_of(command, "for_window assign no_focus")
+                    seen_command = true
+                }
+                in_word = false
+            }
+        }
         i = i + 1
     }
     // Unmatched quotes and a final backslash are accepted by Sway's split_args.

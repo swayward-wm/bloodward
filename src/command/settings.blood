@@ -1,0 +1,711 @@
+namespace bloodward.command
+
+// Headless applies tree geometry and stores render, input and protocol settings
+// for their owners. Device actions and dynamic backend changes need a live backend.
+
+// ref: sway/commands/default_border.c: atoi accepts a signed decimal prefix.
+priv fn border_width(text: str) -> i32 fails { std.Overflow } {
+    let word = trim_space(text)
+    let sign = if word.starts_with("-") || word.starts_with("+") { 1 } else { 0 }
+    let end = sign
+    while end < word.len() && word.byte(end) >= '0' && word.byte(end) <= '9' { end = end + 1 }
+    if end == sign { return 0 }
+    std.num.parse_i32(word[if word.starts_with("+") { 1 } else { 0 }..end]) catch { std.Malformed { .. } => 0, e => fail e }
+}
+pub fn Session.apply_arranger_config(mut s: Session) {
+    s.arranger.smart_gaps = s.settings.smart_gaps
+    s.arranger.smart_borders = s.settings.smart_borders
+    s.arranger.hide_edges = s.settings.hide_edges
+    s.arranger.hide_lone_tab = s.settings.hide_lone_tab
+}
+pub fn Session.setting_command(mut s: Session, name: str, args: [str], target: Option<bloodward.tree.NodeRef>) -> CommandResult needs { bloodward.ffi.Pango } {
+    let bar = Option<u64>.None
+    match name {
+        "gaps" => if args.len() != 2 { return s.runtime_gaps(args, target) },
+        "urgent" | "border" | "opacity" | "title_format" | "allow_tearing" | "max_render_time" | "inhibit_idle" | "shortcuts_inhibitor" => return s.container_setting(name, args, target),
+        "create_output" => return failed("Creating live outputs requires a backend output factory"),
+        "output" => return s.output_command(args, target),
+        "seat" => {
+            let a = args.to_vec()
+            if a[0] == "-" && s.tree.seats_map.get_view(s.tree.default_seat) is .Some(seat) { a[0] = seat.name.clone() }
+            let r = s.settings.device_command(name, a, false)
+            if r.success { s.sync_config_seats() }
+            return r
+        },
+        _ => (),
+    }
+    if name == "font" {
+        let font = join_words(args)
+        let .Ok(m) = (try bloodward.ffi.measure_font(font)) else { return invalid("Invalid font '$font'") }
+        let result = s.settings.configure_setting(name, args, mut bar, false)
+        if result.success {
+            s.arranger.titlebar_height = m.titlebar_height(s.settings.title_padding.1)
+            s.tree.arrange_root(mut s.arranger)
+        }
+        return result
+    }
+    let old_padding = s.settings.title_padding.1
+    let result = s.settings.configure_setting(name, args, mut bar, false)
+    if !result.success { return result }
+    match name {
+        "titlebar_padding" => {
+            s.arranger.titlebar_height += 2 * (s.settings.title_padding.1 - old_padding)
+            s.tree.arrange_root(mut s.arranger)
+        },
+        "smart_gaps" | "smart_borders" | "hide_edge_borders" => { s.apply_arranger_config(); s.tree.arrange_root(mut s.arranger) },
+        _ => (),
+    }
+    result
+}
+priv fn Session.target_workspace(s: Session, target: Option<bloodward.tree.NodeRef>) -> Option<std.SlotMap.Key<bloodward.tree.Workspace>> {
+    if target is .Some(.Workspace(ws)) { return .Some(ws) }
+    if target is .Some(.Container(k)) && s.tree.containers_map.get_view(k) is .Some(c) { return c.pending.workspace }
+    s.tree.focused_workspace()
+}
+priv fn Session.runtime_gaps(mut s: Session, a: [str], target: Option<bloodward.tree.NodeRef>) -> CommandResult {
+    let bad = invalid("Expected 'gaps inner|outer|horizontal|vertical|top|right|bottom|left current|all set|plus|minus|toggle <px>'")
+    if a.len() != 4 { return bad }
+    let (side, scope, op) = (std.text.ascii_lower_str(a[0]), std.text.ascii_lower_str(a[1]), std.text.ascii_lower_str(a[2]))
+    if !valid_gap_side(side) || !one_of(scope, "current all") || !one_of(op, "set plus minus toggle") { return bad }
+    let .Some(n) = pixel(a[3]) else { return bad }
+    if s.tree.outputs.is_empty() { return invalid("Can't run this command while there's no outputs connected.") }
+    let ws = s.target_workspace(target)
+    for k in s.tree.workspaces_map.keys_view().to_vec() {
+        if scope == "current" && ws != .Some(k) { continue }
+        let _ = (try s.tree.workspaces_map.update(k) { mut w =>
+            if !w.destroying { change_gaps(mut w.gaps_inner, mut w.gaps_outer, side, op, n) }
+        }).ok()
+        s.tree.arrange_workspace(mut s.arranger, k)
+    }
+    done()
+}
+priv fn change_gaps(mut inner: i32, mut g: bloodward.tree.SideGaps, side: str, op: str, n: i32) {
+    // Outer gaps can stay negative; arrange clamps the combined inner + outer geometry.
+    if side == "inner" { inner = std.num.max(gap_value(inner, op, n), 0) }
+    if one_of(side, "outer vertical top") { g.top = gap_value(g.top, op, n) }
+    if one_of(side, "outer vertical bottom") { g.bottom = gap_value(g.bottom, op, n) }
+    if one_of(side, "outer horizontal left") { g.left = gap_value(g.left, op, n) }
+    if one_of(side, "outer horizontal right") { g.right = gap_value(g.right, op, n) }
+}
+priv fn gap_value(old: i32, op: str, n: i32) -> i32 {
+    match op { "plus" => old.saturating_add(n), "minus" => old.saturating_sub(n), "toggle" => if old == 0 { n } else { 0 }, _ => n }
+}
+
+pub fn Session.container_setting(mut s: Session, name: str, a: [str], target: Option<bloodward.tree.NodeRef>) -> CommandResult {
+    let bad = invalid("Invalid $name command")
+    if a.is_empty() { return if name == "max_render_time" { invalid("Missing max render time argument.") } else { bad } }
+    let no_view = match name {
+        "border" => invalid("Only views can have borders"), "allow_tearing" => invalid("Tearing can only be allowed on views"),
+        "max_render_time" => invalid("Only views can have a max_render_time"),
+        "inhibit_idle" => invalid("Only views can have idle inhibitors"),
+        "shortcuts_inhibitor" => invalid("Only views can have shortcuts inhibitors"),
+        _ => failed("No current container"),
+    }
+    let .Some(.Container(k)) = target else { return no_view }
+    let .Some(c) = s.tree.containers_map.get_view(k) else { return no_view }
+    let (v, ws, id) = (std.text.ascii_lower_str(a[0]), c.pending.workspace, c.id)
+    match name {
+        "urgent" => {
+            if c.view_id.is_none() { return invalid("Only views can be urgent") }
+            if one_of(v, "allow deny") { s.view_options.insert((id, name.clone()), v); return done() }
+            if boolean(v, c.urgent) && s.tree.seat_focus(s.tree.default_seat) == target { return done() }
+            let on = boolean(v, c.urgent)
+            let _ = (try s.tree.containers_map.update(k) { mut n => n.urgent = on }).ok()
+            s.tree.mark_dirty(.Container(k))
+            if ws is .Some(w) { s.refresh_urgency(w) }
+        },
+        "border" => {
+            if c.view_id.is_none() { return no_view }
+            let b: bloodward.tree.Border = match v {
+                "normal" => .Normal, "pixel" => .Pixel, "none" => .None, "csd" => .Csd,
+                "toggle" => match c.pending.border { .Normal => .None, .None => .Pixel, _ => .Normal },
+                _ => return bad,
+            }
+            let width = if a.len() > 1 { (try border_width(a[1])).ok() ?? c.pending.border_thickness } else { c.pending.border_thickness }
+            let _ = (try s.tree.containers_map.update(k) { mut n => n.pending.border = b; n.pending.border_thickness = width }).ok()
+            if ws is .Some(w) { s.tree.arrange_workspace(mut s.arranger, w) }
+        },
+        "opacity" => {
+            let .Some(n) = (try std.num.parse_f64(a[a.len() - 1])).ok() else { return bad }
+            let alpha = if a.len() == 1 || v == "set" { n } else if v == "plus" { c.alpha + n } else if v == "minus" { c.alpha - n } else { return bad }
+            if !alpha.is_finite() || alpha < 0.0 || alpha > 1.0 { return failed("opacity value out of bounds") }
+            let _ = (try s.tree.containers_map.update(k) { mut n => n.alpha = alpha }).ok()
+            s.tree.mark_dirty(.Container(k))
+        },
+        "max_render_time" | "inhibit_idle" | "allow_tearing" | "shortcuts_inhibitor" | "title_format" => {
+            if c.view_id.is_none() { return no_view }
+            if !(match name {
+                "max_render_time" => v == "off" || (integer(v) ?? 0) > 0,
+                "allow_tearing" => true, "inhibit_idle" => one_of(v, "focus fullscreen open none visible"),
+                "shortcuts_inhibitor" => one_of(v, "enable disable"), _ => true,
+            }) { return bad }
+            s.view_options.insert((id, name.clone()), join_words(a))
+        },
+        _ => return bad,
+    }
+    done()
+}
+pub fn Session.refresh_urgency(mut s: Session, w: std.SlotMap.Key<bloodward.tree.Workspace>) {
+    let urgent = for k in s.tree.containers_map.keys_view() {
+        if s.tree.containers_map.get_view(k) is .Some(c) && !c.destroying && c.pending.workspace == .Some(w) && c.urgent { break true }
+    } else { false }
+    let _ = (try s.tree.workspaces_map.update(w) { mut ws => ws.urgent = urgent }).ok()
+    s.tree.mark_dirty(.Workspace(w))
+}
+
+// Geometry is shared with startup. The live Wayland registry itself is owned by the backend.
+priv fn Session.output_command(mut s: Session, args: [str], target: Option<bloodward.tree.NodeRef>) -> CommandResult {
+    let selector = args[0].clone()
+    if selector == "-" || selector == "--" {
+        let .Some(ws) = s.target_workspace(target) else { return failed("Unknown output") }
+        let .Some(w) = s.tree.workspaces_map.get_view(ws) else { return failed("Unknown output") }
+        let .Some(k) = w.output else { return failed("Unknown output") }
+        let .Some(o) = s.tree.outputs_map.get_view(k) else { return failed("Unknown output") }
+        selector = o.name.clone()
+        if args[0] == "--" {
+            for physical in s.physical_outputs { if physical.name == selector && physical.description != "" { selector = physical.description.clone(); break } }
+        }
+    }
+    let cooked = args.to_vec()
+    cooked[0] = selector
+    if !s.settings.output(cooked, false, s.physical_outputs) { return invalid("Invalid output subcommand") }
+    let last = s.settings.outputs.len() - 1
+    let rule = s.settings.outputs[last]
+    let unsupported = if option_value(rule.settings, "unplug", "") == "yes" { "unplugging" }
+        else if option_value(rule.settings, "modeline", "") != "" { "custom DRM modelines" }
+        else { "" }
+    if !unsupported.is_empty() {
+        s.settings.outputs.truncate(last)
+        return failed("Output $unsupported requires a backend")
+    }
+    s.settings.outputs[last].live_name = true
+    s.apply_outputs()
+}
+pub fn Session.apply_outputs(mut s: Session) -> CommandResult {
+    // Auto-position in enable order, not physical discovery order.
+    let prior = s.tree.outputs.clone()
+    let keys = prior.clone()
+    for k in s.tree.all_outputs { if !keys.contains(k) { keys.push(k) } }
+    let sources = Vec.new<bloodward.wayland.output.Output>()
+    for k in keys {
+        for i in 0..s.tree.all_outputs.len() { if s.tree.all_outputs[i] == k { sources.push(s.physical_outputs[i].clone()); break } }
+    }
+    let layout = layout_outputs(s.settings, mut sources)
+    let enabled = Vec.new<std.SlotMap.Key<bloodward.tree.Output>>()
+    for i in 0..keys.len() {
+        let (rect, scale, active) = layout[i]
+        let _ = (try s.tree.outputs_map.update(keys[i]) { mut o => o.rect = rect; o.usable_area = rect; o.scale = scale; o.enabled = active }).ok()
+        s.tree.mark_dirty(.Output(keys[i]))
+        if active { enabled.push(keys[i]) }
+    }
+    s.tree.outputs = enabled.clone()
+    let destination = if enabled.is_empty() { s.tree.fallback_output } else { enabled[0] }
+    try {
+        for k in keys { s.rehouse_workspaces(k, destination, prior)? }
+        if !enabled.is_empty() { s.rehouse_workspaces(s.tree.fallback_output, destination, prior)? }
+        for k in enabled {
+            if s.tree.outputs_map.get_view(k) is .Some(o) && o.active_workspace.is_none() {
+                let name = next_workspace_name(s.tree, s.settings, s.physical_outputs, k)
+                let _ = add_workspace(mut s.tree, s.settings, k, name)?
+            }
+        }
+        if s.tree.focused_workspace().is_none() && s.tree.outputs_map.get_view(destination) is .Some(o) && o.active_workspace is .Some(w) { s.focus(s.tree.focus_inactive(w))? }
+        s.tree.arrange_root(mut s.arranger)
+        done()
+    } catch { e => failed("Cannot update outputs: $e") }
+}
+priv fn Session.rehouse_workspaces(mut s: Session, from: std.SlotMap.Key<bloodward.tree.Output>, to: std.SlotMap.Key<bloodward.tree.Output>, prior: Vec<std.SlotMap.Key<bloodward.tree.Output>>) fails { bloodward.tree.TreeError } {
+    let .Some(old) = s.tree.outputs_map.get_view(from) else { return }
+    let evacuate = !old.enabled || from == s.tree.fallback_output
+    for w in old.workspaces.clone() {
+        let .Some(ws) = s.tree.workspaces_map.get_view(w) else { continue }
+        let preferred = workspace_output(s.tree, s.settings, s.physical_outputs, ws.name)
+        // ref: sway/tree/output.c:restore_workspaces
+        let dest = if evacuate { preferred ?? to } else {
+            let .Some(k) = preferred else { continue }
+            if k == from || prior.contains(k) { continue }
+            k
+        }
+        let show = s.tree.focused_workspace() == .Some(w)
+        s.tree.detach_workspace(w)?
+        if evacuate { s.drop_if_unused(w)? }
+        let .Some(left) = s.tree.workspaces_map.get_view(w) else { continue }
+        if left.destroying { continue }
+        let active: Option<std.SlotMap.Key<bloodward.tree.Workspace>> = if s.tree.outputs_map.get_view(dest) is .Some(o) { o.active_workspace } else { .None }
+        s.tree.workspaces_map.update(w) { mut ws => ws.output = .Some(dest) } catch { std.NotFound {} => fail bloodward.tree.TreeError.NotFound {} }
+        s.tree.outputs_map.update(dest) { mut o => o.workspaces.push(w); if show || o.active_workspace.is_none() { o.active_workspace = .Some(w) } } catch { std.NotFound {} => fail bloodward.tree.TreeError.NotFound {} }
+        if active is .Some(previous) { s.drop_if_unused(previous)? }
+        sort_workspaces(mut s.tree, dest)?
+        s.tree.mark_dirty(.Workspace(w)); s.tree.mark_dirty(.Output(dest))
+    }
+}
+
+priv fn SessionConfig.gaps(mut c: SessionConfig, a: [str]) -> bool {
+    if a.len() != 2 { return false }
+    let .Some(n) = pixel(a[1]) else { return false }
+    let side = std.text.ascii_lower_str(a[0])
+    if !valid_gap_side(side) { return false }
+    change_gaps(mut c.gaps_inner, mut c.gaps_outer, side, "set", n)
+    c.gaps_outer = clamp_outer(c.gaps_outer, c.gaps_inner)
+    true
+}
+priv fn valid_gap_side(side: str) -> bool { one_of(side, "inner outer horizontal vertical top right bottom left") }
+priv fn clamp_gap(g: i32, min: i32, partial: bool) -> i32 { if partial && g == GAP_UNSET { g } else { std.num.max(g, min) } }
+priv fn clamp_outer(g: bloodward.tree.SideGaps, inner: i32, partial: bool = false) -> bloodward.tree.SideGaps {
+    .{ top: clamp_gap(g.top, -inner, partial), bottom: clamp_gap(g.bottom, -inner, partial),
+       left: clamp_gap(g.left, -inner, partial), right: clamp_gap(g.right, -inner, partial) }
+}
+priv fn SessionConfig.output(mut c: SessionConfig, a: [str], reading: bool, physical: [bloodward.wayland.output.Output] = []) -> bool {
+    if a[0] == "-" || a[0] == "--" { return false }
+    let o = OutputConfig { selector: a[0].clone() }
+    let i = 1u64
+    while i < a.len() {
+        let key = std.text.ascii_lower_str(a[i])
+        if key == "unplug" {
+            if o.selector == "*" || physical.is_empty() { return false }
+            put_setting(mut o.settings, "unplug", "yes")
+            i = i + 1; continue
+        }
+        if one_of(key, "enable disable toggle") {
+            let was = true
+            for old in c.outputs { if old.selector == "*" || old.selector == o.selector { was = old.enabled ?? was } }
+            o.enabled = .Some(key == "enable" || (key == "toggle" && !(o.enabled ?? was)))
+            i = i + 1; continue
+        }
+        if i + 1 == a.len() { return false }
+        let value = a[i + 1]
+        let v = std.text.ascii_lower_str(value)
+        match key {
+            "mode" | "resolution" | "res" => {
+                if value == "--custom" && i + 2 < a.len() { i = i + 1 }
+                let mode = parse_mode(a[i + 1], a, mut i) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
+                o.mode = .Some(mode)
+            },
+            "scale" => {
+                let scale = std.num.parse_f64(value) catch { std.Malformed { .. } => return false }
+                let rounded = (scale * 120.0).round() / 120.0
+                if !rounded.is_finite() || rounded <= 0.0 { return false }
+                o.scale = .Some(rounded)
+            },
+            "position" | "pos" => {
+                let pair = std.text.split(value, ",")
+                if !reading && pair.len() != 1 { return false }
+                if pair.len() != 2 && (pair.len() != 1 || i + 2 >= a.len()) { return false }
+                let .Some(x) = integer(pair[0]) else { return false }
+                let .Some(y) = integer(if pair.len() == 2 { pair[1] } else { a[i + 2] }) else { return false }
+                o.position = .Some((x, y)); if pair.len() == 1 { i = i + 1 }
+            },
+            "transform" => {
+                let index = transform_index(v)
+                if index < 0 { return false }
+                if i + 2 < a.len() && one_of(a[i + 2], "clockwise anticlockwise") {
+                    let previous = -1i32
+                    for out in physical {
+                        if out.name == o.selector || out.description == o.selector { previous = transform_index(output_rule(c, out).transform ?? "normal"); break }
+                    }
+                    if previous < 0 || o.selector == "*" { return false }
+                    let inversion = (a[i + 2] == "anticlockwise") != (previous >= 4)
+                    let step = if inversion { 4 - index % 4 } else { index % 4 }
+                    index = (previous + step) % 4 + (if (previous >= 4) != (index >= 4) { 4 } else { 0 })
+                    i = i + 1
+                }
+                o.transform = .Some(TRANSFORMS[index.to_u64()].clone())
+            },
+            "power" | "dpms" => {
+                if !valid_boolean(v) { return false }
+                let was = true
+                for old in c.outputs { if old.selector == "*" || old.selector == o.selector { was = old.power ?? was } }
+                o.power = .Some(boolean(v, o.power ?? was))
+            },
+            "adaptive_sync" | "allow_tearing" | "hdr" => {
+                if !valid_boolean(v) { return false }
+                put_setting(mut o.settings, key, v)
+            },
+            "render_bit_depth" | "scale_filter" | "subpixel" | "max_render_time" => {
+                if !(match key {
+                    "render_bit_depth" => one_of(v, "6 8 10"), "scale_filter" => one_of(v, "smart linear nearest"),
+                    "subpixel" => one_of(v, "rgb bgr vrgb vbgr none"), _ => v == "off" || (integer(v) ?? -1) >= 0,
+                }) { return false }
+                put_setting(mut o.settings, key, v)
+            },
+            "color_profile" => {
+                let start = i + 1
+                if v == "--device-primaries" { i = i + 1 }
+                if i + 1 >= a.len() || !one_of(a[i + 1], "gamma22 srgb icc") { return false }
+                if a[i + 1] == "icc" { if i + 2 >= a.len() { return false }; i = i + 1 }
+                put_setting(mut o.settings, key, join_words(a[start..i + 2]))
+            },
+            "modeline" => {
+                if i + 11 >= a.len() { return false }
+                for j in i + 1..i + 10 { if !(try std.num.parse_f64(a[j])).ok().is_some() { return false } }
+                if !one_of(a[i + 10], "+hsync -hsync") || !one_of(a[i + 11], "+vsync -vsync") { return false }
+                put_setting(mut o.settings, key, join_words(a[i + 1..i + 12])); i = i + 10
+            },
+            "bg" | "background" => {
+                let end = i + 2
+                if end >= a.len() { return false }
+                let solid = std.text.ascii_lower_str(a[end]) == "solid_color"
+                if solid && rgba(value).is_none() { return false }
+                if !solid {
+                    while end < a.len() {
+                        match std.text.ascii_lower_str(a[end]) { "stretch" | "center" | "fill" | "fit" | "tile" => break, _ => end = end + 1 }
+                    }
+                    if end == a.len() { return false }
+                    if end + 1 < a.len() && a[end + 1].starts_with("#") { end = end + 1 }
+                }
+                o.background = .Some(join_words(a[i + 1..end + 1])); i = end - 1
+            },
+            _ => return false,
+        }
+        i = i + 2
+    }
+    if i != a.len() { return false }
+    c.outputs.push(o)
+    true
+}
+priv const TRANSFORMS: [str; 8] = ["normal", "90", "180", "270", "flipped", "flipped-90", "flipped-180", "flipped-270"]
+priv fn transform_index(v: str) -> i32 {
+    if v == "0" { return 0 }
+    for i in 0..TRANSFORMS.len() { if TRANSFORMS[i] == v { return i.to_i32() } }
+    -1
+}
+priv fn parse_mode(word: str, a: [str], mut i: u64) -> (i32, i32, i32) fails { std.Malformed, std.Overflow } {
+    let fields = std.text.split(word, "x")
+    let w = std.num.parse_i32(fields[0])?
+    let (h, hz) = (0i32, 0i32)
+    if fields.len() == 2 {
+        let size = std.text.split(fields[1], "@")
+        h = std.num.parse_i32(size[0])?
+        if size.len() > 2 { fail std.Malformed { at: 0 } }
+        if size.len() == 2 {
+            let freq = std.text.ascii_lower_str(size[1])
+            if !freq.ends_with("hz") { fail std.Malformed { at: 0 } }
+            let f = std.num.parse_f64(freq[0..freq.len() - 2])? * 1000.0
+            if !f.is_finite() || f <= 0.0 || f > 2147483647.0 { fail std.Malformed { at: 0 } }
+            hz = f.to_i32()
+        }
+    } else if fields.len() == 1 && i + 2 < a.len() { h = std.num.parse_i32(a[i + 2])?; i = i + 1 }
+    if w <= 0 || h <= 0 { fail std.Malformed { at: 0 } }
+    (w, h, hz)
+}
+
+priv fn bar_keyword(word: str) -> bool {
+    match word {
+        "id" | "mode" | "hidden_state" | "position" | "font" | "status_command" | "swaybar_command" | "colors" |
+        "output" | "modifier" | "height" | "gaps" | "separator_symbol" | "workspace_buttons" | "binding_mode_indicator" |
+        "wrap_scroll" | "strip_workspace_numbers" | "strip_workspace_name" | "workspace_min_width" | "status_padding" |
+        "status_edge_padding" | "pango_markup" | "icon_theme" | "tray_output" | "tray_padding" | "bindsym" | "bindcode" |
+        "tray_bindsym" | "tray_bindcode" | "unbindsym" | "unbindcode" => true,
+        _ => false,
+    }
+}
+priv fn SessionConfig.bar_command(mut c: SessionConfig, a: [str], mut current: Option<u64>, reading: bool) -> CommandResult {
+    let key = std.text.ascii_lower_str(a[0])
+    let second = std.text.ascii_lower_str(a[1])
+    if !reading && key != "id" && bar_keyword(second) {
+        if one_of(second, "id swaybar_command") { return invalid("Can only be used in the config file") }
+        if one_of(second, "mode hidden_state") && a.len() == 3 && std.text.ascii_lower_str(a[2]) == "toggle" {
+            let idx = c.bars.len()
+            for i in 0..c.bars.len() { if c.bars[i].id == a[0] { idx = i; break } }
+            if idx == c.bars.len() { c.bars.push(BarConfig { id: a[0].clone() }) }
+            toggle_bar(mut c.bars[idx], second)
+            return done()
+        }
+    } else if !reading {
+        if !one_of(key, "mode hidden_state") { return invalid(if bar_keyword(key) { "No bar defined." } else { "Unknown/invalid command '${a[1]}'" }) }
+        if a.len() > 3 { return invalid("Invalid $key command") }
+        for i in 0..c.bars.len() {
+            if a.len() == 3 && a[2] != c.bars[i].id { continue }
+            if second == "toggle" { toggle_bar(mut c.bars[i], key) }
+            else if !set_bar_state(mut c.bars[i], key, second) { return invalid("Invalid value ${a[1]}") }
+        }
+        return done()
+    }
+    if c.bar(a, mut current) { done() } else { invalid("Invalid bar command") }
+}
+priv fn toggle_bar(mut bar: BarConfig, key: str) {
+    let old = option_value(bar.settings, key, "")
+    let new = if key == "mode" { if old == "dock" { "hide" } else { "dock" } } else { if old == "hide" { "show" } else { "hide" } }
+    put_setting(mut bar.settings, key, new)
+}
+priv fn set_bar_state(mut bar: BarConfig, key: str, value: str) -> bool {
+    if !one_of(value, if key == "mode" { "dock hide invisible overlay" } else { "show hide" }) { return false }
+    put_setting(mut bar.settings, key, value)
+    true
+}
+priv fn SessionConfig.bar(mut c: SessionConfig, a: [str], mut current: Option<u64>) -> bool {
+    if a.len() < 2 { return false }
+    let (first, second) = (std.text.ascii_lower_str(a[0]), std.text.ascii_lower_str(a[1]))
+    let explicit = first != "id" && bar_keyword(second)
+    let (i, key) = if explicit { (1u64, second) } else { (0u64, first) }
+    if a.len() <= i + 1 || !bar_keyword(key) { return false }
+    let value = if key == "colors" {
+        let .Some(colors) = bar_colors(a[i + 1..a.len()]) else { return false }
+        move colors
+    } else { join_words(a[i + 1..a.len()]) }
+    match key {
+        "position" => if value != "top" && value != "bottom" { return false },
+        "mode" => if value != "dock" && value != "hide" && value != "invisible" && value != "overlay" { return false },
+        "hidden_state" => if value != "show" && value != "hide" { return false },
+        "id" => if a.len() != i + 2 || value == "id" { return false },
+        "height" | "workspace_min_width" | "status_padding" | "status_edge_padding" | "tray_padding" => if (pixel(value) ?? -1) < 0 { return false },
+        "gaps" => {
+            let n = a.len() - i - 1
+            if n > 4 { return false }
+            for arg in a[i + 1..a.len()] { if pixel(arg).is_none() { return false } }
+        },
+        "pango_markup" | "workspace_buttons" | "wrap_scroll" | "binding_mode_indicator" | "strip_workspace_numbers" | "strip_workspace_name" => if !valid_boolean(std.text.ascii_lower_str(value)) { return false },
+        "bindsym" | "bindcode" | "tray_bindsym" | "tray_bindcode" => if a.len() <= i + 2 { return false },
+        _ => (),
+    }
+    let idx = current ?? c.bars.len()
+    if explicit {
+        for k in 0..c.bars.len() { if c.bars[k].id == a[0] { idx = k; break } }
+    }
+    if key == "id" {
+        for k in 0..c.bars.len() { if k != idx && c.bars[k].id == value { return false } }
+    }
+    if idx == c.bars.len() { c.bars.push(BarConfig { id: if explicit { a[0].clone() } else { "bar-$idx" } }) }
+    current = .Some(idx)
+    if key == "id" { c.bars[idx].id = value }
+    else if key == "colors" { put_setting(mut c.bars[idx].settings, std.text.ascii_lower_str(a[i + 1]), value) }
+    else if key == "output" || key == "tray_output" || key.ends_with("bindsym") || key.ends_with("bindcode") {
+        c.bars[idx].settings.push((key, value))
+    } else { put_setting(mut c.bars[idx].settings, key, value) }
+    true
+}
+
+// ref: sway/commands/bar/colors.c:hex_to_rgba_hex
+priv fn bar_colors(args: [str]) -> Option<str> {
+    let n = match std.text.ascii_lower_str(args[0]) {
+        "background" | "focused_background" | "separator" | "focused_separator" | "statusline" | "focused_statusline" => 1u64,
+        "binding_mode" | "active_workspace" | "focused_workspace" | "inactive_workspace" | "urgent_workspace" => 3u64,
+        _ => return .None,
+    }
+    if args.len() != n + 1 { return .None }
+    let out = Vec.new<str>()
+    for i in 1..args.len() { let .Some(color) = rgba(args[i]) else { return .None }; out.push(color) }
+    .Some(join_words(out))
+}
+priv fn rgba(word: str) -> Option<str> {
+    let a = std.text.ascii_lower_str(word)
+    let hex = a[if a.starts_with("#") { 1 } else { 0 }..a.len()]
+    if hex.len() != 6 && hex.len() != 8 { return .None }
+    for k in 0..hex.len() {
+        let b = hex.byte(k)
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return .None }
+    }
+    .Some("#$hex${if hex.len() == 6 { "ff" } else { "" }}")
+}
+
+priv fn integer(value: str) -> Option<i32> {
+    let s = if value.starts_with("+") { value[1..value.len()] } else { value }
+    (try std.num.parse_i32(s)).ok()
+}
+priv fn pixel(value: str) -> Option<i32> {
+    let s = std.text.ascii_lower_str(value)
+    if s.ends_with("px") { integer(s[0..s.len() - 2]) } else { integer(s) }
+}
+priv fn one_of(value: str, options: str) -> bool { std.text.split(options, " ").contains(value) }
+priv fn option_value(options: [(str, str)], key: str, fallback: str) -> str {
+    for (k, v) in options { if k == key { return v.clone() } }
+    fallback.clone()
+}
+// ref: common/util.c:parse_boolean
+priv fn boolean(value: str, previous: bool = false) -> bool {
+    let v = std.text.ascii_lower_str(value)
+    if v == "toggle" { return !previous }
+    one_of(v, "1 yes on true enable enabled active")
+}
+priv fn valid_boolean(v: str) -> bool { one_of(v, "1 0 yes no on off true false enable disable enabled disabled active inactive toggle") }
+priv fn cooked_words(args: [str]) -> Vec<str> {
+    let words = Vec.new<str>()
+    for arg in args { words.push(cook(arg)) }
+    words
+}
+
+pub fn SessionConfig.configure_setting(mut c: SessionConfig, name: str, a: [str], mut bar: Option<u64>, reading: bool) -> CommandResult {
+    let bad = invalid("Invalid $name command")
+    if a.is_empty() { return bad }
+    let v = std.text.ascii_lower_str(a[0])
+    let value = join_words(a)
+    let stored = value.clone()
+    match name {
+        "font" => {
+            let pango = value.starts_with("pango:")
+            let font = trim_space(value[if pango { 6 } else { 0 }..value.len()])
+            if font.is_empty() { return bad }
+            c.font = font
+            c.pango_markup = pango
+        },
+        "default_border" | "default_floating_border" | "new_window" | "new_float" => {
+            let border: bloodward.tree.Border = match v { "normal" => .Normal, "pixel" => .Pixel, "none" => .None, _ => return bad }
+            let floating = name == "default_floating_border" || name == "new_float"
+            let old = if floating { c.floating_border } else { c.border }
+            let width = if a.len() == 2 { (try border_width(a[1])).ok() ?? old.1 } else { old.1 }
+            if floating { c.floating_border = (border, width) } else { c.border = (border, width) }
+        },
+        "gaps" => if !c.gaps(a) { return bad },
+        "output" => if !c.output(a, reading) { return bad },
+        "bar" => return c.bar_command(a, mut bar, reading),
+        "input" | "seat" => return c.device_command(name, a, reading),
+        "smart_gaps" => { c.smart_gaps = if v == "inverse_outer" { .InverseOuter } else if boolean(v, c.smart_gaps == .On) { .On } else { .Off } },
+        "smart_borders" => { c.smart_borders = if v == "no_gaps" { .NoGaps } else if boolean(v, c.smart_borders == .On) { .On } else { .Off } },
+        "hide_edge_borders" => {
+            let i = if v == "--i3" && a.len() > 1 { 1 } else { 0 }
+            c.hide_edges = match a[i] {
+                "none" => .None, "vertical" => .Vertical, "horizontal" => .Horizontal, "both" => .Both,
+                "smart" | "smart_no_gaps" => { c.smart_borders = if a[i] == "smart" { .On } else { .NoGaps }; .None },
+                _ => return bad,
+            }
+            c.hide_lone_tab = i == 1
+        },
+        "workspace_layout" => { c.layout = match v { "default" => .None, "tabbed" => .Tabbed, "stacking" => .Stacked, _ => return bad } },
+        "default_orientation" => { c.orientation = match v { "auto" => .None, "horizontal" => .Horiz, "vertical" => .Vert, _ => return bad } },
+        "titlebar_border_thickness" => {
+            let .Some(n) = integer(v) else { return bad }
+            if n < 0 || n > c.title_padding.1 { return failed("Invalid size specified") }
+            c.title_border = n
+        },
+        "titlebar_padding" => {
+            let .Some(x) = integer(v) else { return failed("Invalid size specified") }
+            let .Some(y) = (if a.len() > 1 { integer(a[1]) } else { Option<i32>.Some(x) }) else { return failed("Invalid size specified") }
+            if x < c.title_border || y < c.title_border || y > 10000 { return failed("Invalid size specified") }
+            c.title_padding = (x, y)
+        },
+        "focus_follows_mouse" => if !one_of(v, "yes no always") { return failed("Expected 'focus_follows_mouse yes|no|always'") },
+        "focus_wrapping" => {
+            let old = option_value(c.options, name, "yes")
+            stored = if one_of(v, "force workspace") { v.clone() } else if boolean(v, old == "yes") { "yes" } else { "no" }
+        },
+        "force_focus_wrapping" => { put_setting(mut c.options, "focus_wrapping", if boolean(v) { "force" } else { "yes" }) },
+        "workspace_auto_back_and_forth" | "show_marks" | "tiling_drag" | "primary_selection" => {
+            let default = name != "workspace_auto_back_and_forth"
+            stored = if boolean(v, boolean(option_value(c.options, name, if default { "yes" } else { "no" }))) { "yes" } else { "no" }
+        },
+        "focus_on_window_activation" => if !one_of(v, "smart urgent focus none") { return bad },
+        "mouse_warping" => if !one_of(v, "none output container") { return failed("Expected 'mouse_warping output|container|none'") },
+        "popup_during_fullscreen" => if !one_of(v, "smart ignore leave_fullscreen") { return bad },
+        "title_align" => if !one_of(v, "left center right") { return bad },
+        "floating_minimum_size" | "floating_maximum_size" => if a[1] != "x" || integer(v).is_none() || integer(a[2]).is_none() { return bad },
+        "floating_modifier" => {
+            if v != "none" {
+                if modifier(v).is_none() { return invalid("Invalid modifier") }
+                if a.len() > 1 && !one_of(std.text.ascii_lower_str(a[1]), "normal inverse") { return bad }
+            }
+        },
+        "force_display_urgency_hint" => {
+            if integer(if v.ends_with("ms") { v[0..v.len() - 2].clone() } else { v.clone() }).is_none() { return invalid("timeout integer invalid") }
+            if a.len() > 1 && a[1] != "ms" { return bad }
+        },
+        "tiling_drag_threshold" => if (integer(v) ?? -1) < 0 { return bad },
+        "client.focused" | "client.focused_inactive" | "client.focused_tab_title" | "client.unfocused" | "client.urgent" => {
+            let colors = Vec.new<str>()
+            for word in a { let .Some(color) = rgba(word) else { return invalid("Invalid color '$word'") }; colors.push(color) }
+            if colors.len() == 3 {
+                colors.push(match name { "client.focused_inactive" => "#484e50ff", "client.unfocused" => "#292d2eff", "client.urgent" => "#900000ff", _ => "#2e9ef4ff" })
+            }
+            if colors.len() == 4 { colors.push(colors[1].clone()) }
+            stored = join_words(colors)
+        },
+        "xwayland" => if v == "force" || boolean(v) { return failed("Xwayland is unavailable in this build") } else if !valid_boolean(v) { return bad },
+        "swaybg_command" | "swaynag_command" => (),
+        _ => return failed("Command '$name' is not implemented"),
+    }
+    if !one_of(name, "font default_border default_floating_border new_window new_float gaps output smart_gaps smart_borders hide_edge_borders workspace_layout default_orientation titlebar_border_thickness titlebar_padding") {
+        put_setting(mut c.options, name, stored)
+    }
+    done()
+}
+
+pub struct DeviceConfig { pub selector: str, pub settings: Vec<(str, str)> = [] }
+priv fn SessionConfig.device_command(mut c: SessionConfig, name: str, a: [str], reading: bool) -> CommandResult {
+    let key = std.text.ascii_lower_str(a[1])
+    if name == "seat" && a[0] == "-" && reading { return failed("Current seat alias (-) cannot be used in the config") }
+    if name == "input" && !reading && one_of(key, "xkb_capslock xkb_numlock") { return failed("Can only be used in config file.") }
+    let args = a[2..a.len()]
+    let v = if args.is_empty() { "" } else { std.text.ascii_lower_str(args[0]) }
+    let n = args.len()
+    let valid = if name == "input" {
+        match key {
+            "accel_profile" => n == 1 && one_of(v, "adaptive flat"),
+            "click_method" => n == 1 && one_of(v, "none button_areas clickfinger"),
+            "clickfinger_button_map" | "tap_button_map" => n == 1 && one_of(v, "lrm lmr"),
+            "events" => n >= 1 && (one_of(v, "enabled disabled disabled_on_external_mouse") || (v == "toggle" && !reading)),
+            "drag_lock" => n == 1 && (v == "enabled_sticky" || valid_boolean(v)),
+            "drag" | "dwt" | "dwtp" | "left_handed" | "middle_emulation" | "natural_scroll" | "scroll_button_lock" | "tap" | "xkb_capslock" | "xkb_numlock" => n == 1 && valid_boolean(v),
+            "scroll_method" => n == 1 && one_of(v, "none two_finger edge on_button_down"),
+            "scroll_button" => n == 1 && ((integer(v) ?? -1) >= 0 || one_of(v, "disable none") || args[0].starts_with("BTN_")),
+            "repeat_delay" | "repeat_rate" | "rotation_angle" => n == 1 && (integer(v) ?? -1) >= 0,
+            "calibration_matrix" | "pointer_accel" | "scroll_factor" => {
+                if n != (if key == "calibration_matrix" { 6 } else { 1 }) { return invalid("Invalid input $key command") }
+                for word in args {
+                    let .Some(f) = (try std.num.parse_f64(word)).ok() else { return invalid("Invalid input $key value") }
+                    if !f.is_finite() || (key == "pointer_accel" && (f < -1.0 || f > 1.0)) || (key == "scroll_factor" && f < 0.0) { return invalid("Invalid input $key value") }
+                }
+                true
+            },
+            "map_from_region" => {
+                if n != 2 { return invalid("Invalid input map_from_region command") }
+                let .Some((x1, y1, mm1)) = region_point(args[0]) else { return failed("Invalid top-left coordinates") }
+                let .Some((x2, y2, mm2)) = region_point(args[1]) else { return failed("Invalid bottom-right coordinates") }
+                if x1 > x2 || y1 > y2 { return failed("Invalid rectangle") }
+                if mm1 != mm2 { return failed("Both coordinates must be in the same unit") }
+                true
+            },
+            "map_to_region" => n == 4 && integer(args[0]).is_some() && integer(args[1]).is_some() && (integer(args[2]) ?? 0) > 0 && (integer(args[3]) ?? 0) > 0,
+            "map_to_output" | "xkb_file" | "xkb_layout" | "xkb_model" | "xkb_options" | "xkb_rules" | "xkb_variant" => n == 1,
+            "xkb_switch_layout" => n == 1 && (one_of(v, "next prev") || (integer(v) ?? -1) >= 0),
+            "tool_mode" => n == 2 && one_of(v, "* pen eraser brush pencil airbrush mouse lens tot emr") && one_of(args[1], "absolute relative"),
+            _ => return invalid("Unknown/invalid command '${a[1]}'"),
+        }
+    } else {
+        match key {
+            "attach" => n >= 1,
+            "cursor" => (n == 3 && one_of(v, "move set")) || (n == 2 && one_of(v, "press release")),
+            "fallback" => n == 1 && valid_boolean(v),
+            "hide_cursor" => (n == 1 && integer(v).is_some()) || (n == 2 && v == "when-typing" && valid_boolean(args[1])),
+            "idle_inhibit" | "idle_wake" => {
+                for source in args { if !one_of(std.text.ascii_lower_str(source), "keyboard pointer touch tablet_pad tablet_tool switch") { return invalid("Invalid idle source '$source'") } }
+                n != 0
+            },
+            "keyboard_grouping" => n == 1 && one_of(v, "none smart"),
+            "pointer_constraint" => n == 1 && one_of(v, "enable disable escape"),
+            "shortcuts_inhibitor" => n == 1 && one_of(v, "enable disable deactivate"),
+            "xcursor_theme" => n == 1 || (n == 2 && (integer(args[1]) ?? 0) > 0),
+            _ => return invalid("Unknown/invalid command '${a[1]}'"),
+        }
+    }
+    if !valid { return invalid("Invalid $name $key command") }
+    if name == "input" && key == "xkb_switch_layout" { return done() } // no keyboard devices in headless
+    if (name == "input" && key == "events" && v == "toggle") ||
+        (name == "seat" && (key == "cursor" || v == "escape" || v == "deactivate")) {
+        return failed("$name $key requires a live input backend")
+    }
+    let value = join_words(args)
+    if name == "input" { store_device(mut c.inputs, a[0], key, value) } else { store_device(mut c.seats, a[0], key, value) }
+    done()
+}
+priv fn region_point(word: str) -> Option<(f64, f64, bool)> {
+    let mm = word.ends_with("mm")
+    let xy = std.text.split(word[0..word.len() - if mm { 2 } else { 0 }].clone(), "x")
+    if xy.len() != 2 { return .None }
+    let .Ok(x) = (try std.num.parse_f64(xy[0])) else { return .None }
+    let .Ok(y) = (try std.num.parse_f64(xy[1])) else { return .None }
+    if !x.is_finite() || !y.is_finite() { return .None }
+    .Some((x, y, mm))
+}
+pub fn Session.sync_config_seats(mut s: Session) {
+    let names = Vec.new<str>()
+    for k in s.tree.seats_map.keys_view() { if s.tree.seats_map.get_view(k) is .Some(seat) { names.push(seat.name.clone()) } }
+    for cfg in s.settings.seats {
+        if cfg.selector != "*" && !names.contains(cfg.selector) { let _ = s.tree.seats_map.insert(bloodward.tree.Seat { name: cfg.selector.clone() }) }
+    }
+}
+priv fn store_device(mut configs: Vec<DeviceConfig>, selector: str, key: str, value: str) {
+    let i = configs.len()
+    for k in 0..configs.len() { if configs[k].selector == selector { i = k; break } }
+    if i == configs.len() { configs.push(DeviceConfig { selector: selector.clone() }) }
+    if key == "attach" || key == "tool_mode" { configs[i].settings.push((key.clone(), value.clone())) }
+    else { put_setting(mut configs[i].settings, key, value) }
+}

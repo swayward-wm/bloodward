@@ -1,10 +1,5 @@
 namespace bloodward.command
 
-pub struct BindingMode {
-    pub name: str
-    pub pango: bool = false
-    pub bindings: Vec<str> = []
-}
 pub struct BarConfig {
     pub id: str
     // ref: sway/config/bar.c:default_bar_config; absent optional settings inherit at use time.
@@ -28,6 +23,49 @@ pub struct OutputConfig {
     pub scale: Option<f64> = .None
     pub transform: Option<str> = .None
     pub background: Option<str> = .None
+    pub enabled: Option<bool> = .None
+    pub power: Option<bool> = .None
+    pub settings: Vec<(str, str)> = []
+    // Sway resolves the connector at runtime and supersedes matching identifier fields.
+    live_name: bool = false
+}
+priv const GAP_UNSET: i32 = std.i32.MIN
+priv fn unset_outer() -> bloodward.tree.SideGaps { .{ top: GAP_UNSET, bottom: GAP_UNSET, left: GAP_UNSET, right: GAP_UNSET } }
+priv struct WorkspaceConfig {
+    name: str
+    outputs: Vec<str> = []
+    inner: i32 = GAP_UNSET
+    outer: bloodward.tree.SideGaps = unset_outer()
+}
+priv fn workspace_index(c: SessionConfig, name: str) -> u64 {
+    for i in 0..c.workspaces.len() { if c.workspaces[i].name == name { return i } }
+    c.workspaces.len()
+}
+// ref: sway/commands/workspace.c:cmd_workspace. Settings affect future workspaces, not focus.
+pub fn SessionConfig.workspace_setting(mut c: SessionConfig, a: [str]) -> Option<CommandResult> {
+    let (at, key) = (a.len(), "")
+    for i in 0..a.len() {
+        let word = std.text.ascii_lower_str(a[i])
+        if word == "output" { at = i; key = word; break }
+        if word == "gaps" && at == a.len() { at = i; key = word }
+    }
+    if key.is_empty() { return .None }
+    if at == 0 || at + 1 == a.len() { return .Some(invalid("Expected 'workspace <name> $key <arguments>'")) }
+    let name = join_words(cooked_words(a[0..at]))
+    let i = workspace_index(c, name)
+    if key == "output" {
+        if i == c.workspaces.len() { c.workspaces.push(.{ name }) }
+        for output in cooked_words(a[at + 1..a.len()]) { c.workspaces[i].outputs.push(output.clone()) }
+    } else {
+        let side = std.text.ascii_lower_str(cook(a[at + 1]))
+        if at + 3 != a.len() || !valid_gap_side(side) { return .Some(invalid("Invalid workspace gaps command")) }
+        let .Some(n) = integer(cook(a[at + 2])) else { return .Some(failed("Invalid workspace gaps amount")) }
+        if i == c.workspaces.len() { c.workspaces.push(.{ name }) }
+        change_gaps(mut c.workspaces[i].inner, mut c.workspaces[i].outer, side, "set", n)
+        let w = c.workspaces[i]
+        if w.inner != GAP_UNSET { c.workspaces[i].outer = clamp_outer(w.outer, w.inner, true) }
+    }
+    .Some(done())
 }
 // Bar settings are retained for later bar IPC/process support.
 pub struct SessionConfig {
@@ -36,6 +74,7 @@ pub struct SessionConfig {
     pub modes: Vec<BindingMode> = [BindingMode { name: "default" }]
     pub bars: Vec<BarConfig> = []
     pub outputs: Vec<OutputConfig> = []
+    workspaces: Vec<WorkspaceConfig> = []
     pub font: str = "monospace 10"
     pub pango_markup: bool = false
     pub border: (bloodward.tree.Border, i32) = normal_border()
@@ -43,24 +82,79 @@ pub struct SessionConfig {
     pub gaps_inner: i32 = 0
     pub gaps_outer: bloodward.tree.SideGaps = .{}
     pub layout: bloodward.tree.Layout = .None
+    pub orientation: bloodward.tree.Layout = .None
+    pub smart_gaps: bloodward.tree.SmartGaps = .Off
+    pub smart_borders: bloodward.tree.SmartBorders = .Off
+    pub hide_edges: bloodward.tree.HideEdges = .None
+    pub hide_lone_tab: bool = false
+    pub title_padding: (i32, i32) = default_padding()
+    pub title_border: i32 = 1
+    pub options: Vec<(str, str)> = []
+    pub inputs: Vec<DeviceConfig> = []
+    pub seats: Vec<DeviceConfig> = []
+    pub rules: Vec<WindowRule> = []
     pub deferred: Vec<str> = []
+    reload_exec: Vec<str> = []
 }
+priv fn default_padding() -> (i32, i32) { (5, 4) }
 priv fn normal_border() -> (bloodward.tree.Border, i32) { (.Normal, 2) }
 
-// ref: sway/config/output.c:store_output_config; a later wildcard supersedes matching fields.
-// The wire output carries physical mode and integer scale; rotation affects the logical rect only.
-priv fn apply_output(c: SessionConfig, mut o: bloodward.wayland.output.Output, right: i32) -> (bloodward.tree.Rect, f64) {
-    let (scale, rotate, x, y) = (o.scale.to_f64(), false, right, 0i32)
+// ref: sway/config/output.c:store_output_config, resolve_output_config
+priv fn output_rule(c: SessionConfig, o: bloodward.wayland.output.Output) -> OutputConfig {
+    let r = OutputConfig { selector: o.name.clone() }
+    let id = OutputConfig { selector: o.description.clone() }
     for rule in c.outputs {
-        if rule.selector != "*" && rule.selector != o.name && rule.selector != o.description { continue }
-        if rule.mode is .Some((w, h, hz)) { o.width = w; o.height = h; o.refresh_mhz = hz }
-        if rule.position is .Some((px, py)) { x = px; y = py }
-        if rule.scale is .Some(f) { scale = f }
-        if rule.transform is .Some(t) { rotate = t == "90" || t == "270" || t == "flipped-90" || t == "flipped-270" }
+        if rule.selector == "*" { r.merge_output(rule, false); id.merge_output(rule, true) }
+        else if o.description != "" && rule.selector == o.description { id.merge_output(rule, false) }
+        else if std.text.ascii_lower_str(rule.selector) == std.text.ascii_lower_str(o.name) {
+            r.merge_output(rule, false)
+            if rule.live_name { id.merge_output(rule, true) }
+        }
     }
+    r.merge_output(id, false)
+    r
+}
+priv fn OutputConfig.merge_output(mut dest: OutputConfig, src: OutputConfig, clear: bool) {
+    if src.mode.is_some() { dest.mode = if clear { .None } else { src.mode } }
+    if src.position.is_some() { dest.position = if clear { .None } else { src.position } }
+    if src.scale.is_some() { dest.scale = if clear { .None } else { src.scale } }
+    if src.transform.is_some() { dest.transform = if clear { .None } else { src.transform.clone() } }
+    if src.background.is_some() { dest.background = if clear { .None } else { src.background.clone() } }
+    if src.enabled.is_some() { dest.enabled = if clear { .None } else { src.enabled } }
+    if src.power.is_some() { dest.power = if clear { .None } else { src.power } }
+    for (key, value) in src.settings {
+        if clear {
+            for i in 0..dest.settings.len() { if dest.settings[i].0 == key { let _ = dest.settings.try_remove(i); break } }
+        } else { put_setting(mut dest.settings, key, value) }
+    }
+}
+priv fn OutputConfig.output_geometry(r: OutputConfig, mut o: bloodward.wayland.output.Output) -> (bloodward.tree.Rect, f64) {
+    let scale = r.scale ?? o.scale.to_f64()
+    let rotate = r.transform is .Some(t) && (t == "90" || t == "270" || t == "flipped-90" || t == "flipped-270")
+    if r.mode is .Some((w, h, hz)) { o.width = w; o.height = h; o.refresh_mhz = hz }
     o.scale = std.num.min(scale.ceil(), 2147483647.0).to_i32()
     let (w, h) = if rotate { (o.height, o.width) } else { (o.width, o.height) }
+    let (x, y) = r.position ?? (0, 0)
     (bloodward.tree.Rect { x, y, width: logical_dimension(w, scale), height: logical_dimension(h, scale) }, scale)
+}
+// Callers supply discovery order at startup and tree/enable order for live changes.
+// ref: wlroots/types/wlr_output_layout.c:output_layout_reconfigure
+priv fn layout_outputs(c: SessionConfig, mut outputs: Vec<bloodward.wayland.output.Output>) -> Vec<(bloodward.tree.Rect, f64, bool)> {
+    let (layout, auto, right, y) = (Vec.new<(bloodward.tree.Rect, f64, bool)>(), Vec.new<u64>(), Option<i32>.None, 0i32)
+    for i in 0..outputs.len() {
+        let r = output_rule(c, outputs[i])
+        let (box, scale) = r.output_geometry(mut outputs[i])
+        let enabled = r.enabled ?? true
+        layout.push((box, scale, enabled))
+        if !enabled { continue }
+        if r.position.is_some() {
+            let edge = box.x.saturating_add(box.width)
+            if right.is_none() || edge > (right ?? 0) { right = .Some(edge); y = box.y }
+        } else { auto.push(i) }
+    }
+    let x = right ?? 0
+    for i in auto { layout[i].0.x = x; layout[i].0.y = y; x = x.saturating_add(layout[i].0.width) }
+    layout
 }
 priv fn logical_dimension(n: i32, scale: f64) -> i32 {
     std.num.min(std.num.max(n.to_f64() / scale, 1.0), 2147483647.0).to_i32()
@@ -72,12 +166,12 @@ priv struct Load {
     remaining: u64 = MAX_CONFIG_BYTES
 }
 
-pub fn SessionConfig.load(path: str) -> SessionConfig needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+pub fn SessionConfig.load(path: str) -> SessionConfig needs { bloodward.wayland.xkb.Xkb, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let l = Load {}
     l.file(path, 0)?
     move l.config
 }
-priv fn Load.file(mut l: Load, path: str, depth: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn Load.file(mut l: Load, path: str, depth: u64) needs { bloodward.wayland.xkb.Xkb, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let canonical = std.sys.Fs.resolve(path)?
     if l.seen.contains(canonical) { return }
     if depth >= 32 { fail std.sys.IoError { kind: .Invalid, path: "include depth exceeds 32: $path" } }
@@ -91,7 +185,7 @@ priv fn Load.file(mut l: Load, path: str, depth: u64) needs { std.sys.Fs, std.sy
 }
 
 // ref: sway/config.c:read_config, detect_brace; a block prefix is just raw words.
-priv fn Load.parse(mut l: Load, text: str, path: str, depth: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+priv fn Load.parse(mut l: Load, text: str, path: str, depth: u64) needs { bloodward.wayland.xkb.Xkb, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let (stack, at, current_bar) = (Vec.new<str>(), 0u64, Option<u64>.None)
     while at < text.len() {
         let start = at
@@ -125,26 +219,49 @@ priv fn Load.parse(mut l: Load, text: str, path: str, depth: u64) needs { std.sy
         let argv = raw_words(command)
         if argv.is_empty() { continue }
         let name = std.text.ascii_lower_str(argv[0])
-        if name == "exec" || name == "exec_always" { l.config.deferred.push(command); continue }
-        if name == "set" && argv.len() > 1 && argv[1].starts_with("$") {
-            let dollar = "$"
-            argv[1] = "${dollar}${argv[1]}"
-        }
+        protect_symbol_name(mut argv, name)
         let .Some(expanded) = expand(join_words(argv), l.config.symbols) else {
             std.sys.Stdio.eprintln("$path:$start: config expansion exceeds limit"); continue
         }
         let args = raw_words(expanded)
         if args.is_empty() { continue }
         let tail = args[1..args.len()]
-        if name == "mode" && tail.len() == (if tail.len() > 0 && tail[0] == "--pango_markup" { 2 } else { 1 }) {
-            l.config.deferred.push(command)
-        } else if name == "include" && !tail.is_empty() {
-            let dir = (try std.path.parent(path)).unwrap_or("/")
-            if !l.include(dir, join_words(tail), depth + 1) { std.sys.Stdio.eprintln("$path:$start: invalid include") }
-        } else if !l.config.directive(name, tail, mut current_bar) {
-            std.sys.Stdio.eprintln("$path:$start: invalid or unsupported config directive: $line")
-        }
+        // Includes recurse into Load and therefore keep their own block context.
+        let result = dispatch_registered(.ConfigRead, name, tail, { route, args =>
+            .Some(match route.owner {
+                .Settings => l.config.configure_setting(route.name, cooked_words(args), mut current_bar, true),
+                .Bindings => {
+                    let mode = "default"
+                    if name == "mode" && args.len() == (if args[0] == "--pango_markup" { 2 } else { 1 }) {
+                        l.config.deferred.push(command.clone()); done()
+                    } else { l.config.binding_command(name, args, mut mode) }
+                },
+                .Session => match name {
+                    "include" => {
+                        let dir = (try std.path.parent(path)).unwrap_or("/")
+                        if l.include(dir, join_words(args), depth + 1) { done() } else { invalid("Invalid include") }
+                    },
+                    "set" => l.config.set_symbol(args),
+                    "exec" | "exec_always" => {
+                        if args.is_empty() || (args.len() == 1 && args[0] == "--no-startup-id") { invalid("Expected a command to execute") }
+                        else {
+                            l.config.deferred.push(command.clone())
+                            if name == "exec_always" { l.config.reload_exec.push(expanded.clone()) }
+                            done()
+                        }
+                    },
+                    _ => l.config.window_rule(name, args, .None),
+                },
+                .Tree => {
+                    if name == "workspace" && l.config.workspace_setting(args) is .Some(r) { r }
+                    else { l.config.deferred.push(command.clone()); done() }
+                },
+                .Noop => done(),
+            })
+        })
+        if result.error is .Some(error) { std.sys.Stdio.eprintln("$path:$start: $error") }
     }
+    if !stack.is_empty() { std.sys.Stdio.eprintln("$path: unclosed config block") }
 }
 priv fn next_brace(text: str, at: u64) -> u64 {
     let i = at
@@ -163,229 +280,62 @@ priv fn put_setting(mut settings: Vec<(str, str)>, name: str, value: str) {
     }
     settings.push((name.clone(), value.clone()))
 }
-priv fn binding(name: str) -> bool { name == "bindsym" || name == "bindcode" || name == "bindswitch" || name == "bindgesture" }
-priv fn SessionConfig.directive(mut c: SessionConfig, name: str, args: [str], mut current_bar: Option<u64>) -> bool {
-    if name == "nop" { return true }
-    if args.is_empty() { return false }
-    if name == "set" {
-        if args.len() < 2 || !args[0].starts_with("$") { return false }
-        let values = Vec.new<str>()
-        for word in args[1..args.len()] { values.push(unescape(word)) }
-        put_setting(mut c.symbols, args[0], join_words(values))
-        return true
+priv fn symbol_name_index(argv: [str], name: str) -> u64 {
+    if name == "set" { return 1 }
+    if name == "mode" && argv.len() > 2 {
+        let sub = if argv[1] == "--pango_markup" { 3u64 } else { 2u64 }
+        if sub < argv.len() && std.text.ascii_lower_str(argv[sub]) == "set" { return sub + 1 }
     }
-    if binding(name) || name == "mode" {
-        let pango = name == "mode" && args[0] == "--pango_markup"
-        let i = if pango { 1u64 } else { 0u64 }
-        if name == "mode" && args.len() <= i + 1 { return false }
-        let mode = if name == "mode" { cook(args[i]) } else { "default" }
-        let (cmd, payload) = if name == "mode" { (std.text.ascii_lower_str(args[i + 1]), args[i + 2..args.len()]) } else { (name.clone(), args) }
-        let mut_idx = c.modes.len()
-        for k in 0..c.modes.len() { if c.modes[k].name == mode { mut_idx = k; break } }
-        if mut_idx == c.modes.len() { c.modes.push(BindingMode { name: mode, pango }) }
-        if cmd == "set" { return c.directive(cmd, payload, mut current_bar) }
-        if !binding(cmd) || payload.len() < 2 { return false }
-        c.modes[mut_idx].bindings.push("$cmd ${join_words(payload)}")
-        return true
-    }
-    let a = Vec.new<str>()
-    for arg in args { a.push(cook(arg)) }
-    match name {
-        "font" => {
-            let font = join_words(a)
-            let pango = font.starts_with("pango:")
-            let start = if pango { 6 } else { 0 }
-            if font.len() == start { return false }
-            c.font = font[start..font.len()].clone()
-            c.pango_markup = pango
-            true
-        },
-        "default_border" | "default_floating_border" => {
-            let border: bloodward.tree.Border = match a[0] {
-                "normal" => .Normal, "pixel" => .Pixel, "none" => .None,
-                _ => return false,
-            }
-            let old = if name == "default_border" { c.border } else { c.floating_border }
-            let width = if a.len() == 2 { (border_width(a[1]) catch { std.Overflow { .. } => return false }) } else { old.1 }
-            if name == "default_border" { c.border = (border, width) } else { c.floating_border = (border, width) }
-            true
-        },
-        "gaps" => c.gaps(a),
-        "output" => c.output(a),
-        "bar" => c.bar(a, mut current_bar),
-        "workspace_layout" => {
-            if a.len() != 1 { return false }
-            c.layout = match std.text.ascii_lower_str(a[0]) { "default" => .None, "tabbed" => .Tabbed, "stacking" => .Stacked, _ => return false }
-            true
-        },
-        _ => false,
+    0
+}
+priv fn protect_symbol_name(mut argv: Vec<str>, name: str) {
+    let pos = symbol_name_index(argv, name)
+    if pos != 0 && pos < argv.len() && argv[pos].starts_with("$") {
+        let dollar = "$"
+        argv[pos] = "${dollar}${argv[pos]}"
     }
 }
-// ref: sway/commands/default_border.c: atoi accepts a signed decimal prefix.
-priv fn border_width(text: str) -> i32 fails { std.Overflow } {
-    let word = trim_space(text)
-    let sign = if word.starts_with("-") || word.starts_with("+") { 1 } else { 0 }
-    let end = sign
-    while end < word.len() && word.byte(end) >= '0' && word.byte(end) <= '9' { end = end + 1 }
-    if end == sign { return 0 }
-    std.num.parse_i32(word[if word.starts_with("+") { 1 } else { 0 }..end]) catch { std.Malformed { .. } => 0, e => fail e }
-}
-priv fn SessionConfig.gaps(mut c: SessionConfig, a: [str]) -> bool {
-    if a.len() != 2 { return false }
-    let amount = std.text.ascii_lower_str(a[1])
-    let n = std.num.parse_i32(if amount.ends_with("px") { amount[0..amount.len() - 2].clone() } else { move amount }) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
-    let g = c.gaps_outer
-    match std.text.ascii_lower_str(a[0]) {
-        "inner" => { c.gaps_inner = std.num.max(n, 0) },
-        "outer" => { g.top = n; g.bottom = n; g.left = n; g.right = n },
-        "vertical" => { g.top = n; g.bottom = n }, "horizontal" => { g.left = n; g.right = n },
-        "top" => { g.top = n }, "bottom" => { g.bottom = n }, "left" => { g.left = n }, "right" => { g.right = n },
-        _ => return false,
-    }
-    let m = -c.gaps_inner
-    c.gaps_outer = .{ top: std.num.max(g.top, m), bottom: std.num.max(g.bottom, m), left: std.num.max(g.left, m), right: std.num.max(g.right, m) }
-    true
-}
-priv fn SessionConfig.output(mut c: SessionConfig, a: [str]) -> bool {
-    if a.len() < 3 { return false }
-    let o = OutputConfig { selector: a[0].clone() }
-    let i = 1u64
-    while i + 1 < a.len() {
-        let value = a[i + 1]
-        match std.text.ascii_lower_str(a[i]) {
-            "mode" | "resolution" | "res" => {
-                if value == "--custom" && i + 2 < a.len() { i = i + 1 }
-                let mode = parse_mode(a[i + 1], a, mut i) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
-                o.mode = .Some(mode)
-            },
-            "scale" => {
-                let scale = std.num.parse_f64(value) catch { std.Malformed { .. } => return false }
-                let rounded = (scale * 120.0).round() / 120.0
-                if !rounded.is_finite() || rounded <= 0.0 { return false }
-                o.scale = .Some(rounded)
-            },
-            "position" | "pos" => {
-                if i + 2 >= a.len() { return false }
-                let x = std.num.parse_i32(value) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
-                let y = std.num.parse_i32(a[i + 2]) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
-                o.position = .Some((x, y)); i = i + 1
-            },
-            "transform" => {
-                match value {
-                    "0" => o.transform = .Some("normal"),
-                    "normal" | "90" | "180" | "270" | "flipped" | "flipped-90" | "flipped-180" | "flipped-270" => o.transform = .Some(value.clone()),
-                    _ => return false,
-                }
-            },
-            "bg" | "background" => {
-                let end = i + 2
-                if end >= a.len() { return false }
-                let solid = std.text.ascii_lower_str(a[end]) == "solid_color"
-                if !solid {
-                    while end < a.len() {
-                        match std.text.ascii_lower_str(a[end]) { "stretch" | "center" | "fill" | "fit" | "tile" => break, _ => end = end + 1 }
-                    }
-                    if end == a.len() { return false }
-                    if end + 1 < a.len() && a[end + 1].starts_with("#") { end = end + 1 }
-                }
-                o.background = .Some(join_words(a[i + 1..end + 1])); i = end - 1
-            },
-            _ => return false,
-        }
-        i = i + 2
-    }
-    if i != a.len() { return false }
-    c.outputs.push(o)
-    true
-}
-priv fn parse_mode(word: str, a: [str], mut i: u64) -> (i32, i32, i32) fails { std.Malformed, std.Overflow } {
-    let fields = std.text.split(word, "x")
-    let w = std.num.parse_i32(fields[0])?
-    let (h, hz) = (0i32, 0i32)
-    if fields.len() == 2 {
-        let size = std.text.split(fields[1], "@")
-        h = std.num.parse_i32(size[0])?
-        if size.len() > 2 { fail std.Malformed { at: 0 } }
-        if size.len() == 2 {
-            let freq = std.text.ascii_lower_str(size[1])
-            if !freq.ends_with("hz") { fail std.Malformed { at: 0 } }
-            let f = std.num.parse_f64(freq[0..freq.len() - 2])? * 1000.0
-            if !f.is_finite() || f <= 0.0 || f > 2147483647.0 { fail std.Malformed { at: 0 } }
-            hz = f.to_i32()
-        }
-    } else if fields.len() == 1 && i + 2 < a.len() { h = std.num.parse_i32(a[i + 2])?; i = i + 1 }
-    if w <= 0 || h <= 0 { fail std.Malformed { at: 0 } }
-    (w, h, hz)
+pub fn SessionConfig.set_symbol(mut c: SessionConfig, args: [str]) -> CommandResult {
+    if args.len() < 2 || !args[0].starts_with("$") { return invalid("Expected a variable name and value") }
+    let values = Vec.new<str>()
+    for word in args[1..args.len()] { values.push(unescape(word)) }
+    put_setting(mut c.symbols, args[0], join_words(values))
+    done()
 }
 
-priv fn bar_keyword(word: str) -> bool {
-    match word {
-        "id" | "mode" | "hidden_state" | "position" | "font" | "status_command" | "swaybar_command" | "colors" |
-        "output" | "modifier" | "height" | "gaps" | "separator_symbol" | "workspace_buttons" | "binding_mode_indicator" |
-        "wrap_scroll" | "strip_workspace_numbers" | "strip_workspace_name" | "workspace_min_width" | "status_padding" |
-        "status_edge_padding" | "pango_markup" | "icon_theme" | "tray_output" | "tray_padding" | "bindsym" | "bindcode" |
-        "tray_bindsym" | "tray_bindcode" | "unbindsym" | "unbindcode" => true,
-        _ => false,
+@derive(Eq) priv enum RuleAction { Commands(str), Workspace(str), WorkspaceNumber(str), Output(str), NoFocus }
+pub struct WindowRule { priv criteria: Criteria, priv action: RuleAction }
+pub fn SessionConfig.window_rule(mut c: SessionConfig, name: str, args: [str], focused_con_id: Option<u64>) -> CommandResult {
+    let raw = if args[0].starts_with("[") { args[0].clone() } else { unquote(args[0]) }
+    let criteria = parse_criteria(raw, focused_con_id) catch { e => return invalid(e.message) }
+    let arg = 1u64
+    let action: RuleAction = match name {
+        "for_window" => .Commands(join_words(args[1..args.len()])),
+        "no_focus" => .NoFocus,
+        "assign" => {
+            if args[arg] == "→" { arg = arg + 1 }
+            if arg == args.len() { return invalid("Missing workspace or output") }
+            let target = std.text.ascii_lower_str(args[arg])
+            let output = target == "output"
+            if output || target == "workspace" { arg = arg + 1 }
+            let numbered = !output && arg < args.len() && std.text.ascii_lower_str(args[arg]) == "number"
+            if numbered { arg = arg + 1 }
+            if arg == args.len() { return invalid("Missing workspace or output") }
+            let value = join_words(cooked_words(args[arg..args.len()]))
+            if numbered && (value.is_empty() || value.byte(0) < '0' || value.byte(0) > '9') { return invalid("Invalid workspace number '$value'") }
+            if output { .Output(value) } else if numbered { .WorkspaceNumber(value) } else { .Workspace(value) }
+        },
+        _ => return invalid("Unknown rule '$name'"),
     }
-}
-priv fn SessionConfig.bar(mut c: SessionConfig, a: [str], mut current: Option<u64>) -> bool {
-    if a.len() < 2 { return false }
-    let (first, second) = (std.text.ascii_lower_str(a[0]), std.text.ascii_lower_str(a[1]))
-    let explicit = first != "id" && bar_keyword(second)
-    let (i, key) = if explicit { (1u64, second) } else { (0u64, first) }
-    if a.len() <= i + 1 || !bar_keyword(key) { return false }
-    let value = if key == "colors" {
-        let .Some(colors) = bar_colors(a[i + 1..a.len()]) else { return false }
-        move colors
-    } else { join_words(a[i + 1..a.len()]) }
-    match key {
-        "position" => if value != "top" && value != "bottom" { return false },
-        "mode" => if value != "dock" && value != "hide" && value != "invisible" && value != "overlay" { return false },
-        "hidden_state" => if value != "show" && value != "hide" { return false },
-        "id" => if a.len() != i + 2 || value == "id" { return false },
-        _ => (),
+    if name != "assign" {
+        for r in c.rules { if r.criteria.raw == criteria.raw && r.action == action { return done() } }
     }
-    let idx = current ?? c.bars.len()
-    if explicit {
-        for k in 0..c.bars.len() { if c.bars[k].id == a[0] { idx = k; break } }
-    }
-    if key == "id" {
-        for k in 0..c.bars.len() { if k != idx && c.bars[k].id == value { return false } }
-    }
-    if idx == c.bars.len() { c.bars.push(BarConfig { id: if explicit { a[0].clone() } else { "bar-$idx" } }) }
-    current = .Some(idx)
-    if key == "id" { c.bars[idx].id = value }
-    else if key == "colors" { put_setting(mut c.bars[idx].settings, std.text.ascii_lower_str(a[i + 1]), value) }
-    else if key == "output" || key == "tray_output" || key.ends_with("bindsym") || key.ends_with("bindcode") {
-        c.bars[idx].settings.push((key, value))
-    } else { put_setting(mut c.bars[idx].settings, key, value) }
-    true
-}
-
-// ref: sway/commands/bar/colors.c:hex_to_rgba_hex
-priv fn bar_colors(args: [str]) -> Option<str> {
-    let n = match std.text.ascii_lower_str(args[0]) {
-        "background" | "focused_background" | "separator" | "focused_separator" | "statusline" | "focused_statusline" => 1u64,
-        "binding_mode" | "active_workspace" | "focused_workspace" | "inactive_workspace" | "urgent_workspace" => 3u64,
-        _ => return .None,
-    }
-    if args.len() != n + 1 { return .None }
-    let out = Vec.new<str>()
-    for i in 1..args.len() {
-        let a = std.text.ascii_lower_str(args[i])
-        let hex = a[if a.starts_with("#") { 1 } else { 0 }..a.len()]
-        if hex.len() != 6 && hex.len() != 8 { return .None }
-        for k in 0..hex.len() {
-            let b = hex.byte(k)
-            if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return .None }
-        }
-        out.push("#$hex${if hex.len() == 6 { "ff" } else { "" }}")
-    }
-    .Some(join_words(out))
+    c.rules.push(WindowRule { criteria, action })
+    done()
 }
 
 // ref: sway/config.c:load_include_configs; only expand filenames, never run wordexp(3).
-priv fn Load.include(mut l: Load, dir: str, tail: str, depth: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+priv fn Load.include(mut l: Load, dir: str, tail: str, depth: u64) -> bool needs { bloodward.wayland.xkb.Xkb, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let patterns = Vec.new<str>()
     for span in spans(tail, true) {
         if !include_patterns(tail[span.start..span.end], mut patterns) { return false }
@@ -396,7 +346,7 @@ priv fn Load.include(mut l: Load, dir: str, tail: str, depth: u64) -> bool needs
     }
     true
 }
-priv fn Load.glob(mut l: Load, dir: str, parts: [str], at: u64, depth: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+priv fn Load.glob(mut l: Load, dir: str, parts: [str], at: u64, depth: u64) needs { bloodward.wayland.xkb.Xkb, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     // Walk chains of literal components iteratively; recurse only at glob branches.
     let (base, i) = (dir.clone(), at)
     while i < parts.len() {

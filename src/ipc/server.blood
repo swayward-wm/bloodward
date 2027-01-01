@@ -145,7 +145,7 @@ priv fn Server.say_goodbye(mut sv: Server) {
 
 /// Handles one batch of poll events. Answers whether input is left over, in which case the
 /// caller must come back without waiting. `token` is the listener's.
-pub fn Server.turn(mut sv: Server, mut s: bloodward.command.Session, mut p: std.sys.Poller, token: u64, ready: [std.sys.PollEvent]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn Server.turn(mut sv: Server, mut s: bloodward.command.Session, mut p: std.sys.Poller, token: u64, ready: [std.sys.PollEvent]) -> bool needs { bloodward.wayland.xkb.Xkb, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } fails { std.sys.IoError } {
     if !sv.listening {
         std.sys.Poll.register_fd(mut p, sv.listener.borrow(), .{ raw: token }, std.sys.Interest.of(.Readable))?
         sv.listening = true
@@ -180,7 +180,7 @@ priv fn Server.accept(mut sv: Server, mut p: std.sys.Poller) needs { std.sys.Net
 }
 
 /// Reads once, then handles up to a budget of frames in order.
-priv fn Server.take_input(mut sv: Server, mut s: bloodward.command.Session, k: std.SlotMap.Key<Client>) needs { std.sys.Net, std.sys.Process } {
+priv fn Server.take_input(mut sv: Server, mut s: bloodward.command.Session, k: std.SlotMap.Key<Client>) needs { bloodward.wayland.xkb.Xkb, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
     sv.with(k) { mut c =>
         if c.ready && !c.more && !c.eof { c.receive() }
         c.ready = false
@@ -222,7 +222,7 @@ priv fn Server.settle(mut sv: Server, mut p: std.sys.Poller, k: std.SlotMap.Key<
 }
 
 /// ref: sway/ipc-server.c:ipc_client_handle_command
-priv fn Server.handle(mut sv: Server, mut s: bloodward.command.Session, k: std.SlotMap.Key<Client>, kind: u32, body: [u8]) needs { std.sys.Process } {
+priv fn Server.handle(mut sv: Server, mut s: bloodward.command.Session, k: std.SlotMap.Key<Client>, kind: u32, body: [u8]) needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
     // Sway reads a payload as a C string.
     let text = body[0..std.bytes.find_byte(body, 0, body.len(), 0)]
     let reply: Option<str> = match kind {

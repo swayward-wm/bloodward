@@ -1,5 +1,5 @@
 // What the session is: the command line, the container tree, config facts that IPC reports,
-// and the commands that can run so far.
+// and the common config, IPC and view-rule executor.
 namespace bloodward.command
 
 pub const VERSION: str = "0.1.0"
@@ -24,6 +24,9 @@ pub struct Session {
     /// Binding modes in creation order, `default` first.
     pub modes: Vec<str> = ["default"]
     pub mode: str = "default"
+    physical_outputs: Vec<bloodward.wayland.output.Output> = []
+    applied_rules: Map<u64, Vec<u64>> = Map.new<u64, Vec<u64>>()
+    view_options: Map<(u64, str), str> = Map.new<(u64, str), str>()
     /// Until `measure` sets the title bar height, it is Sway's padding around a 17 px font.
     pub arranger: bloodward.tree.Arranger = bloodward.tree.Arranger.new(25)
     /// Mapped windows, by the view id that the shell and the barrier use.
@@ -36,29 +39,32 @@ pub struct Session {
 }
 
 /// Reads the config before the first client binds an output or queries IPC.
-pub fn Session.open(config: Option<str>, mut outputs: Vec<bloodward.wayland.output.Output>) -> Session needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, bloodward.tree.TreeError } {
+pub fn Session.open(config: Option<str>, mut outputs: Vec<bloodward.wayland.output.Output>) -> Session needs { bloodward.wayland.xkb.Xkb, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, bloodward.tree.TreeError } {
     let settings = if config is .Some(path) { SessionConfig.load(path)? } else { SessionConfig {} }
-    let modes = Vec.new<str>()
-    for mode in settings.modes { modes.push(mode.name.clone()) }
-    Session { tree: seed_tree(mut outputs, settings)?, config_path: config.clone() ?? "", config_text: std.mem.take(mut settings.raw), modes, settings }
+    let physical_outputs = outputs.clone()
+    let s = Session { tree: seed_tree(mut outputs, settings)?, config_path: config.clone() ?? "", config_text: std.mem.take(mut settings.raw), settings, physical_outputs }
+    s.sync_modes()
+    s.sync_config_seats()
+    s.apply_arranger_config()
+    s
 }
 
 /// Sizes title bars for the configured font, or for the default one if that is invalid, and
 /// gives every node its first box.
 /// ref: sway/config.c:config_update_font_height
-pub fn Session.measure(mut s: Session) needs { bloodward.ffi.Pango, std.sys.Stdio } {
+pub fn Session.measure(mut s: Session) needs { bloodward.wayland.xkb.Xkb, bloodward.ffi.Pango, std.sys.Stdio } {
     for font in [s.settings.font.clone(), bloodward.ffi.DEFAULT_FONT] {
-        if (try bloodward.ffi.measure_font(font)) is .Ok(m) { s.arranger.titlebar_height = m.titlebar_height(bloodward.ffi.TITLEBAR_V_PADDING); break }
+        if (try bloodward.ffi.measure_font(font)) is .Ok(m) { s.arranger.titlebar_height = m.titlebar_height(s.settings.title_padding.1); break }
         std.sys.Stdio.eprintln("bloodward: invalid font '$font'")
     }
     s.tree.arrange_root(mut s.arranger)
 }
 
 /// Run only on initial boot, after the display and IPC socket are ready.
-pub fn Session.start_config(mut s: Session) needs { std.sys.Process, std.sys.Stdio } {
+pub fn Session.start_config(mut s: Session) needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
     let queue = std.mem.take(mut s.settings.deferred)
     for line in queue {
-        for result in s.run_commands(line) {
+        for result in s.run_commands(line, .DeferredBoot) {
             if result.error is .Some(error) { std.sys.Stdio.eprintln("bloodward: $error") }
         }
     }
@@ -69,18 +75,21 @@ pub fn Session.start_config(mut s: Session) needs { std.sys.Process, std.sys.Std
 /// ref: sway/tree/output.c:output_enable, output_get_default_layout
 priv fn seed_tree(mut outputs: Vec<bloodward.wayland.output.Output>, settings: SessionConfig) -> bloodward.tree.Tree fails { bloodward.tree.TreeError } {
     let t = bloodward.tree.Tree.new()
+    let layout = layout_outputs(settings, mut outputs)
     for i in 0..outputs.len() {
         let right = t.rect.x.saturating_add(t.rect.width)
-        let (rect, scale) = apply_output(settings, mut outputs[i], right)
-        if i == 0 { t.rect = rect } else {
+        let (rect, scale, enabled) = layout[i]
+        let out = t.add_output(outputs[i].name, rect, enabled)?
+        t.outputs_map.update(out) { mut o => o.scale = scale } catch { std.NotFound {} => fail bloodward.tree.TreeError.NotFound {} }
+        if !enabled { continue }
+        if t.outputs.len() == 1 { t.rect = rect } else {
             let (x, y) = (std.num.min(t.rect.x, rect.x), std.num.min(t.rect.y, rect.y))
             let bottom = std.num.max(t.rect.y.saturating_add(t.rect.height), rect.y.saturating_add(rect.height))
             let edge = std.num.max(right, rect.x.saturating_add(rect.width))
             t.rect = .{ x, y, width: edge.saturating_sub(x), height: bottom.saturating_sub(y) }
         }
-        let out = t.add_output(outputs[i].name, rect, true)?
-        t.outputs_map.update(out) { mut o => o.scale = scale } catch { std.NotFound {} => fail bloodward.tree.TreeError.NotFound {} }
-        let ws = add_workspace(mut t, settings, out, "${t.outputs.len()}")?
+        let name = next_workspace_name(t, settings, outputs, out)
+        let ws = add_workspace(mut t, settings, out, name)?
         if t.outputs.len() == 1 { t.seat_set_focus(t.default_seat, .Workspace(ws))? }
     }
     t
@@ -89,33 +98,87 @@ priv fn seed_tree(mut outputs: Vec<bloodward.wayland.output.Output>, settings: S
 /// ref: sway/tree/workspace.c:workspace_create, sway/tree/output.c:output_get_default_layout
 priv fn add_workspace(mut t: bloodward.tree.Tree, settings: SessionConfig, out: std.SlotMap.Key<bloodward.tree.Output>, name: str) -> std.SlotMap.Key<bloodward.tree.Workspace> fails { bloodward.tree.TreeError } {
     let ws = t.create_workspace(out, name)?
+    let i = workspace_index(settings, name)
     t.workspaces_map.update(ws) { mut w =>
-        w.layout = if settings.layout != .None { settings.layout } else if w.rect.height > w.rect.width { .Vert } else { .Horiz }
+        w.layout = if settings.orientation != .None { settings.orientation } else if w.rect.height > w.rect.width { .Vert } else { .Horiz }
         w.prev_split_layout = .None
         w.gaps_inner = settings.gaps_inner
         w.gaps_outer = settings.gaps_outer
+        if i < settings.workspaces.len() {
+            let cfg = settings.workspaces[i]
+            if cfg.inner != GAP_UNSET { w.gaps_inner = cfg.inner }
+            let g = cfg.outer
+            if g.top != GAP_UNSET { w.gaps_outer.top = g.top }
+            if g.bottom != GAP_UNSET { w.gaps_outer.bottom = g.bottom }
+            if g.left != GAP_UNSET { w.gaps_outer.left = g.left }
+            if g.right != GAP_UNSET { w.gaps_outer.right = g.right }
+        }
     } catch { std.NotFound {} => fail bloodward.tree.TreeError.NotFound {} }
+    sort_workspaces(mut t, out)?
     ws
+}
+
+// ref: sway/tree/output.c:output_sort_workspaces. Named workspaces retain insertion order.
+priv fn sort_workspaces(mut t: bloodward.tree.Tree, out: std.SlotMap.Key<bloodward.tree.Output>) fails { bloodward.tree.TreeError } {
+    let .Some(o) = t.outputs_map.get_view(out) else { return }
+    let workspaces = o.workspaces.clone()
+    let order = Vec.new<(u64, u64)>()
+    for i in 0..workspaces.len() {
+        let n = if t.workspaces_map.get_view(workspaces[i]) is .Some(w) { workspace_number(w.name) } else { "" }
+        order.push(((try std.num.parse_u64(n)).ok() ?? std.u64.MAX, i))
+    }
+    order.sort()
+    t.outputs_map.update(out) { mut o =>
+        for i in 0..order.len() { o.workspaces[i] = workspaces[order[i].1] }
+    } catch { std.NotFound {} => fail bloodward.tree.TreeError.NotFound {} }
+}
+priv fn workspace_output(t: bloodward.tree.Tree, c: SessionConfig, physical: [bloodward.wayland.output.Output], name: str) -> Option<std.SlotMap.Key<bloodward.tree.Output>> {
+    let i = workspace_index(c, name)
+    if i == c.workspaces.len() { return .None }
+    for target in c.workspaces[i].outputs {
+        let lower = std.text.ascii_lower_str(target)
+        for j in 0..t.all_outputs.len() {
+            let key = t.all_outputs[j]
+            let o = physical[j]
+            if t.outputs.contains(key) && (std.text.ascii_lower_str(o.name) == lower || o.description == target) { return .Some(key) }
+        }
+    }
+    .None
+}
+priv fn next_workspace_name(t: bloodward.tree.Tree, settings: SessionConfig, physical: [bloodward.wayland.output.Output], out: std.SlotMap.Key<bloodward.tree.Output>) -> str {
+    for cfg in settings.workspaces {
+        if workspace_output(t, settings, physical, cfg.name) == .Some(out) && find_workspace(t, cfg.name, false).is_none() { return cfg.name.clone() }
+    }
+    let n = 1u64
+    while find_workspace(t, "$n", true).is_some() { n += 1 }
+    "$n"
 }
 
 // ---- windows
 
 /// Follows what windows did since the last call, then hands every change in the tree to the barrier.
-pub fn Session.sync(mut s: Session, mut shell: bloodward.protocols.xdg_shell.State, mut b: bloodward.tree.Barrier, now: u64) needs { bloodward.wl.Shim, bloodward.wayland.Peer, std.sys.Stdio } {
+pub fn Session.sync(mut s: Session, mut shell: bloodward.protocols.xdg_shell.State, mut b: bloodward.tree.Barrier, now: u64) needs { bloodward.wayland.xkb.Xkb, bloodward.wl.Shim, bloodward.wayland.Peer, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
     for u in std.mem.take(mut shell.updates) {
         let pid = if u.change is .Map { client, .. } { bloodward.wayland.pid_of(client, u.view) } else { 0 }
         try { s.follow(u, pid, mut b, now)? } catch { e => std.sys.Stdio.eprintln("bloodward: cannot update a window: $e") }
+
     }
     b.commit_dirty(mut s.tree, now, true)
 }
 
-priv fn Session.follow(mut s: Session, u: bloodward.protocols.xdg_shell.Update, pid: i32, mut b: bloodward.tree.Barrier, now: u64) fails { bloodward.tree.TreeError } {
+priv fn Session.follow(mut s: Session, u: bloodward.protocols.xdg_shell.Update, pid: i32, mut b: bloodward.tree.Barrier, now: u64) needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } fails { bloodward.tree.TreeError } {
     if u.change is .Map { title, app_id, fullscreen, output, .. } { s.map(u.view, pid, title, app_id, fullscreen, output)?; return }
     let .Some(k) = s.views.lookup(u.view) else { return }
     match u.change {
         .Unmap => { let _ = s.views.remove(u.view); s.unmap(k)? },
-        .Title(text) => { let _ = s.tree.containers_map.update(k) { mut c => c.title = text.clone() } catch { std.NotFound {} => fail bloodward.tree.TreeError.NotFound {} } },
-        .AppId(text) => { let _ = s.tree.containers_map.update(k) { mut c => c.app_id = text.clone() } catch { std.NotFound {} => fail bloodward.tree.TreeError.NotFound {} } },
+        .Title(text) => {
+            s.tree.containers_map.update(k) { mut c => c.title = text.clone() } catch { std.NotFound {} => fail bloodward.tree.TreeError.NotFound {} }
+            s.apply_view_rules(k)
+        },
+        .AppId(text) => {
+            s.tree.containers_map.update(k) { mut c => c.app_id = text.clone() } catch { std.NotFound {} => fail bloodward.tree.TreeError.NotFound {} }
+            s.apply_view_rules(k)
+        },
         .Fullscreen { on, output } => {
             // ref: sway/desktop/xdg_shell.c:handle_request_fullscreen
             if on && s.shown_on(output) is .Some(ws) { s.move_to(k, ws)? }
@@ -130,7 +193,8 @@ priv fn Session.follow(mut s: Session, u: bloodward.protocols.xdg_shell.Update, 
 /// The workspace that the named output shows.
 priv fn Session.shown_on(s: Session, output: Option<str>) -> Option<std.SlotMap.Key<bloodward.tree.Workspace>> {
     let .Some(name) = output else { return .None }
-    for k in s.tree.outputs { if s.tree.outputs_map.get_view(k) is .Some(o) && o.name == name { return o.active_workspace } }
+    let lower = std.text.ascii_lower_str(name)
+    for k in s.tree.outputs { if s.tree.outputs_map.get_view(k) is .Some(o) && std.text.ascii_lower_str(o.name) == lower { return o.active_workspace } }
     .None
 }
 
@@ -142,8 +206,15 @@ priv fn Session.move_to(mut s: Session, k: std.SlotMap.Key<bloodward.tree.Contai
     if c.pending.workspace == .Some(ws) || s.tree.container_is_scratchpad_hidden(k) { return }
     if s.tree.container_is_floating(k) { s.tree.add_floating(ws, k)?; return }
     let parent = c.pending.parent
-    s.tree.insert_tiling(ws, k, std.u64.MAX)?
+    s.tree.detach_container(k)?
+    s.add_tiling(ws, k, std.u64.MAX)?
     if parent is .Some(p) { let _ = s.tree.reap_empty(p)? }
+}
+
+// ref: sway/tree/workspace.c:workspace_add_tiling
+priv fn Session.add_tiling(mut s: Session, ws: std.SlotMap.Key<bloodward.tree.Workspace>, k: std.SlotMap.Key<bloodward.tree.Container>, at: u64) fails { bloodward.tree.TreeError } {
+    let root = if s.settings.layout == .None { k } else { s.tree.split_container(k, s.settings.layout)? }
+    s.tree.insert_tiling(ws, root, at)?
 }
 
 /// Makes a window fullscreen. It takes the focus if its workspace has it; otherwise it only
@@ -164,7 +235,7 @@ priv fn Session.fill_workspace(mut s: Session, k: std.SlotMap.Key<bloodward.tree
 /// Puts a new window after the focused one and focuses it, unless a fullscreen window is in the
 /// way. One that asks to be fullscreen on `output` goes there instead.
 /// ref: sway/tree/view.c:view_map, should_focus
-priv fn Session.map(mut s: Session, view: u64, pid: i32, title: str, app_id: str, fullscreen: bool, output: Option<str>) fails { bloodward.tree.TreeError } {
+priv fn Session.map(mut s: Session, view: u64, pid: i32, title: str, app_id: str, fullscreen: bool, output: Option<str>) needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } fails { bloodward.tree.TreeError } {
     let k = s.tree.create_view(view, title, app_id)?
     s.views.insert(view, k)
     let (border, width) = s.settings.border
@@ -174,30 +245,134 @@ priv fn Session.map(mut s: Session, view: u64, pid: i32, title: str, app_id: str
         c.current.border = .None; c.current.border_thickness = 0 // until the barrier publishes it
     } catch { std.NotFound {} => fail bloodward.tree.TreeError.NotFound {} }
     let .Some(here) = s.tree.focused_workspace() else { return } // no output is connected
-    let ws = s.shown_on(output) ?? here
-    let at = if s.tree.focus_inactive(ws) is .Container(near) { (s.tree.sibling_index(near) ?? 0) + 1 } else { 0 }
-    s.tree.insert_tiling(ws, k, at)?
+    let ws = s.shown_on(output) ?? s.assigned_workspace(k, here)?
+    if s.tree.focus_inactive(ws) is .Container(near) && s.tree.containers_map.get_view(near) is .Some(n) && !s.tree.container_is_floating(near) {
+        let at = (s.tree.sibling_index(near) ?? 0) + 1
+        if n.pending.parent is .Some(p) { s.tree.insert_child(p, k, at)? }
+        else { s.tree.insert_tiling(ws, k, at)? }
+    } else { s.add_tiling(ws, k, std.u64.MAX)? }
+    // Give an unfocused workspace a first insertion anchor without changing seat focus.
+    if ws != here && s.tree.focus_inactive(ws) == .Workspace(ws) && s.tree.seat_focus(s.tree.default_seat) is .Some(old) {
+        s.tree.seat_set_raw_focus(s.tree.default_seat, .Container(k))?
+        s.tree.seat_set_raw_focus(s.tree.default_seat, old)?
+    }
     if fullscreen { s.fill_workspace(k)? }
-    else if ws == here && s.tree.workspaces_map.get_view(ws) is .Some(w) && w.fullscreen is .None { s.focus(.Container(k))? }
-    s.tree.arrange_workspace(mut s.arranger, ws)
+    s.apply_view_rules(k)
+    let .Some(c) = s.tree.containers_map.get_view(k) else { return }
+    let assigned = c.pending.workspace ?? ws
+    if !fullscreen && assigned == here && s.tree.fullscreen_global.is_none() && s.tree.workspaces_map.get_view(assigned) is .Some(w) && w.fullscreen.is_none() {
+        let allowed = w.tiling.len() + w.floating.len() == 1
+        if !allowed {
+            allowed = true
+            for r in s.settings.rules { if r.action is .NoFocus && s.rule_matches(r, k) { allowed = false; break } }
+        }
+        if allowed { s.focus(.Container(k))? }
+    }
+    s.tree.arrange_workspace(mut s.arranger, assigned)
 }
+
+// ref: sway/tree/view.c:view_map, view_execute_criteria
+priv fn Session.rule_matches(s: Session, rule: WindowRule, k: std.SlotMap.Key<bloodward.tree.Container>) -> bool {
+    let extra: Option<std.SlotMap.Key<bloodward.tree.Container>> = if s.tree.containers_map.get_view(k) is .Some(c) && c.pending.workspace.is_none() && !c.scratchpad { .Some(k) } else { .None }
+    criteria_targets(rule.criteria, s.tree, s.tree.default_seat, Map.new<u64, CriteriaView>(), extra).contains(k)
+}
+priv fn Session.assigned_workspace(mut s: Session, k: std.SlotMap.Key<bloodward.tree.Container>, here: std.SlotMap.Key<bloodward.tree.Workspace>) -> std.SlotMap.Key<bloodward.tree.Workspace> fails { bloodward.tree.TreeError } {
+    for rule in s.settings.rules {
+        match rule.action {
+            .Output(name) => if s.rule_matches(rule, k) && s.shown_on(.Some(name.clone())) is .Some(w) { return w },
+            .Workspace(name) | .WorkspaceNumber(name) => {
+                if !s.rule_matches(rule, k) { continue }
+                let numbered = rule.action is .WorkspaceNumber(_)
+                if find_workspace(s.tree, name, numbered) is .Some(w) { return w }
+                if s.tree.workspaces_map.get_view(here) is .Some(w) && w.output is .Some(o) {
+                    let out = workspace_output(s.tree, s.settings, s.physical_outputs, name) ?? o
+                    return add_workspace(mut s.tree, s.settings, out, name)?
+                }
+            },
+            _ => (),
+        }
+    }
+    here
+}
+priv fn workspace_number(name: str) -> str {
+    let i = 0u64
+    while i < name.len() && name.byte(i) >= '0' && name.byte(i) <= '9' { i += 1 }
+    name[0..i].clone()
+}
+priv fn Session.apply_view_rules(mut s: Session, k: std.SlotMap.Key<bloodward.tree.Container>) needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
+    let .Some(c) = s.tree.containers_map.get_view(k) else { return }
+    let id = c.id
+    let reached = s.applied_rules.lookup(id) ?? Vec.new<u64>()
+    // A command may reload config. Snapshot only matching command tails and mark
+    // them before running anything, so rule IDs are scoped to this config lifetime.
+    let todo = Vec.new<str>()
+    for i in 0..s.settings.rules.len() {
+        let rule = s.settings.rules[i]
+        if rule.action is .Commands(line) && !reached.contains(i) && s.rule_matches(rule, k) {
+            reached.push(i); todo.push(line.clone())
+        }
+    }
+    if todo.is_empty() { return }
+    s.applied_rules.insert(id, reached)
+    for line in todo {
+        for result in s.run_commands(line, .Rule, .Some(.Container(k))) {
+            if result.error is .Some(error) { std.sys.Stdio.eprintln("bloodward: for_window: $error") }
+        }
+    }
+}
+priv fn Session.reload(mut s: Session) -> CommandResult needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
+    if s.config_path.is_empty() { return failed("Error(s) reloading config.") }
+    let loaded: Option<SessionConfig> = try SessionConfig.load(s.config_path)
+    let .Some(settings) = loaded else { return failed("Error(s) reloading config.") }
+    // ref: sway/config.c:load_config. An active session uses the valid lines.
+    s.config_text = std.mem.take(mut settings.raw)
+    let always = std.mem.take(mut settings.reload_exec)
+    settings.deferred.truncate(0)
+    s.settings = settings
+    s.applied_rules = Map.new<u64, Vec<u64>>()
+    s.mode = "default"
+    s.sync_modes()
+    s.sync_config_seats()
+    s.apply_arranger_config()
+    s.measure()
+    let result = s.apply_outputs()
+    for line in always {
+        let words = raw_words(line)
+        let _ = s.exec(words[0], words[1..words.len()])
+    }
+    result
+}
+
+
 
 /// ref: sway/tree/view.c:view_unmap, sway/input/seat.c:handle_seat_node_destroy
 priv fn Session.unmap(mut s: Session, k: std.SlotMap.Key<bloodward.tree.Container>) fails { bloodward.tree.TreeError } {
+    if s.tree.containers_map.get_view(k) is .Some(c) {
+        let id = c.id
+        let _ = s.applied_rules.remove(id)
+        s.view_options.retain { key, _ => key.0 != id }
+    }
     let had_focus = s.tree.seat_focus(s.tree.default_seat) == .Some(.Container(k))
     let ws: Option<std.SlotMap.Key<bloodward.tree.Workspace>> = if s.tree.containers_map.get_view(k) is .Some(c) { c.pending.workspace } else { .None }
     s.tree.begin_destroy_container(k)?
     s.arranger.forget(.Container(k))
     let .Some(wk) = ws else { return }
+    s.refresh_urgency(wk)
     if had_focus { s.focus(s.tree.focus_inactive(wk))? } else { s.drop_if_unused(wk)? }
     s.tree.arrange_workspace(mut s.arranger, wk)
 }
 
 /// Moves the focus and brings its workspace to the front of its output.
 /// ref: sway/input/seat.c:seat_set_workspace_focus
-priv fn Session.focus(mut s: Session, n: bloodward.tree.NodeRef) fails { bloodward.tree.TreeError } {
-    s.tree.seat_set_focus(s.tree.default_seat, n)?
+pub fn Session.focus(mut s: Session, n: bloodward.tree.NodeRef) fails { bloodward.tree.TreeError } {
+    let seat = s.tree.default_seat
+    let before = s.tree.focused_workspace()
+    s.tree.seat_set_focus(seat, n)?
     let .Some(ws) = s.tree.focused_workspace() else { return }
+    if before is .Some(old) && old != ws && s.tree.workspaces_map.get_view(old) is .Some(w) {
+        let previous = w.name.clone()
+        s.tree.seats_map.update(seat) { mut seat => seat.prev_workspace_name = .Some(previous.clone()) } catch { std.NotFound {} => fail bloodward.tree.TreeError.NotFound {} }
+    }
     let .Some(w) = s.tree.workspaces_map.get_view(ws) else { return }
     let .Some(out) = w.output else { return }
     let .Some(o) = s.tree.outputs_map.get_view(out) else { return }
@@ -209,7 +384,7 @@ priv fn Session.focus(mut s: Session, n: bloodward.tree.NodeRef) fails { bloodwa
 }
 
 /// ref: sway/tree/workspace.c:workspace_consider_destroy
-priv fn Session.drop_if_unused(mut s: Session, k: std.SlotMap.Key<bloodward.tree.Workspace>) fails { bloodward.tree.TreeError } {
+pub fn Session.drop_if_unused(mut s: Session, k: std.SlotMap.Key<bloodward.tree.Workspace>) fails { bloodward.tree.TreeError } {
     let .Some(w) = s.tree.workspaces_map.get_view(k) else { return }
     let shown = w.output is .Some(ok) && s.tree.outputs_map.get_view(ok) is .Some(o) && o.active_workspace == .Some(k)
     if !shown && w.tiling.is_empty() && w.floating.is_empty() { s.tree.begin_destroy_workspace(k)?; s.arranger.forget(.Workspace(k)) }
@@ -232,89 +407,116 @@ priv fn release(move c: std.sys.IoChild) needs { std.sys.Process } {
 
 // ---- commands
 
-@derive(std.Json) priv struct Outcome { success: bool, @std.Json(omit_empty) parse_error: Option<bool>, @std.Json(omit_empty) error: Option<str> }
-priv fn done() -> Outcome { Outcome { success: true, parse_error: .None, error: .None } }
-priv fn invalid(why: str) -> Outcome { Outcome { success: false, parse_error: .Some(true), error: .Some(why.clone()) } }
-priv fn failed(why: str) -> Outcome { Outcome { success: false, parse_error: .Some(false), error: .Some(why.clone()) } }
+priv fn done() -> CommandResult { CommandResult.ok() }
+priv fn invalid(why: str) -> CommandResult { CommandResult.invalid(why) }
+priv fn failed(why: str) -> CommandResult { CommandResult.failure(why) }
 
-/// Runs a command list and answers its results as RUN_COMMAND reports them. An invalid
-/// command ends the list; what ran before it stands.
-/// ref: sway/commands.c:execute_command, cmd_results_to_json
-pub fn Session.run(mut s: Session, input: str) -> str needs { std.sys.Process } {
-    std.json.encode(s.run_commands(input))
+/// Runs an IPC command list. A parse error stops the list, not earlier mutations.
+pub fn Session.run(mut s: Session, input: str) -> str needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
+    std.json.encode(s.run_commands(input, .Live))
 }
-priv fn Session.run_commands(mut s: Session, input: str) -> Vec<Outcome> needs { std.sys.Process } {
+priv fn Session.focused_con_id(s: Session) -> Option<u64> {
+    if s.tree.seat_focus(s.tree.default_seat) is .Some(.Container(k)) && s.tree.containers_map.get_view(k) is .Some(c) { return .Some(c.id) }
+    .None
+}
+priv fn Session.run_commands(mut s: Session, input: str, ctx: CommandContext, target: Option<bloodward.tree.NodeRef> = .None) -> Vec<CommandResult> needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
     let text = std.text.replace_ascii_byte(input, '\n', ';')
-    let (results, at, scoped) = (Vec.new<Outcome>(), 0u64, false)
+    let (results, at) = (Vec.new<CommandResult>(), 0u64)
+    let selected: Option<Vec<std.SlotMap.Key<bloodward.tree.Container>>> = .None
     while at < text.len() {
         let end = command_end(text, at)
         let cmd = trim_space(text[at..end])
-        // Criteria hold for the commands after them, up to a semicolon.
-        scoped = cmd.starts_with("[") || (scoped && text.byte(at - 1) == ',')
         at = end + 1
-        if cmd.is_empty() { continue }
-        let words = raw_words(cmd)
-        let r = if !scoped { s.run_words(words) }
-            else if s.views.is_empty() { failed("No matching node.") } // whatever they say
-            else { invalid("Criteria are not supported yet") }
-        let stop = r.parse_error == .Some(true)
-        results.push(move r)
-        if stop { break }
+        if cmd.starts_with("[") && selected.is_none() {
+            let criteria = parse_criteria(cmd, s.focused_con_id()) catch { e => { results.push(invalid(e.message)); break } }
+            cmd = trim_space(cmd[criteria.raw.len()..cmd.len()])
+            selected = .Some(criteria_targets(criteria, s.tree, s.tree.default_seat))
+        }
+        if !cmd.is_empty() {
+            let words = raw_words(cmd)
+            let name = words[0]
+            let r = done()
+            if command_route(ctx, name).is_none() { r = invalid("Unknown/invalid command '$name'") }
+            else if selected is .Some(keys) {
+                let matched = false
+                for k in keys {
+                    if !(s.tree.containers_map.get_view(k) is .Some(c) && !c.destroying) { continue }
+                    matched = true
+                    let next = s.run_words(ctx, words, .Some(.Container(k)))
+                    if !next.success { r = next; if r.parse_error == .Some(true) { break } }
+                }
+                if !matched { r = failed("No matching node.") }
+            } else { r = s.run_words(ctx, words, if target.is_some() { target } else { s.tree.seat_focus(s.tree.default_seat) }) }
+            let stop = r.parse_error == .Some(true)
+            results.push(move r)
+            if stop { break }
+        }
+        if end == text.len() || text.byte(end) == ';' { selected = .None }
     }
     results
 }
-
-priv fn Session.run_words(mut s: Session, words: [str]) -> Outcome needs { std.sys.Process } {
+priv fn Session.run_words(mut s: Session, ctx: CommandContext, words: [str], target: Option<bloodward.tree.NodeRef>) -> CommandResult needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
     let (args, limit) = (Vec.new<str>(), MAX_CONFIG_BYTES)
+    let symbol_name = symbol_name_index(words, std.text.ascii_lower_str(words[0]))
     for i in 1..words.len() {
-        let .Some(word) = expand(words[i], s.settings.symbols, limit) else { return invalid("Command expansion exceeds limit") }
+        let .Some(word) = (if i == symbol_name { Option<str>.Some(words[i].clone()) } else { expand(words[i], s.settings.symbols, limit) }) else { return invalid("Command expansion exceeds limit") }
         limit = limit - word.len()
         args.push(word)
     }
-    s.dispatch(words[0], args)
-}
-
-/// The commands that exist before the registry (`p2-cmd-registry`) does.
-priv fn Session.dispatch(mut s: Session, name: str, args: [str]) -> Outcome needs { std.sys.Process } {
-    let argc = args.len()
-    // ref: sway/commands.c:handler_compare
-    match std.text.ascii_lower_str(name) {
-        "nop" => done(),
-        "exit" => if argc == 0 { s.running = false; done() } else { invalid("Invalid exit command (expected 0 arguments, got $argc)") },
-        "exec" | "exec_always" => s.exec(name, args),
-        "mode" => {
-            let i = if argc > 0 && args[0] == "--pango_markup" { 1u64 } else { 0u64 }
-            if argc != i + 1 { return invalid("Expected one mode name") }
-            let mode = unquote(args[i])
-            for known in s.modes { if known == mode { s.mode = mode; return done() } }
-            invalid("Unknown mode '$mode'")
-        },
-        "workspace" => s.workspace(args),
-        _ => invalid("Unknown/invalid command '$name'"),
-    }
+    dispatch_registered(ctx, words[0], args, { route, args =>
+        match route.owner {
+            .Session => .Some(match route.name {
+                "exit" => { s.running = false; done() },
+                "exec" | "exec_always" => s.exec(words[0], args),
+                "reload" => s.reload(),
+                "set" => s.settings.set_symbol(args),
+                _ => s.settings.window_rule(route.name, args, s.focused_con_id()),
+            }),
+            .Settings => .Some(s.setting_command(route.name, cooked_words(args), target)),
+            .Bindings => {
+                let r = s.settings.binding_command(route.name, args, mut s.mode)
+                s.sync_modes()
+                .Some(r)
+            },
+            .Tree => match route.name {
+                "workspace" => .Some(s.workspace(args)),
+                "urgent" => .Some(s.container_setting(route.name, cooked_words(args), target)),
+                _ => .None,
+            },
+            .Noop => .None,
+        }
+    })
 }
 
 /// Switches to a workspace by name, and creates it on the focused output if there is none.
 /// ref: sway/commands/workspace.c:cmd_workspace, sway/tree/workspace.c:workspace_switch
-priv fn Session.workspace(mut s: Session, args: [str]) -> Outcome {
+priv fn Session.workspace(mut s: Session, args: [str]) -> CommandResult {
     if args.is_empty() { return invalid("Invalid workspace command (expected at least 1 argument, got 0)") }
-    for i in 0..args.len() {
-        match std.text.ascii_lower_str(args[i]) {
-            "output" | "gaps" => return invalid("'workspace ${args[i]}' is not supported yet"),
-            "number" | "next" | "prev" | "next_on_output" | "prev_on_output" | "current" | "back_and_forth" | "--no-auto-back-and-forth" => if i == 0 { return invalid("'workspace ${args[i]}' is not supported yet") },
-            _ => (),
-        }
-    }
+    if s.settings.workspace_setting(args) is .Some(r) { return r }
+    let (start, automatic) = (0u64, option_value(s.settings.options, "workspace_auto_back_and_forth", "no") == "yes")
+    while start < args.len() && std.text.ascii_lower_str(args[start]) == "--no-auto-back-and-forth" { start += 1; automatic = false }
+    if start == args.len() { return invalid("Expected workspace name") }
+    let keyword = std.text.ascii_lower_str(args[start])
+    if one_of(keyword, "next prev next_on_output prev_on_output") { return invalid("'workspace ${args[start]}' is not supported yet") }
+    let numbered = keyword == "number"
+    if numbered { start += 1; if start == args.len() { return invalid("Expected workspace number") } }
+    if s.tree.outputs.is_empty() { return invalid("Can't run this command while there's no outputs connected.") }
     let .Some(here) = s.tree.focused_workspace() else { return invalid("Can't run this command while there's no outputs connected.") }
     if s.tree.fullscreen_global is .Some(_) { return failed("Can't switch workspaces while fullscreen global") }
     let words = Vec.new<str>()
-    for a in args { words.push(unquote(a)) }
-    let (name, found) = (join_words(words), Option<std.SlotMap.Key<bloodward.tree.Workspace>>.None)
-    for k in s.tree.workspaces_map.keys_view() {
-        if s.tree.workspaces_map.get_view(k) is .Some(w) && !w.destroying && std.text.ascii_lower_str(w.name) == std.text.ascii_lower_str(name) { found = .Some(k) }
+    for a in args[start..args.len()] { words.push(unquote(a)) }
+    let name = join_words(words)
+    if numbered && workspace_number(name).is_empty() { return invalid("Invalid workspace number '${words[0]}'") }
+    if keyword == "current" { return done() }
+    let found = find_workspace(s.tree, name, numbered)
+    if keyword == "back_and_forth" || (automatic && found == .Some(here)) {
+        let .Some(seat) = s.tree.seats_map.get_view(s.tree.default_seat) else { return failed("No current seat") }
+        if seat.prev_workspace_name is .Some(previous) { name = previous.clone(); found = find_workspace(s.tree, name, false) }
+        else if keyword == "back_and_forth" { return invalid("There is no previous workspace") }
     }
     try {
-        let out: Option<std.SlotMap.Key<bloodward.tree.Output>> = if s.tree.workspaces_map.get_view(here) is .Some(w) { w.output } else { .None }
+        let out = workspace_output(s.tree, s.settings, s.physical_outputs, name)
+        if out.is_none() && s.tree.workspaces_map.get_view(here) is .Some(w) { out = w.output }
         let ws = if found is .Some(k) { k } else if out is .Some(ok) { add_workspace(mut s.tree, s.settings, ok, name)? } else { here }
         s.focus(s.tree.focus_inactive(ws))?
         s.tree.arrange_workspace(mut s.arranger, ws)
@@ -322,9 +524,18 @@ priv fn Session.workspace(mut s: Session, args: [str]) -> Outcome {
     } catch { e => failed("No workspace to switch to: $e") }
 }
 
+priv fn find_workspace(t: bloodward.tree.Tree, name: str, numbered: bool) -> Option<std.SlotMap.Key<bloodward.tree.Workspace>> {
+    let lower = std.text.ascii_lower_str(name)
+    let num = if numbered { workspace_number(name) } else { "" }
+    for k in t.workspaces_map.keys_view() {
+        if t.workspaces_map.get_view(k) is .Some(w) && !w.destroying && (std.text.ascii_lower_str(w.name) == lower || (numbered && workspace_number(w.name) == num)) { return .Some(k) }
+    }
+    .None
+}
+
 /// Starts `sh -c TAIL` in its own session, without waiting for it.
 /// ref: sway/commands/exec_always.c:cmd_exec_process
-priv fn Session.exec(mut s: Session, name: str, args: [str]) -> Outcome needs { std.sys.Process } {
+priv fn Session.exec(mut s: Session, name: str, args: [str]) -> CommandResult needs { std.sys.Process } {
     let flag = args.len() > 0 && args[0] == "--no-startup-id"
     let payload = args[if flag { 1 } else { 0 }..args.len()]
     if payload.is_empty() { return invalid("Invalid ${if flag { "--no-startup-id" } else { name }} command (expected at least 1 argument, got 0)") }
@@ -339,11 +550,11 @@ priv fn Session.exec(mut s: Session, name: str, args: [str]) -> Outcome needs { 
     try {
         release(std.sys.spawn_io(cmd, .{ stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false, detached: true })?)
         done()
-    } catch { e => Outcome { success: false, parse_error: .Some(false), error: .Some("$e") } }
+    } catch { e => failed("$e") }
 }
 
 test "command list splitting and results" {
-    provide { std.sys.Host } {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
         let outputs: Vec<bloodward.wayland.output.Output> = []
         let s = Session.open(.None, mut outputs)?
         let bad = r#"{"success":false,"parse_error":true,"error":"Unknown/invalid command 'zap'"}"#
@@ -364,7 +575,7 @@ test "command list splitting and results" {
 }
 
 test "bar keeps list directives in order with mixed-case keywords" {
-    provide { std.sys.Host } { provide { std.sys.MemFs() } {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host } { provide { std.sys.MemFs() } {
         let text = r#"BAR {
     BiNdSyM button1 nop
     bindsym button2 nop
@@ -387,7 +598,7 @@ test "bar keeps list directives in order with mixed-case keywords" {
 }
 
 test "windows map, take the focus and leave, and the barrier follows" {
-    provide { std.sys.Host } {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
         let outputs: Vec<bloodward.wayland.output.Output> = [bloodward.wayland.output.Output { number: 1, name: "HEADLESS-1", description: "", width: 1270, height: 1408, refresh_mhz: 0, scale: 1 }]
         let (s, b) = (Session.open(.None, mut outputs)?, bloodward.tree.Barrier.new())
         defer bloodward.tree.Barrier.close(move b, mut s.tree)
@@ -434,8 +645,239 @@ priv fn two_outputs() -> Vec<bloodward.wayland.output.Output> {
     out
 }
 
+test "command output rules prefer identifiers and place automatic outputs last" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host } { provide { std.sys.MemFs() } {
+        let outputs = two_outputs()
+        outputs[1].description = "Make Model Serial"
+        std.sys.Fs.write("/config", std.bytes.of_str("output 'Make Model Serial' pos 1600,40\noutput HEADLESS-1 pos 1000 0\n"))?
+        let s = Session.open(.Some("/config"), mut outputs)?
+        let .Some(auto) = s.tree.outputs_map.get_view(s.tree.outputs[0]) else { assert false; return }
+        let .Some(fixed) = s.tree.outputs_map.get_view(s.tree.outputs[1]) else { assert false; return }
+        assert fixed.rect.x == 1600 && fixed.rect.y == 40
+        assert auto.rect.x == 2880 && auto.rect.y == 40
+    } }
+}
+
+test "command list applies runtime gaps and live output geometry" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
+        let outputs = two_outputs()
+        let s = Session.open(.None, mut outputs)?
+        for args in ["800,-20", "'800,-20'"] { assert s.run("output HEADLESS-1 pos $args").contains(r#""parse_error":true"#) }
+        assert s.run("output HEADLESS-1 pos 800 -20 scale 2, nop") == r#"[{"success":true},{"success":true}]"#
+        let .Some(o) = s.tree.outputs_map.get_view(s.tree.outputs[1]) else { assert false; return }
+        assert o.rect.x == 800 && o.rect.y == -20 && o.scale == 2.0
+        let .Some(w) = s.tree.focused_workspace() else { assert false; return }
+        assert !s.run("gaps inner all set 12px; gaps inner current plus 3; gaps vertical current minus 4; gaps right current toggle 6").contains("false")
+        assert s.tree.workspaces_map.get_view(w) is .Some(ws) && ws.gaps_inner == 15 && ws.gaps_outer.top == -4 && ws.gaps_outer.right == 6
+        assert s.run("gaps right current toggle 6").contains("true")
+        assert s.tree.workspaces_map.get_view(w) is .Some(ws) && ws.gaps_outer.right == 0
+        let (first, second) = (s.tree.outputs[0], s.tree.outputs[1])
+        assert s.run("output HEADLESS-2 disable").contains("true") && s.tree.outputs == [second]
+        assert find_workspace(s.tree, "1", false).is_none() && find_workspace(s.tree, "2", false).is_some()
+        assert s.tree.check_invariants() is .None
+        assert s.run("output HEADLESS-2 enable").contains("true") && s.tree.outputs == [second, first]
+        assert find_workspace(s.tree, "1", false) is .Some(new) && new != w
+        assert s.run("output HEADLESS-1 transform 90 clockwise").contains("true")
+        assert s.tree.outputs_map.get_view(second) is .Some(rotated) && rotated.rect.width == 360 && rotated.rect.height == 640
+        assert s.tree.check_invariants() is .None
+    }
+}
+
+test "command rules assign and suppress focus and run once after a late title" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } { provide { std.sys.MemFs() } {
+        let outputs = two_outputs()
+        let text = r#"assign [app_id="redirect"] workspace 9:away
+assign [app_id="redirect-later"] workspace 9:AWAY
+no_focus [app_id="quiet"]
+for_window [title="^late$"] opacity plus 0.2
+"#
+        std.sys.Fs.write("/config", std.bytes.of_str(text))?
+        let (s, b) = (Session.open(.Some("/config"), mut outputs)?, bloodward.tree.Barrier.new())
+        defer bloodward.tree.Barrier.close(move b, mut s.tree)
+        s.map(1, 1, "first", "loud", false, .None)?
+        s.map(2, 1, "second", "quiet", false, .None)?
+        s.map(3, 1, "third", "redirect", false, .None)?
+        s.map(4, 1, "fourth", "redirect-later", false, .None)?
+        assert s.view_state(1).0 && !s.view_state(2).0 && !s.view_state(3).0 && !s.view_state(4).0
+        assert s.run("opacity 2; nop") == r#"[{"success":false,"parse_error":false,"error":"opacity value out of bounds"},{"success":true}]"#
+        assert s.tree.workspaces_map.keys_view().len() == 3
+        let .Some(k) = s.views.lookup(2) else { assert false; return }
+        assert s.run("[con_id=__focused__] opacity 0.6; [app_id=quiet] opacity 0.3").contains(r#"{"success":true},{"success":true}"#)
+        for title in ["late", "other", "late"] { s.follow(.{ view: 2, change: .Title(title.clone()) }, 1, mut b, 0)? }
+        assert s.tree.containers_map.get_view(k) is .Some(c) && c.alpha == 0.5
+    } }
+}
+
+test "command setting blocks, bar changes and workspace history stay separate" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } { provide { std.sys.MemFs() } {
+        let cfg = r#"input type:touchpad {
+    tap enabled
+    pointer_accel 0.25
+}
+input * repeat_rate 25
+seat developer fallback false
+bar status {
+    position top
+    colors {
+        background #000055
+    }
+}
+workspace_auto_back_and_forth yes
+"#
+        let outputs = two_outputs()
+        std.sys.Fs.write("/config", std.bytes.of_str(cfg))?
+        let s = Session.open(.Some("/config"), mut outputs)?
+        for bad in ["default_border csd", "floating_modifier Mod4+Shift", "tiling_drag_threshold 5px"] {
+            assert s.run(bad).contains(r#""parse_error":true"#)
+        }
+        assert !s.run("default_border pixel; floating_modifier Mod4; tiling_drag_threshold 5").contains("false")
+        assert s.settings.inputs.len() == 2 && s.settings.inputs[0].selector == "type:touchpad"
+        assert s.settings.inputs[0].settings == [("tap", "enabled"), ("pointer_accel", "0.25")]
+        assert (bloodward.ipc.query(s, bloodward.ipc.GET_SEATS, "") ?? "").contains("developer")
+        assert s.settings.bars.len() == 1 && s.settings.bars[0].id == "status"
+        assert s.settings.bars[0].settings.contains(("background", "#000055ff"))
+        assert !s.run("bar mode toggle status; input * repeat_rate 30").contains("false")
+        assert s.settings.bars[0].settings.contains(("mode", "hide")) && s.settings.inputs[1].settings.contains(("repeat_rate", "30"))
+        assert !s.run("workspace other; workspace other").contains("false")
+        let .Some(w) = s.tree.focused_workspace() else { assert false; return }
+        assert s.tree.workspaces_map.get_view(w) is .Some(ws) && ws.name == "1"
+    } }
+}
+
+test "command reload swaps config without replacing tree or draining deferred modes" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } { provide { std.sys.MemFs() } {
+        defer bloodward.ffi.release_fonts()
+        let outputs = two_outputs()
+        std.sys.Fs.write("/config", std.bytes.of_str("mode Old bindsym Mod4+a nop\nmode Old\n"))?
+        let s = Session.open(.Some("/config"), mut outputs)?
+        s.start_config()
+        assert s.mode == "Old"
+        let w = s.tree.focused_workspace()
+        let replacement = "mode --pango_markup New bindsym --release Mod4+b nop\nmode New\nsmart_borders on\n"
+        std.sys.Fs.write("/config", std.bytes.of_str(replacement))?
+        assert s.run("reload").contains(r#"{"success":true}"#)
+        assert s.tree.focused_workspace() == w && s.config_text == replacement && s.mode == "default" && s.modes == ["default", "New"]
+        assert s.settings.modes[1].pango && s.arranger.smart_borders == .On
+        assert s.run("mode New; bindsym --no-warn --release b+Mod4 nop replaced").contains("true")
+        assert s.settings.modes[1].bindings == ["bindsym --no-warn --release b+Mod4 nop replaced"]
+        assert s.run("unbindsym --release Mod4+b").contains("true") && s.settings.modes[1].bindings.is_empty()
+        let partial = "invalid_configuration\nsmart_borders off\n"
+        std.sys.Fs.write("/config", std.bytes.of_str(partial))?
+        assert s.run("reload").contains(r#"{"success":true}"#) && s.config_text == partial && s.mode == "default"
+        assert s.arranger.smart_borders == .Off
+        s.config_path = "/missing"
+        assert s.run("reload").contains("Error(s) reloading config.") && s.config_text == partial
+    } }
+}
+
+test "command workspace settings apply on creation without switching" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } { provide { std.sys.MemFs() } {
+        let outputs = two_outputs()
+        std.sys.Fs.write("/config", std.bytes.of_str("workspace 1 gaps inner 10\nworkspace 2 output HEADLESS-1\n"))?
+        let s = Session.open(.Some("/config"), mut outputs)?
+        let .Some(w) = s.tree.focused_workspace() else { assert false; return }
+        s.start_config()
+        assert s.tree.focused_workspace() == .Some(w) && find_workspace(s.tree, "1 gaps inner 10", false).is_none()
+        assert s.tree.workspaces_map.get_view(w) is .Some(ws) && ws.gaps_inner == 10
+        let .Some(two) = find_workspace(s.tree, "2", false) else { assert false; return }
+        assert s.tree.workspaces_map.get_view(two) is .Some(ws) && ws.output == .Some(s.tree.outputs[1])
+        assert !s.run("workspace 7 output HEADLESS-1; workspace 7 gaps left 30").contains("false")
+        assert s.tree.focused_workspace() == .Some(w) && s.tree.workspaces_map.len() == 2
+        assert s.run("workspace 7").contains("true")
+        let .Some(k) = s.tree.focused_workspace() else { assert false; return }
+        assert s.tree.workspaces_map.get_view(k) is .Some(ws) && ws.name == "7" && ws.output == .Some(s.tree.outputs[1]) && ws.rect.x == 1310
+    } }
+}
+
+test "command binding validation normalizes keys and accepts lone modifiers" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
+        let outputs = two_outputs()
+        let s = Session.open(.None, mut outputs)?
+        assert s.run("bindsym Mod4+eacute nop") == r#"[{"success":true}]"#
+        for chord in ["NoSuchKey", "button99", "--whole-window Mod4+a"] {
+            assert s.run("bindsym $chord nop").contains(r#""parse_error":true"#)
+        }
+        assert s.run("bindsym --foo a nop; nop") == r#"[{"success":false,"parse_error":true,"error":"Unknown key or button '--foo'"}]"#
+        assert !s.run("bindsym --whole-window button1 nop; bindsym Mod4 nop; bindsym Mod4+A nop; unbindsym Mod4+a").contains("false")
+    }
+}
+
+test "command output power preserves outputs and layout switching accepts wildcards" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
+        let outputs = two_outputs()
+        let s = Session.open(.None, mut outputs)?
+        assert s.run("output * power off") == r#"[{"success":true}]"# && s.tree.outputs.len() == 2
+        for out in outputs { assert output_rule(s.settings, out).power == .Some(false) }
+        assert s.run("input * xkb_switch_layout next; input * XKB_SWITCH_LAYOUT next") == r#"[{"success":true},{"success":true}]"#
+    }
+}
+
+test "command output evacuation keeps occupied workspaces in number order" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
+        let outputs = two_outputs()
+        let (s, b) = (Session.open(.None, mut outputs)?, bloodward.tree.Barrier.new())
+        defer bloodward.tree.Barrier.close(move b, mut s.tree)
+        let .Some(first) = s.tree.focused_workspace() else { assert false; return }
+        let .Some(second) = s.shown_on(.Some("HEADLESS-1")) else { assert false; return }
+        s.map(1, 1, "one", "app", false, .None)?
+        s.map(2, 1, "two", "app", false, .Some("HEADLESS-1"))?
+        assert !s.run("workspace 10 output HEADLESS-2; workspace 10").contains("false")
+        let .Some(last) = s.tree.focused_workspace() else { assert false; return }
+        s.map(3, 1, "ten", "app", false, .None)?
+        assert s.run("output HEADLESS-2 disable").contains("true")
+        let .Some(o) = s.tree.outputs_map.get_view(s.tree.outputs[0]) else { assert false; return }
+        assert o.workspaces == [first, second, last] && o.active_workspace == .Some(last)
+        assert s.tree.focused_workspace() == .Some(last) && s.tree.check_invariants() is .None
+        assert s.run("output HEADLESS-2 enable").contains("true")
+        let restored = s.tree.outputs[1]
+        assert s.tree.outputs_map.get_view(s.tree.outputs[0]) is .Some(left) && left.name == "HEADLESS-1" && left.rect.x == 0
+        assert s.tree.outputs_map.get_view(restored) is .Some(right) && right.name == "HEADLESS-2" && right.rect.x == 1280
+        assert s.tree.workspaces_map.get_view(last) is .Some(w) && w.output == .Some(restored)
+        assert s.tree.focused_workspace() == .Some(last) && s.tree.check_invariants() is .None
+    }
+}
+
+test "command negative workspace gaps survive a later inner gap change" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
+        let outputs = two_outputs()
+        let s = Session.open(.None, mut outputs)?
+        assert !s.run("gaps outer current set -20; gaps inner current set 5").contains("false")
+        let .Some(k) = s.tree.focused_workspace() else { assert false; return }
+        assert s.tree.workspaces_map.get_view(k) is .Some(w) && w.rect.x == 0 && w.rect.y == 0 && w.rect.width == 1280 && w.rect.height == 720
+    }
+}
+
+test "command workspace orientation is independent of tiled window grouping" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } { provide { std.sys.MemFs() } {
+        let outputs = two_outputs()
+        std.sys.Fs.write("/config", std.bytes.of_str("default_orientation vertical\nworkspace_layout tabbed\n"))?
+        let (s, b) = (Session.open(.Some("/config"), mut outputs)?, bloodward.tree.Barrier.new())
+        defer bloodward.tree.Barrier.close(move b, mut s.tree)
+        for v in [1u64, 2] { s.map(v, 1, "title", "app", false, .None)? }
+        let .Some(k) = s.tree.focused_workspace() else { assert false; return }
+        let .Some(w) = s.tree.workspaces_map.get_view(k) else { assert false; return }
+        assert w.layout == .Vert && w.tiling.len() == 1
+        assert s.tree.containers_map.get_view(w.tiling[0]) is .Some(c) && c.pending.layout == .Tabbed && c.pending.children.len() == 2
+    } }
+}
+
+test "command assigned windows share a full-width tab group" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } { provide { std.sys.MemFs() } {
+        let outputs = two_outputs()
+        std.sys.Fs.write("/config", std.bytes.of_str(r#"workspace_layout tabbed
+assign [app_id="z"] workspace 6
+"#))?
+        let s = Session.open(.Some("/config"), mut outputs)?
+        for v in [1u64, 2] { s.map(v, 1, "title", "z", false, .None)? }
+        let .Some(k) = find_workspace(s.tree, "6", false) else { assert false; return }
+        let .Some(w) = s.tree.workspaces_map.get_view(k) else { assert false; return }
+        assert w.tiling.len() == 1
+        assert s.tree.containers_map.get_view(w.tiling[0]) is .Some(c) && c.pending.layout == .Tabbed && c.pending.children.len() == 2 && c.pending.geom.width == 1280.0
+    } }
+}
+
 test "the arranger forgets destroyed workspaces and windows" {
-    provide { std.sys.Host } {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
         let outputs = two_outputs()
         let (s, b) = (Session.open(.None, mut outputs)?, bloodward.tree.Barrier.new())
         defer bloodward.tree.Barrier.close(move b, mut s.tree)
@@ -453,7 +895,7 @@ test "the arranger forgets destroyed workspaces and windows" {
 }
 
 test "a fullscreen request takes the focus and honours its output" {
-    provide { std.sys.Host } {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
         let outputs = two_outputs()
         let (s, b) = (Session.open(.None, mut outputs)?, bloodward.tree.Barrier.new())
         defer bloodward.tree.Barrier.close(move b, mut s.tree)
@@ -483,7 +925,7 @@ test "a fullscreen request takes the focus and honours its output" {
 
 /// Numbers from oracle/sway-ipc/fixtures/layout_inside_floating_group_stacked.tree.json.
 test "GET_TREE projects a floating stack as Sway does" {
-    provide { std.sys.Host } {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host } {
         let outputs: Vec<bloodward.wayland.output.Output> = [bloodward.wayland.output.Output { number: 1, name: "HEADLESS-1", description: "", width: 1270, height: 1408, refresh_mhz: 0, scale: 1 }]
         let s = Session.open(.None, mut outputs)?
         s.arranger.titlebar_height = 27

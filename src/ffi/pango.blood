@@ -81,7 +81,7 @@ priv fn one_window(h: i32) -> str {
 /// The height depends on the installed fonts. The fixture's 27 holds under the oracle's
 /// FONTCONFIG_FILE, which its dev shell sets and ours does not.
 test "title_geometry" {
-    provide { Pango, std.sys.Host } {
+    provide { Pango, bloodward.wayland.xkb.Xkb, std.sys.Host } {
         defer release_fonts()
         let m = measure_font("pango:$DEFAULT_FONT")?
         assert m == measure_font(DEFAULT_FONT)? && m.baseline > 0 && m.height > m.baseline

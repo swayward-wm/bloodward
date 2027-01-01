@@ -1,6 +1,7 @@
 namespace bloodward.wayland.xkb
 
 pub extern service Xkb {
+    fn keysym_from_name(name: std.ffi.CStr, flags: u32) -> u32 = "xkb_keysym_from_name"
     fn context_new(flags: i32) -> Option<std.ffi.Ptr<u8>> = "xkb_context_new"
     fn context_unref(c: std.ffi.Ptr<u8>) = "xkb_context_unref"
     fn keymap_from_names(c: std.ffi.Ptr<u8>, names: Option<std.ffi.Ptr<u8>>, flags: i32) -> Option<std.ffi.Ptr<u8>> = "xkb_keymap_new_from_names"

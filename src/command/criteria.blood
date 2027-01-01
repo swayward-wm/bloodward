@@ -301,10 +301,12 @@ priv fn criteria_branch(t: bloodward.tree.Tree, root: std.SlotMap.Key<bloodward.
 /// Snapshot stable keys for a semicolon group; revalidate before each use.
 /// View owners can supply X11/sandbox properties and urgency timestamps via
 /// metadata keyed by container ID; the Phase 1 tree only stores an urgent bit.
-pub fn criteria_targets(c: Criteria, t: bloodward.tree.Tree, seat: std.SlotMap.Key<bloodward.tree.Seat>, metadata: Map<u64, CriteriaView> = Map.new<u64, CriteriaView>()) -> Vec<std.SlotMap.Key<bloodward.tree.Container>> {
+pub fn criteria_targets(c: Criteria, t: bloodward.tree.Tree, seat: std.SlotMap.Key<bloodward.tree.Seat>, metadata: Map<u64, CriteriaView> = Map.new<u64, CriteriaView>(), unattached: Option<std.SlotMap.Key<bloodward.tree.Container>> = .None) -> Vec<std.SlotMap.Key<bloodward.tree.Container>> {
     let (nodes, out, focus) = (Vec.new<CriteriaNode>(), Vec.new<std.SlotMap.Key<bloodward.tree.Container>>(), Option<u64>.None)
     let focused = t.seat_focus(seat)
-    for k in criteria_order(t) {
+    let keys = criteria_order(t)
+    if unattached is .Some(k) { keys.push(k) }
+    for k in keys {
         let .Some(n) = t.containers_map.get_view(k) else { continue }
         let ws: Option<str> = if n.pending.workspace is .Some(w) && t.workspaces_map.get_view(w) is .Some(workspace) { .Some(workspace.name.clone()) } else { .None }
         let view: Option<CriteriaView> = if n.view_id.is_some() {
