@@ -1,0 +1,120 @@
+// Same namespace to drive the wire adapter's reducers without exporting a test API.
+namespace bloodward.protocols.xdg_shell
+@derive(Copy, Eq, Hash) priv enum Phase { Bare, Initial, Queued, Sent, AckPending, AckCommitted, Mapped }
+@derive(Copy, Eq, Hash, Show) priv enum Role { Toplevel, Popup }
+@derive(Copy, Eq, Hash, Show) priv enum Limits { Valid, Invalid }
+@derive(Copy, Eq, Hash) priv enum Reply { Ok, TopConfigure, PopupConfigure, Map, Unmap, MappedCommit, NoRole, BadAck, NoConfigure, BadParent, BadSize, BadGeometry, Unexpected }
+@derive(Copy, Eq, Show) priv enum Parent { Missing, Unmapped, Mapped }
+@derive(Copy, Show) priv enum Action { Construct(Role), Empty(Parent), Attach(Parent), Flush, Ack, InvalidGeometry, SetLimits(Limits) }
+@derive(Copy, Eq) priv enum Mutant { None, KeepMapped, SkipParentCheck, SkipSizeCheck, ImplicitAck }
+@derive(Copy, Eq, Hash) priv struct Observation {
+    phase: Phase = .Bare, role: Role = .Toplevel, limits: Limits = .Valid, reply: Reply = .Ok
+}
+@derive(Copy) priv struct Model {}
+impl verify.Named<Action> for Model { fn action_name(_m: Self, a: Action) -> str { "$a" } }
+impl verify.Model<Observation, Action> for Model {
+    fn init(_m: Self, mut out: Vec<Observation>) { out.push(Observation {}) }
+    fn actions(_m: Self, s: Observation, mut out: Vec<Action>) {
+        out.push(.Empty(.Mapped)); out.push(.Attach(.Mapped)); out.push(.Ack); out.push(.InvalidGeometry)
+        if s.phase is .Bare { out.push(.Construct(.Toplevel)); out.push(.Construct(.Popup)) }
+        if s.role is .Popup {
+            for p in [Parent.Missing, Parent.Unmapped] { out.push(.Empty(p)); out.push(.Attach(p)) }
+        } else if s.phase != .Bare { out.push(.SetLimits(.Invalid)); out.push(.SetLimits(.Valid)) }
+        // One configure serial per mapping epoch; the wire tests cover reconfigure and wrap.
+        if s.phase is .Bare | .Initial | .Queued | .Sent { out.push(.Flush) }
+    }
+    fn step(_m: Self, s: Observation, a: Action) -> Option<Observation> {
+        let next = Observation { reply: .Ok, ..s }
+        .Some(match a {
+            .Construct(role) => Observation { phase: .Initial, role },
+            .SetLimits(limits) => Observation { limits, ..next },
+            .InvalidGeometry => Observation { reply: if s.phase is .Bare { .NoRole } else { .BadGeometry }, ..next },
+            .Flush if s.phase is .Queued => Observation { phase: .Sent, reply: if s.role is .Popup { .PopupConfigure } else { .TopConfigure }, ..next },
+            .Flush => next,
+            .Ack => match s.phase {
+                .Bare => Observation { reply: .NoRole, ..next },
+                .Sent => Observation { phase: .AckPending, ..next },
+                _ => Observation { reply: .BadAck, ..next },
+            },
+            .Empty(p) | .Attach(p) => {
+                let buffer = a is .Attach(_)
+                let fault: Reply = if buffer && s.phase is .Bare | .Initial | .Queued | .Sent { .NoConfigure }
+                    else if s.phase is .Bare { .NoRole }
+                    else if s.role is .Popup && (p is .Missing || (buffer && p is .Unmapped)) { .BadParent }
+                    else if s.limits is .Invalid { .BadSize } else { .Ok }
+                if fault != .Ok { Observation { reply: fault, ..next } }
+                else if buffer { Observation { phase: .Mapped, reply: if s.phase is .Mapped { .MappedCommit } else { .Map }, ..next } }
+                else if s.phase is .Mapped { Observation { phase: .Initial, reply: .Unmap, role: s.role } }
+                else if s.phase is .Initial { Observation { phase: .Queued, ..next } }
+                else if s.phase is .AckPending { Observation { phase: .AckCommitted, ..next } }
+                else { next }
+            },
+        })
+    }
+    fn check(_m: Self, s: Observation, mut broken: Vec<verify.FailureId>) {
+        if s.reply is .Map | .MappedCommit && s.phase != .Mapped { broken.push(verify.FailureId.invariant("attach", .Custom("not_mapped"))) }
+        if s.reply is .Unmap && (s.phase != .Initial || s.limits != .Valid) { broken.push(verify.FailureId.invariant("unmap", .Custom("not_reset"))) }
+    }
+}
+priv const SERIAL: u32 = 17
+priv const VERSION_WITH_CAPABILITIES: i32 = 5
+priv const ROLE_HANDLE: u64 = 4
+priv fn bare_surface() -> Surface { Surface { raw: 1, wl: 2, base: 3 } }
+priv struct ShellSut { x: Surface = bare_surface(), reply: Reply = .Ok, mutant: Mutant = .None }
+priv fn fault_reply(x: Surface, f: Option<Fault>) -> Reply {
+    if f is .None { .Ok }
+    else if f == fault(x.raw, bloodward.wl.XDG_SURFACE_ERROR_NOT_CONSTRUCTED) { .NoRole }
+    else if f == fault(x.base, bloodward.wl.XDG_WM_BASE_ERROR_INVALID_SURFACE_STATE) { .BadAck }
+    else if f == fault(x.raw, bloodward.wl.XDG_SURFACE_ERROR_UNCONFIGURED_BUFFER) { .NoConfigure }
+    else if f == fault(x.base, bloodward.wl.XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT) { .BadParent }
+    else if f == fault(x.role, bloodward.wl.XDG_TOPLEVEL_ERROR_INVALID_SIZE) { .BadSize }
+    else if f == fault(x.raw, bloodward.wl.XDG_SURFACE_ERROR_INVALID_SIZE) { .BadGeometry }
+    else { .Unexpected }
+}
+impl verify.Sut<Observation, Action> for ShellSut {
+    fn reset(mut sut: Self) { sut.x = bare_surface(); sut.reply = .Ok }
+    fn apply(mut sut: Self, a: Action) fails { verify.Refused } {
+        sut.reply = .Ok
+        match a {
+            .Construct(role) => {
+                let popup: Option<bloodward.protocols.xdg_popup.Popup> = if role is .Popup { .Some(.{ parent: 5, rect: .{ x: 0, y: 0, w: 20, h: 30 } }) } else { .None }
+                let kind = if role is .Popup { bloodward.wl.XDG_POPUP } else { bloodward.wl.XDG_TOPLEVEL }
+                sut.reply = fault_reply(sut.x, construct(mut sut.x, kind, 0, ROLE_HANDLE, popup, true))
+            },
+            .SetLimits(limits) => { sut.x.min_size = if limits is .Invalid { (-1, 0) } else { (0, 0) } },
+            .Flush => if configure(mut sut.x, VERSION_WITH_CAPABILITIES, SERIAL) is .Some(c) {
+                sut.reply = if c.serial != SERIAL { .Unexpected } else if c.capabilities && c.popup is .None { .TopConfigure }
+                    else if !c.capabilities && c.popup is .Some(_) { .PopupConfigure } else { .Unexpected }
+            },
+            .Ack => { let f = surface_request(mut sut.x, .AckConfigure { serial: SERIAL }); sut.reply = fault_reply(sut.x, f) },
+            .InvalidGeometry => { let f = surface_request(mut sut.x, .SetWindowGeometry { x: 0, y: 0, width: 1, height: 0 }); sut.reply = fault_reply(sut.x, f) },
+            .Empty(p) | .Attach(p) => {
+                let buffer = a is .Attach(_) || (sut.mutant is .KeepMapped && sut.x.state is .Mapped(_))
+                let parent_mapped: Option<bool> = if sut.mutant is .SkipParentCheck { .Some(true) }
+                    else { match p { .Missing => .None, .Unmapped => .Some(false), .Mapped => .Some(true) } }
+                if buffer && sut.mutant is .ImplicitAck { let _ = surface_request(mut sut.x, .AckConfigure { serial: SERIAL }) }
+                let min_size = sut.x.min_size
+                if sut.mutant is .SkipSizeCheck { sut.x.min_size = (0, 0) }
+                let outcome = commit(mut sut.x, Commit { buffer, parent_mapped })
+                if sut.mutant is .SkipSizeCheck && outcome != .Unmap { sut.x.min_size = min_size }
+                sut.reply = match outcome { .Rejected(f) => fault_reply(sut.x, .Some(f)), .Map => .Map, .Unmap => .Unmap, .MappedCommit => .MappedCommit, .Unchanged => .Ok }
+            },
+        }
+    }
+    fn observe(sut: Self) -> Observation {
+        let x = sut.x
+        let phase: Phase = if x.state is .Unconstructed { .Bare } else if x.state is .Mapped(_) && x.acked == .Some(SERIAL) && x.pending_ack is .None { .Mapped }
+            else if x.pending_ack == .Some(SERIAL) { .AckPending } else if x.acked == .Some(SERIAL) { .AckCommitted }
+            else if x.serials.contains(SERIAL) { .Sent } else if x.scheduled() { .Queued } else { .Initial }
+        Observation { phase, role: if x.popup is .Some(_) { .Popup } else { .Toplevel },
+            limits: if x.min_size.0 < 0 { .Invalid } else { .Valid }, reply: sut.reply }
+    }
+}
+test "xdg_shell bounded lifecycle proves and conforms" {
+    let sp = verify.spec<Model, Observation, Action>(Model {})
+    let space = bloodward.verify_tests.prove_graph<Model, Observation, Action>(sp, "xdg_shell")
+    let sut = ShellSut {}; sp.conform(space, mut sut, name: "xdg_shell")
+    for mutant in [Mutant.KeepMapped, Mutant.SkipParentCheck, Mutant.SkipSizeCheck, Mutant.ImplicitAck] {
+        let bad = ShellSut { mutant }; sp.try_conform(space, mut bad, name: "xdg_shell_mutant").assert_violated()
+    }
+}

@@ -23,6 +23,24 @@ pub fn State.new() -> State { State {} }
 
 fn zero_size() -> (i32, i32) { (0, 0) }
 
+@derive(Copy, Eq)
+enum ConfigureSchedule { Idle, Queued }
+
+/// The first configure is queued by the first empty commit. Once sent, later
+/// configures may be queued independently of ack or mapping.
+@derive(Copy, Eq)
+enum SurfaceState {
+    Unconstructed
+    AwaitingInitialCommit
+    InitialConfigureQueued
+    AwaitingConfigureAck(ConfigureSchedule)
+    Configured(ConfigureSchedule)
+    Mapped(ConfigureSchedule)
+}
+
+@derive(Copy, Eq)
+struct ToplevelFlags { active: bool = false, fullscreen: bool = false }
+
 struct Surface {
     raw: u64
     wl: u64
@@ -36,23 +54,31 @@ struct Surface {
     max_size: (i32, i32) = zero_size()
     pending_geometry: Option<bloodward.protocols.xdg_popup.Rect> = .None
     geometry: Option<bloodward.protocols.xdg_popup.Rect> = .None
-    fullscreen: bool = false
+    flags: ToplevelFlags = ToplevelFlags {}
     fullscreen_output: Option<str> = .None // what the client asked for before it mapped
-    active: bool = false
     size: (i32, i32) = zero_size()
-    initialized: bool = false
-    configured: bool = false
-    mapped: bool = false
-    scheduled: bool = false
-    initial: bool = true
+    state: SurfaceState = .Unconstructed
     serials: Vec<u32> = []
     pending_ack: Option<u32> = .None
     acked: Option<u32> = .None
 }
+fn Surface.schedule(mut x: Surface) {
+    x.state = match x.state {
+        .AwaitingConfigureAck(_) => .AwaitingConfigureAck(.Queued),
+        .Configured(_) => .Configured(.Queued),
+        .Mapped(_) => .Mapped(.Queued),
+        state => state,
+    }
+}
+
+fn Surface.scheduled(x: Surface) -> bool {
+    x.state is .InitialConfigureQueued | .AwaitingConfigureAck(.Queued) | .Configured(.Queued) | .Mapped(.Queued)
+}
+
 /// Queues `change` for the tree, which knows mapped toplevels only.
 fn State.tell(mut shell: State, i: u64, move change: Change) {
     let x = shell.surfaces[i]
-    if x.mapped && x.popup is .None { shell.updates.push(Update { view: x.raw, change: move change }) }
+    if x.state is .Mapped(_) && x.popup is .None { shell.updates.push(Update { view: x.raw, change: move change }) }
 }
 
 @derive(Copy, Eq)
@@ -86,9 +112,10 @@ pub fn on_wm_base(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.
 }
 
 fn construct(mut x: Surface, kind: u32, previous: u32, id: u64, popup: Option<bloodward.protocols.xdg_popup.Popup>, parent_valid: bool) -> Option<Fault> {
-    if x.role != 0 || (previous != 0 && previous != kind) { return fault(x.base, bloodward.wl.XDG_WM_BASE_ERROR_ROLE) }
+    if x.state != .Unconstructed || (previous != 0 && previous != kind) { return fault(x.base, bloodward.wl.XDG_WM_BASE_ERROR_ROLE) }
     if kind == bloodward.wl.XDG_POPUP && popup is .None { return fault(x.base, bloodward.wl.XDG_WM_BASE_ERROR_INVALID_POSITIONER) }
     if !parent_valid { return fault(x.base, bloodward.wl.XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT) }
+    x.state = .AwaitingInitialCommit
     x.role = id
     x.popup = popup
     .None
@@ -96,10 +123,10 @@ fn construct(mut x: Surface, kind: u32, previous: u32, id: u64, popup: Option<bl
 
 fn surface_request(mut x: Surface, req: bloodward.wl.XdgSurfaceRequest) -> Option<Fault> {
     if req is .Destroy {
-        if x.role != 0 { return fault(x.raw, bloodward.wl.XDG_SURFACE_ERROR_DEFUNCT_ROLE_OBJECT) }
+        if x.state != .Unconstructed { return fault(x.raw, bloodward.wl.XDG_SURFACE_ERROR_DEFUNCT_ROLE_OBJECT) }
         return .None
     }
-    if x.role == 0 { return fault(x.raw, bloodward.wl.XDG_SURFACE_ERROR_NOT_CONSTRUCTED) }
+    if x.state is .Unconstructed { return fault(x.raw, bloodward.wl.XDG_SURFACE_ERROR_NOT_CONSTRUCTED) }
     match req {
         .SetWindowGeometry { x: gx, y, width, height } => {
             if width <= 0 || height <= 0 { return fault(x.raw, bloodward.wl.XDG_SURFACE_ERROR_INVALID_SIZE) }
@@ -110,7 +137,7 @@ fn surface_request(mut x: Surface, req: bloodward.wl.XdgSurfaceRequest) -> Optio
                 return fault(x.base, bloodward.wl.XDG_WM_BASE_ERROR_INVALID_SURFACE_STATE)
             }
             x.serials.drop_front(i + 1)
-            x.configured = true
+            if x.state is .AwaitingConfigureAck(schedule) { x.state = .Configured(schedule) }
             x.pending_ack = .Some(serial)
         }
         _ => {}
@@ -134,7 +161,7 @@ pub fn on_surface(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.
         .GetPopup { id, parent, positioner } => {
             let p = if parent is .Some(h) { h.raw } else { 0 }
             let popup = bloodward.protocols.xdg_popup.make(s.popups, positioner.raw, p)
-            let parent_valid = p == 0 || (p != me.raw && s.shell.surfaces.any({ x => x.raw == p && x.role != 0 }))
+            let parent_valid = p == 0 || (p != me.raw && s.shell.surfaces.any({ x => x.raw == p && x.state != .Unconstructed }))
             let f = construct(mut s.shell.surfaces[i], bloodward.wl.XDG_POPUP, previous, id.raw, popup, parent_valid)
             if f is .None { s.shell.roles.insert(wl, bloodward.wl.XDG_POPUP) }
             f
@@ -154,7 +181,7 @@ fn parent_for(xs: Vec<Surface>, own: u64, candidate: u64) -> (u64, Option<Fault>
     while parent != 0 {
         if parent == own { return (0, fault(own, bloodward.wl.XDG_TOPLEVEL_ERROR_INVALID_PARENT)) }
         let .Some(i) = xs.find_index { x => x.role == parent && x.popup is .None } else { return (0, .None) }
-        if !xs[i].mapped { return (0, .None) }
+        if !(xs[i].state is .Mapped(_)) { return (0, .None) }
         parent = xs[i].parent
     }
     (candidate, .None)
@@ -182,10 +209,10 @@ pub fn on_toplevel(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl
             if req is .SetFullscreen { .. } | .UnsetFullscreen {
                 let on = req is .SetFullscreen { .. }
                 let output: Option<str> = if req is .SetFullscreen { output: .Some(h) } { bloodward.wayland.output.name_of(s.outputs, h.raw) } else { .None }
-                if s.shell.surfaces[i].mapped { s.shell.tell(i, .Fullscreen { on, output }) }
-                else { s.shell.surfaces[i].fullscreen = on; s.shell.surfaces[i].fullscreen_output = output }
+                if s.shell.surfaces[i].state is .Mapped(_) { s.shell.tell(i, .Fullscreen { on, output }) }
+                else { s.shell.surfaces[i].flags.fullscreen = on; s.shell.surfaces[i].fullscreen_output = output }
             }
-            if s.shell.surfaces[i].initialized { s.shell.surfaces[i].scheduled = true }
+            s.shell.surfaces[i].schedule()
         }
         .Resize { edges, .. } => {
             if !(edges == 0 || edges == 1 || edges == 2 || (edges >= 4 && edges <= 6) || (edges >= 8 && edges <= 10)) {
@@ -210,13 +237,13 @@ pub fn popup_request(mut s: bloodward.wayland.State, client: u64, me: bloodward.
             } else { gone(mut s, bloodward.wl.XDG_POPUP, me.raw); bloodward.wl.Shim.destroy(me.raw) }
         }
         .Grab { .. } => {
-            if x.mapped { bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.XDG_POPUP_ERROR_INVALID_GRAB, c"popup is already mapped") }
+            if x.state is .Mapped(_) { bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.XDG_POPUP_ERROR_INVALID_GRAB, c"popup is already mapped") }
             // There are no implicit input grabs on the headless seat.
         }
         .Reposition { positioner, token } => {
             if p.parent == 0 { return }
             if bloodward.protocols.xdg_popup.make(s.popups, positioner.raw, p.parent) is .Some(next) {
-                s.shell.surfaces[i].scheduled = x.initialized
+                s.shell.surfaces[i].schedule()
                 s.shell.surfaces[i].popup = .Some(bloodward.protocols.xdg_popup.reposition(next, token))
             } else { bloodward.wayland.reject(mut s, client, x.base, bloodward.wl.XDG_WM_BASE_ERROR_INVALID_POSITIONER, c"incomplete positioner") }
         }
@@ -224,10 +251,10 @@ pub fn popup_request(mut s: bloodward.wayland.State, client: u64, me: bloodward.
 }
 
 fn reset(mut x: Surface) {
-    x.initialized = false; x.configured = false; x.mapped = false; x.scheduled = false; x.initial = true
+    x.state = .AwaitingInitialCommit
     x.serials.clear()
     x.pending_ack = .None; x.acked = .None
-    x.parent = 0; x.title = ""; x.app_id = ""; x.fullscreen = false; x.fullscreen_output = .None; x.active = false; x.size = (0, 0)
+    x.parent = 0; x.title = ""; x.app_id = ""; x.flags = ToplevelFlags {}; x.fullscreen_output = .None; x.size = (0, 0)
     x.geometry = .None; x.pending_geometry = .None; x.min_size = (0, 0); x.max_size = (0, 0)
 }
 
@@ -263,7 +290,11 @@ pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodw
     s.shell.tell(i, .Unmap)
     detach(mut s.shell, h, role, parent)
     if is_surface { s.shell.surfaces.retain { x => x.raw != raw } }
-    else { reset(mut s.shell.surfaces[i]); s.shell.surfaces[i].role = 0; s.shell.surfaces[i].popup = .None }
+    else {
+        reset(mut s.shell.surfaces[i])
+        s.shell.surfaces[i].state = .Unconstructed
+        s.shell.surfaces[i].role = 0; s.shell.surfaces[i].popup = .None
+    }
 }
 
 priv fn bad_axis(min: i32, max: i32) -> bool { min < 0 || max < 0 || (max > 0 && max < min) }
@@ -271,64 +302,82 @@ priv fn bad_axis(min: i32, max: i32) -> bool { min < 0 || max < 0 || (max > 0 &&
 @derive(Copy)
 struct Commit { buffer: bool = false, parent_mapped: Option<bool> = .None }
 
+@derive(Copy, Eq)
+enum CommitOutcome { Unchanged, Map, Unmap, MappedCommit, Rejected(Fault) }
+fn rejected(target: u64, code: u32) -> CommitOutcome { .Rejected(Fault { target, code }) }
+
 // ref: wlroots/types/xdg_shell/wlr_xdg_surface.c:xdg_surface_role_client_commit
-priv fn commit(mut x: Surface, event: Commit) -> Option<Fault> {
-    if x.popup is .Some(p) && p.dismissed { return .None }
-    if event.buffer && !x.configured { return fault(x.raw, bloodward.wl.XDG_SURFACE_ERROR_UNCONFIGURED_BUFFER) }
-    if x.role == 0 { return fault(x.raw, bloodward.wl.XDG_SURFACE_ERROR_NOT_CONSTRUCTED) }
+priv fn commit(mut x: Surface, event: Commit) -> CommitOutcome {
+    if x.popup is .Some(p) && p.dismissed { return .Unchanged }
+    match x.state {
+        .Unconstructed | .AwaitingInitialCommit | .InitialConfigureQueued | .AwaitingConfigureAck(_) if event.buffer =>
+            return rejected(x.raw, bloodward.wl.XDG_SURFACE_ERROR_UNCONFIGURED_BUFFER),
+        .Unconstructed => return rejected(x.raw, bloodward.wl.XDG_SURFACE_ERROR_NOT_CONSTRUCTED),
+        _ => {},
+    }
     if x.popup is .Some(_) && (event.parent_mapped is .None || (event.buffer && event.parent_mapped != .Some(true))) {
-        return fault(x.base, bloodward.wl.XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT)
+        return rejected(x.base, bloodward.wl.XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT)
     }
     if bad_axis(x.min_size.0, x.max_size.0) || bad_axis(x.min_size.1, x.max_size.1) {
-        return fault(x.role, bloodward.wl.XDG_TOPLEVEL_ERROR_INVALID_SIZE)
+        return rejected(x.role, bloodward.wl.XDG_TOPLEVEL_ERROR_INVALID_SIZE)
     }
-    if x.mapped && !event.buffer { reset(mut x); return .None }
-    if !x.initialized { x.initialized = true; x.scheduled = true }
-    if event.buffer && !x.mapped {
-        x.mapped = true
-        if x.popup is .None { x.scheduled = true }
+    let outcome: CommitOutcome = match x.state {
+        .AwaitingInitialCommit => { x.state = .InitialConfigureQueued; .Unchanged },
+        .Configured(schedule) if event.buffer => {
+            x.state = .Mapped(if x.popup is .None { .Queued } else { schedule })
+            .Map
+        },
+        .Mapped(_) if !event.buffer => { reset(mut x); return .Unmap },
+        .Mapped(_) => .MappedCommit,
+        _ => .Unchanged,
     }
     if x.pending_geometry is .Some(g) { x.geometry = .Some(g); x.pending_geometry = .None }
     if x.pending_ack is .Some(serial) {
         x.acked = .Some(serial)
         x.pending_ack = .None
     }
-    .None
+    outcome
 }
 
 pub fn on_commit(mut s: bloodward.wayland.State, client: u64, surface: u64, has_buffer: bool) needs { bloodward.wl.Shim } {
     let .Some(i) = s.shell.surfaces.find_index { x => x.wl == surface } else { return }
     let x = s.shell.surfaces[i]
     let p = bloodward.protocols.xdg_popup.parent_of(x.popup)
-    let parent_index = s.shell.surfaces.find_index { y => p != 0 && y.raw == p && y.role != 0 }
-    let parent_mapped: Option<bool> = if parent_index is .Some(j) { .Some(s.shell.surfaces[j].mapped) } else { .None }
-    let (raw, role, parent, mapped) = (x.raw, x.role, x.parent, x.mapped)
-    if mapped && !has_buffer { s.shell.tell(i, .Unmap) }
-    if commit(mut s.shell.surfaces[i], Commit { buffer: has_buffer, parent_mapped }) is .Some(e) {
-        report(mut s, client, e, c"invalid xdg commit")
-    } else if mapped && !has_buffer { detach(mut s.shell, raw, role, parent) }
-    else if !mapped {
-        let x = s.shell.surfaces[i]
-        s.shell.tell(i, .Map { client, title: x.title.clone(), app_id: x.app_id.clone(), fullscreen: x.fullscreen, output: x.fullscreen_output.clone() })
-    } else if s.shell.surfaces[i].acked is .Some(serial) { s.shell.tell(i, .Commit(serial)) }
+    let parent_index = s.shell.surfaces.find_index { y => p != 0 && y.raw == p && y.state != .Unconstructed }
+    let parent_mapped: Option<bool> = if parent_index is .Some(j) { .Some(s.shell.surfaces[j].state is .Mapped(_)) } else { .None }
+    let (raw, role, parent) = (x.raw, x.role, x.parent)
+    match commit(mut s.shell.surfaces[i], Commit { buffer: has_buffer, parent_mapped }) {
+        .Rejected(e) => report(mut s, client, e, c"invalid xdg commit"),
+        .Unmap => {
+            if s.shell.surfaces[i].popup is .None { s.shell.updates.push(Update { view: raw, change: .Unmap }) }
+            detach(mut s.shell, raw, role, parent)
+        },
+        .Map => {
+            let x = s.shell.surfaces[i]
+            s.shell.tell(i, .Map { client, title: x.title.clone(), app_id: x.app_id.clone(), fullscreen: x.flags.fullscreen, output: x.fullscreen_output.clone() })
+        },
+        .MappedCommit => if s.shell.surfaces[i].acked is .Some(serial) { s.shell.tell(i, .Commit(serial)) },
+        .Unchanged => {},
+    }
 }
 
 /// Schedules a configure for each window whose focus or fullscreen state changed.
 /// `state` answers both for a view.
 pub fn set_states(mut shell: State, state: u64 -> (bool, bool)) {
     for x in mut shell.surfaces {
-        if !x.mapped || x.popup is .Some(_) { continue }
+        if !(x.state is .Mapped(_)) || x.popup is .Some(_) { continue }
         let (active, fullscreen) = state(x.raw)
-        if x.active == active && x.fullscreen == fullscreen { continue }
-        x.active = active; x.fullscreen = fullscreen; x.scheduled = true
+        let flags = ToplevelFlags { active, fullscreen }
+        if x.flags == flags { continue }
+        x.flags = flags; x.schedule()
     }
 }
 
 /// Sends a window its new size at once and answers the serial, or `.None` if it is gone.
 pub fn resize(mut s: bloodward.wayland.State, view: u64, width: i32, height: i32) -> Option<u32> needs { bloodward.wl.Shim } {
-    let .Some(i) = s.shell.surfaces.find_index { x => x.raw == view && x.mapped } else { return .None }
+    let .Some(i) = s.shell.surfaces.find_index { x => x.raw == view && x.state is .Mapped(_) } else { return .None }
     s.shell.surfaces[i].size = (width, height)
-    s.shell.surfaces[i].scheduled = true
+    s.shell.surfaces[i].schedule()
     send(mut s, i)
 }
 
@@ -341,15 +390,18 @@ struct Configure {
 }
 
 fn configure(mut x: Surface, version: i32, serial: u32) -> Option<Configure> {
-    if !x.scheduled { return .None }
-    x.scheduled = false
+    let capabilities = x.state is .InitialConfigureQueued && x.popup is .None && version >= 5
+    x.state = match x.state {
+        .InitialConfigureQueued | .AwaitingConfigureAck(.Queued) => .AwaitingConfigureAck(.Idle),
+        .Configured(.Queued) => .Configured(.Idle),
+        .Mapped(.Queued) => .Mapped(.Idle),
+        _ => return .None,
+    }
     x.serials.push(serial)
-    let capabilities = x.initial && x.popup is .None && version >= 5
-    x.initial = false
     let states: Vec<u8> = []
-    if x.active { states.push_u32_le(bloodward.wl.XDG_TOPLEVEL_STATE_ACTIVATED) }
-    if x.fullscreen { states.push_u32_le(bloodward.wl.XDG_TOPLEVEL_STATE_FULLSCREEN) }
-    else if x.mapped && x.popup is .None {
+    if x.flags.active { states.push_u32_le(bloodward.wl.XDG_TOPLEVEL_STATE_ACTIVATED) }
+    if x.flags.fullscreen { states.push_u32_le(bloodward.wl.XDG_TOPLEVEL_STATE_FULLSCREEN) }
+    else if x.state is .Mapped(_) && x.popup is .None {
         if version < 2 { states.push_u32_le(bloodward.wl.XDG_TOPLEVEL_STATE_MAXIMIZED) }
         else { for n in 5u32..=8u32 { states.push_u32_le(n) } }
     }
@@ -375,7 +427,7 @@ pub fn flush_configures(mut s: bloodward.wayland.State) needs { bloodward.wl.Shi
 
 /// Sends surface `j` its configure if one is scheduled, and answers the serial.
 fn send(mut s: bloodward.wayland.State, j: u64) -> Option<u32> needs { bloodward.wl.Shim } {
-    if !s.shell.surfaces[j].scheduled { return .None }
+    if !s.shell.surfaces[j].scheduled() { return .None }
     let version = bloodward.wl.Shim.version(s.shell.surfaces[j].role)
     if version == 0 { return .None }
     let .Some(c) = configure(mut s.shell.surfaces[j], version, bloodward.wl.Shim.serial()) else { return .None }
@@ -390,7 +442,7 @@ fn send(mut s: bloodward.wayland.State, j: u64) -> Option<u32> needs { bloodward
     }
     bloodward.wl.XdgSurface { raw: s.shell.surfaces[j].raw }.send_configure(c.serial)
     let x = s.shell.surfaces[j]
-    if x.mapped && x.popup is .None && !s.shell.pings.contains(x.base) {
+    if x.state is .Mapped(_) && x.popup is .None && !s.shell.pings.contains(x.base) {
         let serial = bloodward.wl.Shim.serial()
         s.shell.pings.insert(x.base, serial)
         bloodward.wl.XdgWmBase { raw: x.base }.send_ping(serial)
@@ -398,7 +450,7 @@ fn send(mut s: bloodward.wayland.State, j: u64) -> Option<u32> needs { bloodward
     .Some(c.serial)
 }
 
-priv fn test_surface() -> Surface { Surface { raw: 11, base: 22, wl: 33, role: 44 } }
+priv fn test_surface() -> Surface { Surface { raw: 11, base: 22, wl: 33, role: 44, state: .AwaitingInitialCommit } }
 
 // One test per lifecycle row in 01 §7.5. Configure is the plan consumed by the wire adapter.
 test "xdg 1 construction and properties send nothing" {
@@ -406,49 +458,49 @@ test "xdg 1 construction and properties send nothing" {
     assert construct(mut x, bloodward.wl.XDG_TOPLEVEL, 0, 44, .None, true) is .None
     assert surface_request(mut x, .SetWindowGeometry { x: 1, y: 2, width: 20, height: 30 }) is .None
     assert x.role == 44 && x.pending_geometry is .Some(_)
-    assert !x.initialized && configure(mut x, 5, 17) is .None && x.serials.is_empty()
+    assert x.state is .AwaitingInitialCommit && configure(mut x, 5, 17) is .None && x.serials.is_empty()
 }
 test "xdg window geometry takes effect only on commit" {
     let x = test_surface()
     assert surface_request(mut x, .SetWindowGeometry { x: -1, y: 2, width: 20, height: 30 }) is .None
     assert x.geometry is .None
-    assert commit(mut x, Commit {}) is .None
+    assert commit(mut x, Commit {}) is .Unchanged
     assert x.geometry == .Some(bloodward.protocols.xdg_popup.Rect { x: -1, y: 2, w: 20, h: 30 })
     assert x.pending_geometry is .None
 }
 test "xdg 2 first empty commit schedules but does not send" {
     let x = test_surface()
-    assert commit(mut x, Commit {}) is .None
-    assert x.initialized && x.scheduled && !x.configured && !x.mapped && x.serials.is_empty()
+    assert commit(mut x, Commit {}) is .Unchanged
+    assert x.state is .InitialConfigureQueued && x.serials.is_empty()
 }
 test "xdg 3 flush emits initial zero size and v5 capabilities" {
     for version in [4i32, 5i32] {
         let x = test_surface()
-        assert commit(mut x, Commit {}) is .None
+        assert commit(mut x, Commit {}) is .Unchanged
         if configure(mut x, version, 17) is .Some(c) {
             assert c.size.0 == 0 && c.size.1 == 0 && c.states.is_empty() && c.serial == 17
             assert c.capabilities == (version == 5)
         } else { assert false }
-        assert x.serials.len() == 1 && x.serials[0] == 17 && !x.scheduled
+        assert x.serials.len() == 1 && x.serials[0] == 17 && x.state is .AwaitingConfigureAck(.Idle)
         assert configure(mut x, version, 18) is .None
     }
 }
 test "xdg 4 ack retires queue prefix even across wrap" {
-    let x = Surface { serials: [4294967295u32, 0u32, 1u32].to_vec(), ..test_surface() }
+    let x = Surface { state: .AwaitingConfigureAck(.Queued), serials: [4294967295u32, 0u32, 1u32].to_vec(), ..test_surface() }
     assert surface_request(mut x, .AckConfigure { serial: 0 }) is .None
-    assert x.serials.len() == 1 && x.serials[0] == 1 && x.configured
+    assert x.serials.len() == 1 && x.serials[0] == 1 && x.state is .Configured(.Queued)
     assert x.pending_ack == .Some(0u32) && x.acked is .None
 }
 test "xdg 5 configured buffer maps and schedules layout" {
-    let x = Surface { initialized: true, serials: [17u32].to_vec(), ..test_surface() }
+    let x = Surface { state: .AwaitingConfigureAck(.Idle), serials: [17u32].to_vec(), ..test_surface() }
     assert surface_request(mut x, .AckConfigure { serial: 17 }) is .None
-    assert !x.mapped
-    assert commit(mut x, Commit { buffer: true }) is .None
-    assert x.mapped && x.scheduled && x.acked == .Some(17u32)
+    assert x.state is .Configured(.Idle)
+    assert commit(mut x, Commit { buffer: true }) is .Map
+    assert x.state is .Mapped(.Queued) && x.acked == .Some(17u32)
 }
 test "xdg 6 mapped configure has size and versioned tiled states" {
     for version in [1i32, 2i32] {
-        let x = Surface { initial: false, mapped: true, active: true, size: (1280, 720), scheduled: true, ..test_surface() }
+        let x = Surface { state: .Mapped(.Queued), flags: ToplevelFlags { active: true }, size: (1280, 720), ..test_surface() }
         if configure(mut x, version, 18) is .Some(c) {
             assert c.size.0 == 1280 && c.size.1 == 720 && !c.capabilities && c.serial == 18
             let expected: Vec<u8> = if version == 1 { [4u8, 0, 0, 0, 1, 0, 0, 0].to_vec() }
@@ -458,46 +510,46 @@ test "xdg 6 mapped configure has size and versioned tiled states" {
     }
 }
 test "xdg 7 a commit, not an ack, advances the serial the barrier sees" {
-    let x = Surface { initialized: true, configured: true, mapped: true, serials: [17u32, 18u32, 19u32].to_vec(), ..test_surface() }
+    let x = Surface { state: .Mapped(.Idle), serials: [17u32, 18u32, 19u32].to_vec(), ..test_surface() }
     assert surface_request(mut x, .AckConfigure { serial: 17 }) is .None
-    assert commit(mut x, Commit { buffer: true }) is .None
+    assert commit(mut x, Commit { buffer: true }) is .MappedCommit
     assert x.acked == .Some(17u32)
     assert surface_request(mut x, .AckConfigure { serial: 18 }) is .None
     assert x.acked == .Some(17u32)
-    assert commit(mut x, Commit { buffer: true }) is .None
+    assert commit(mut x, Commit { buffer: true }) is .MappedCommit
     assert x.acked == .Some(18u32)
     assert surface_request(mut x, .AckConfigure { serial: 19 }) is .None
-    assert commit(mut x, Commit { buffer: true }) is .None
+    assert commit(mut x, Commit { buffer: true }) is .MappedCommit
     assert x.acked == .Some(19u32)
 }
 
 // One test per protocol-error row; handles 11, 22 and 44 distinguish the recipients.
 test "xdg unconfigured buffer errors on the surface" {
-    let x = Surface { initialized: true, serials: [17u32].to_vec(), ..test_surface() }
-    assert commit(mut x, Commit { buffer: true }) == fault(11, 3)
-    assert !x.mapped && !x.scheduled
+    let x = Surface { state: .AwaitingConfigureAck(.Idle), serials: [17u32].to_vec(), ..test_surface() }
+    assert commit(mut x, Commit { buffer: true }) == rejected(11, 3)
+    assert x.state is .AwaitingConfigureAck(.Idle)
 }
 test "xdg unknown ack errors on the owning wm base" {
-    let x = Surface { serials: [17u32].to_vec(), ..test_surface() }
+    let x = Surface { state: .AwaitingConfigureAck(.Idle), serials: [17u32].to_vec(), ..test_surface() }
     assert surface_request(mut x, .AckConfigure { serial: 18 }) == fault(22, 4)
-    assert x.serials[0] == 17 && !x.configured && x.pending_ack is .None
+    assert x.serials[0] == 17 && x.state is .AwaitingConfigureAck(.Idle) && x.pending_ack is .None
 }
 test "xdg not constructed errors on the surface" {
-    let x = Surface { role: 0, ..test_surface() }
-    assert commit(mut x, Commit {}) == fault(11, 1)
+    let x = Surface { raw: 11, base: 22, wl: 33 }
+    assert commit(mut x, Commit {}) == rejected(11, 1)
     assert surface_request(mut x, .AckConfigure { serial: 17 }) == fault(11, 1)
 }
 test "xdg duplicate or different role errors on wm base" {
     let x = test_surface()
     assert construct(mut x, bloodward.wl.XDG_TOPLEVEL, 0, 45, .None, true) == fault(22, 0)
     assert x.role == 44
-    x.role = 0
+    x.role = 0; x.state = .Unconstructed
     assert construct(mut x, bloodward.wl.XDG_POPUP, bloodward.wl.XDG_TOPLEVEL, 45, .None, true) == fault(22, 0)
 }
 test "xdg surface cannot precede its role in destruction" {
     let x = test_surface()
     assert surface_request(mut x, .Destroy) == fault(11, 6)
-    x.role = 0
+    x.role = 0; x.state = .Unconstructed
     assert surface_request(mut x, .Destroy) is .None
 }
 test "xdg invalid geometry errors on the surface" {
@@ -509,23 +561,23 @@ test "xdg invalid geometry errors on the surface" {
 }
 test "xdg validates min max at commit with zero max unbounded" {
     let x = Surface { min_size: (100, 200), ..test_surface() }
-    assert commit(mut x, Commit {}) is .None
+    assert commit(mut x, Commit {}) is .Unchanged
     x.max_size = (99, 0)
-    assert commit(mut x, Commit {}) == fault(44, 2)
+    assert commit(mut x, Commit {}) == rejected(44, 2)
     x.max_size = (100, -1)
-    assert commit(mut x, Commit {}) == fault(44, 2)
+    assert commit(mut x, Commit {}) == rejected(44, 2)
     x.max_size = (0, 0); x.min_size = (-1, 200)
-    assert commit(mut x, Commit {}) == fault(44, 2)
+    assert commit(mut x, Commit {}) == rejected(44, 2)
 }
 test "xdg parent cycles error on the toplevel and unmapped parents are ignored" {
-    let xs: Vec<Surface> = [Surface { mapped: true, ..test_surface() }, Surface { role: 45, mapped: true, parent: 44, ..test_surface() }, Surface { role: 46, ..test_surface() }].to_vec()
+    let xs: Vec<Surface> = [Surface { state: .Mapped(.Idle), ..test_surface() }, Surface { role: 45, state: .Mapped(.Idle), parent: 44, ..test_surface() }, Surface { role: 46, ..test_surface() }].to_vec()
     let (_, err) = parent_for(xs, 44, 45)
     assert err == fault(44, 1)
     let (p, ok) = parent_for(xs, 44, 46)
     assert p == 0 && ok is .None
 }
 test "xdg incomplete positioner errors on wm base" {
-    let x = Surface { role: 0, ..test_surface() }
+    let x = Surface { raw: 11, base: 22, wl: 33 }
     let pos = bloodward.protocols.xdg_popup.State.new()
     bloodward.protocols.xdg_popup.create(mut pos, 50)
     let popup = bloodward.protocols.xdg_popup.make(pos, 50, 70)
@@ -534,24 +586,24 @@ test "xdg incomplete positioner errors on wm base" {
 }
 
 test "xdg null buffer clears handshakes and requires a new initial commit" {
-    let x = Surface { initialized: true, configured: true, mapped: true, scheduled: true, pending_ack: .Some(17), acked: .Some(16), serials: [18u32].to_vec(), ..test_surface() }
-    assert commit(mut x, Commit {}) is .None
-    assert !x.initialized && !x.configured && !x.mapped && !x.scheduled && x.serials.is_empty()
+    let x = Surface { state: .Mapped(.Queued), pending_ack: .Some(17), acked: .Some(16), serials: [18u32].to_vec(), ..test_surface() }
+    assert commit(mut x, Commit {}) is .Unmap
+    assert x.state is .AwaitingInitialCommit && x.serials.is_empty()
     assert x.pending_ack is .None && x.acked is .None
     assert surface_request(mut x, .AckConfigure { serial: 18 }) == fault(22, 4)
-    assert commit(mut x, Commit {}) is .None && x.scheduled
+    assert commit(mut x, Commit {}) is .Unchanged && x.state is .InitialConfigureQueued
 }
 
 test "xdg popup first commit configures positioner geometry" {
     let popup = bloodward.protocols.xdg_popup.Popup { parent: 51, rect: .{ x: 7, y: 9, w: 20, h: 30 } }
     let x = Surface { popup: .Some(popup), ..test_surface() }
-    assert commit(mut x, Commit {}) == fault(22, 3)
-    assert commit(mut x, Commit { parent_mapped: .Some(false) }) is .None && x.scheduled
+    assert commit(mut x, Commit {}) == rejected(22, 3)
+    assert commit(mut x, Commit { parent_mapped: .Some(false) }) is .Unchanged && x.state is .InitialConfigureQueued
     if configure(mut x, 5, 17) is .Some(c) {
         assert !c.capabilities && c.serial == 17
         if c.popup is .Some(p) { assert p.rect == popup.rect } else { assert false }
     } else { assert false }
     assert surface_request(mut x, .AckConfigure { serial: 17 }) is .None
-    assert commit(mut x, Commit { parent_mapped: .Some(false), buffer: true }) == fault(22, 3) && !x.mapped
-    assert commit(mut x, Commit { parent_mapped: .Some(true), buffer: true }) is .None && x.mapped && !x.scheduled
+    assert commit(mut x, Commit { parent_mapped: .Some(false), buffer: true }) == rejected(22, 3) && x.state is .Configured(.Idle)
+    assert commit(mut x, Commit { parent_mapped: .Some(true), buffer: true }) is .Map && x.state is .Mapped(.Idle)
 }
