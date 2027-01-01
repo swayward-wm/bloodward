@@ -1,9 +1,117 @@
 namespace bloodward.protocols.xdg_popup
 
-@derive(Copy)
-pub struct State {}
-pub fn State.new() -> State { State {} }
+@derive(Copy, Eq)
+pub struct Rect { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
 
-pub fn on_positioner(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.XdgPositioner, move req: bloodward.wl.XdgPositionerRequest) needs { bloodward.wl.Shim } {}
-pub fn on_popup(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.XdgPopup, move req: bloodward.wl.XdgPopupRequest) needs { bloodward.wl.Shim } {}
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+fn zero_size() -> (i32, i32) { (0, 0) }
+
+@derive(Copy)
+struct Positioner {
+    size: (i32, i32) = zero_size()
+    anchor_rect: Rect = Rect { x: 0, y: 0, w: 0, h: 0 }
+    anchor: u32 = 0
+    gravity: u32 = 0
+    adjustment: u32 = 0
+    offset: (i32, i32) = zero_size()
+    reactive: bool = false
+    parent_size: (i32, i32) = zero_size()
+    parent_configure: Option<u32> = .None
+}
+
+@derive(Copy)
+pub struct Popup {
+    pub parent: u64
+    pub dismissed: bool = false
+    pub rect: Rect
+    token: Option<u32> = .None
+}
+
+pub struct State { positions: Map<u64, Positioner> = Map.new<u64, Positioner>() }
+pub fn State.new() -> State { State {} }
+pub fn create(mut s: State, raw: u64) { s.positions.insert(raw, Positioner {}) }
+pub fn parent_of(p: Option<Popup>) -> u64 { if p is .Some(v) { v.parent } else { 0 } }
+pub fn orphan(p: Option<Popup>) -> Option<Popup> {
+    if p is .Some(v) { .Some(Popup { parent: 0, dismissed: true, token: .None, ..v }) } else { .None }
+}
+pub fn reposition(p: Popup, token: u32) -> Popup { Popup { token: .Some(token), ..p } }
+pub fn clear_token(p: Popup) -> Popup { Popup { token: .None, ..p } }
+
+fn direction(edge: u32, vertical: bool) -> i64 {
+    if vertical {
+        if edge == 1 || edge == 5 || edge == 7 { -1 }
+        else if edge == 2 || edge == 6 || edge == 8 { 1 } else { 0 }
+    } else {
+        if edge == 3 || edge == 5 || edge == 6 { -1 }
+        else if edge == 4 || edge == 7 || edge == 8 { 1 } else { 0 }
+    }
+}
+fn axis(p: Positioner, vertical: bool) -> i32 {
+    let r = p.anchor_rect
+    let (a, b, c, d) = if vertical { (r.y, r.h, p.size.1, p.offset.1) } else { (r.x, r.w, p.size.0, p.offset.0) }
+    let (at, span, size, offset) = (a.to_i64(), b.to_i64(), c.to_i64(), d.to_i64())
+    let (anchor, gravity) = (direction(p.anchor, vertical), direction(p.gravity, vertical))
+    let pos = at + offset + (if anchor == 0 { span / 2 } else if anchor > 0 { span } else { 0 })
+        - (if gravity == 0 { size / 2 } else if gravity < 0 { size } else { 0 })
+    std.num.max(-2147483648i64, std.num.min(2147483647i64, pos)).to_i32()
+}
+
+pub fn make(s: State, raw: u64, parent: u64) -> Option<Popup> {
+    let .Some(p) = s.positions.get_cloned(raw) else { return .None }
+    if p.size.0 <= 0 || p.size.1 <= 0 || p.anchor_rect.w <= 0 || p.anchor_rect.h <= 0 { return .None }
+    // ref: sway/sway/desktop/xdg_shell.c:popup_unconstrain
+    // Wait for layout to supply an output box in parent coordinates; parent_size is only a hint.
+    .Some(Popup { parent, rect: Rect { x: axis(p, false), y: axis(p, true), w: p.size.0, h: p.size.1 } })
+}
+pub fn send(p: Popup, role: bloodward.wl.XdgPopup) needs { bloodward.wl.Shim } {
+    if p.token is .Some(token) { role.send_repositioned(token) }
+    role.send_configure(p.rect.x, p.rect.y, p.rect.w, p.rect.h)
+}
+
+fn update(mut p: Positioner, req: bloodward.wl.XdgPositionerRequest) -> bool {
+    match req {
+        .SetSize { width, height } if width > 0 && height > 0 => { p.size = (width, height) }
+        .SetAnchorRect { x, y, width, height } if width >= 0 && height >= 0 => { p.anchor_rect = Rect { x, y, w: width, h: height } }
+        .SetAnchor { anchor } if anchor <= 8 => { p.anchor = anchor }
+        .SetGravity { gravity } if gravity <= 8 => { p.gravity = gravity }
+        .SetConstraintAdjustment { constraint_adjustment } if constraint_adjustment <= 63 => { p.adjustment = constraint_adjustment }
+        .SetOffset { x, y } => { p.offset = (x, y) }
+        .SetReactive => { p.reactive = true }
+        .SetParentSize { parent_width, parent_height } if parent_width > 0 && parent_height > 0 => { p.parent_size = (parent_width, parent_height) }
+        .SetParentConfigure { serial } => { p.parent_configure = .Some(serial) }
+        _ => { return false }
+    }
+    true
+}
+
+pub fn on_positioner(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.XdgPositioner, move req: bloodward.wl.XdgPositionerRequest) needs { bloodward.wl.Shim } {
+    if req is .Destroy {
+        gone(mut s, bloodward.wl.XDG_POSITIONER, me.raw)
+        bloodward.wl.Shim.destroy(me.raw)
+        return
+    }
+    let .Some(p) = s.popups.positions.get_cloned(me.raw) else { return }
+    if update(mut p, req) { s.popups.positions.insert(me.raw, p) }
+    else { bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.XDG_POSITIONER_ERROR_INVALID_INPUT, c"invalid positioner input") }
+}
+pub fn on_popup(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.XdgPopup, move req: bloodward.wl.XdgPopupRequest) needs { bloodward.wl.Shim } {
+    bloodward.protocols.xdg_shell.popup_request(mut s, client, me, req)
+}
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
+    if iface == bloodward.wl.XDG_POSITIONER { let _ = s.popups.positions.remove(raw) }
+    else { bloodward.protocols.xdg_shell.gone(mut s, iface, raw) }
+}
+
+test "xdg positioner places popups without constraining to parent size" {
+    let s = State.new()
+    let p = Positioner {}
+    assert update(mut p, .SetSize { width: 20, height: 10 })
+    assert update(mut p, .SetAnchorRect { x: 80, y: 30, width: 15, height: 10 })
+    assert update(mut p, .SetAnchor { anchor: 8 })
+    assert update(mut p, .SetGravity { gravity: 8 })
+    assert update(mut p, .SetOffset { x: 2, y: 3 })
+    assert update(mut p, .SetParentSize { parent_width: 100, parent_height: 100 })
+    assert update(mut p, .SetConstraintAdjustment { constraint_adjustment: 4 })
+    s.positions.insert(1, p)
+    if make(s, 1, 2) is .Some(popup) { assert popup.rect == Rect { x: 97, y: 43, w: 20, h: 10 } }
+    else { assert false }
+}
