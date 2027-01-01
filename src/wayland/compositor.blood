@@ -13,3 +13,5 @@ pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodw
 /// True while a frame callback is pending; `tick` answers them about 16 ms later.
 pub fn wants_frame(s: bloodward.wayland.State) -> bool { false }
 pub fn tick(mut s: bloodward.wayland.State, ms: u32) needs { bloodward.wl.Shim } {}
+/// True if `surface` currently has a committed non-null buffer.
+pub fn has_buffer(s: bloodward.wayland.State, surface: u64) -> bool { false }

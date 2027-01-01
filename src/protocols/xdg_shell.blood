@@ -13,3 +13,5 @@ pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodw
 
 /// Sends every scheduled configure. Runs once per turn, after the queue is drained.
 pub fn flush_configures(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {}
+/// Called by `compositor.on_surface` on every `wl_surface.commit`.
+pub fn on_commit(mut s: bloodward.wayland.State, client: u64, surface: u64, has_buffer: bool) needs { bloodward.wl.Shim } {}
