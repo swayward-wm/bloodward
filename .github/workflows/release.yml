@@ -1,0 +1,239 @@
+name: Prepare release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Public version, without the leading v
+        required: true
+        type: string
+      publish:
+        description: Draft a GitHub release and publish packages (off = build and verify only)
+        type: boolean
+        default: false
+      publish_prerelease:
+        description: Also publish prerelease packages to APT, Arch, and Copr
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Validate version and publication prerequisites
+        env:
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)[0-9A-Za-z.]*)?$ ]]
+          if [[ "$PUBLISH" == true ]]; then
+            test "$GITHUB_REF" = "refs/tags/v$VERSION"
+            grep -Fx "pub const VERSION: str = \"$VERSION\"" src/command/session.blood
+            grep -F "version = \"$VERSION\";" flake.nix
+            if [[ ! -s LICENSE ]] || grep -q '^PKG_LICENSE=LicenseRef-Unlicensed$' packaging/package.env; then
+              echo '::error::Set the approved license and package metadata before publication.'
+              exit 1
+            fi
+          fi
+
+  build:
+    needs: validate
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 24.04 lacks wl_resource_get_interface (Wayland 1.24).
+          - {target: apt, image: 'ubuntu:26.04'}
+          - {target: arch, image: 'archlinux:latest'}
+          - {target: fedora44, image: 'registry.fedoraproject.org/fedora:44'}
+          - {target: fedora45, image: 'registry.fedoraproject.org/fedora:45'}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v31
+      - name: Build with Blood and the target distro libraries
+        env:
+          TARGET: ${{ matrix.target }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          # Export only the pinned compiler and LLVM; never package a Nix-linked executable.
+          compiler=$(nix build .#blood --no-link --print-out-paths)
+          # shellcheck disable=SC2016
+          llvm=$(nix develop -c bash -c 'printf "%s\n" "$BLOOD_LIBLLVM"' | tail -n 1)
+          test -r "$llvm"
+          docker run --rm -v /nix/store:/nix/store:ro -v "$PWD:/src" -w /src \
+            -e COMPILER="$compiler" -e BLOOD_LIBLLVM="$llvm" -e VERSION -e TARGET \
+            "$IMAGE" bash -euo pipefail -c '
+              case "$TARGET" in
+                apt)
+                  apt-get update
+                  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                    clang lld build-essential git ca-certificates pkg-config \
+                    libwayland-dev libxkbcommon-dev libpango1.0-dev libcairo2-dev \
+                    libglib2.0-dev libfontconfig-dev libseat-dev libdrm-dev libgbm-dev \
+                    libegl-dev libgles-dev libinput-dev libudev-dev libdisplay-info-dev \
+                    libxcursor-dev libxcb-xfixes0-dev libxcb-composite0-dev libxcb-res0-dev ;;
+                arch)
+                  pacman -Syu --needed --noconfirm base-devel clang lld git pkgconf zstd \
+                    wayland libxkbcommon pango cairo glib2 fontconfig seatd libdrm mesa \
+                    libglvnd libinput systemd-libs libdisplay-info libxcursor libxcb ;;
+                fedora*)
+                  dnf -y install clang lld gcc git pkgconf-pkg-config rpm-build tar gzip \
+                    wayland-devel libxkbcommon-devel pango-devel cairo-devel glib2-devel \
+                    fontconfig-devel libseat-devel libdrm-devel mesa-libgbm-devel \
+                    libglvnd-devel libinput-devel systemd-devel libdisplay-info-devel \
+                    libXcursor-devel libxcb-devel ;;
+              esac
+              export PATH="$COMPILER/bin:$PATH"
+              packaging/build-native.sh
+              mkdir -p dist
+              case "$TARGET" in
+                apt) packaging/deb/build-deb.sh "$VERSION" dist ;;
+                arch) packaging/arch/build-pkg.sh "$VERSION" dist ;;
+                fedora*)
+                  top=$(mktemp -d)
+                  packaging/stage.sh "$top/payload" build/bloodward
+                  mkdir -p "$top/SOURCES"
+                  tar -C "$top/payload" -czf "$top/SOURCES/bloodward-$TARGET-$(uname -m).tar.gz" usr
+                  packaging/copr/render.sh "$VERSION" > "$top/bloodward.spec"
+                  rpmbuild --define "_topdir $top" -ba "$top/bloodward.spec"
+                  cp "$top"/RPMS/*/*.rpm "$top"/SRPMS/*.src.rpm dist/ ;;
+              esac
+            '
+      - name: Install and smoke-test packages without Nix
+        env:
+          TARGET: ${{ matrix.target }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" -e TARGET -e WLR_BACKENDS=headless \
+            "$IMAGE" bash -euo pipefail -c '
+              case "$TARGET" in
+                apt) apt-get update; apt-get install -y --no-install-recommends /dist/*.deb ;;
+                arch) pacman -Syu --noconfirm; pacman -U --noconfirm /dist/*.pkg.tar.zst ;;
+                fedora*) dnf -y --setopt=install_weak_deps=False install /dist/*.x86_64.rpm ;;
+              esac
+              test "$(readlink /usr/bin/bloodwardmsg)" = bloodward
+              bloodward --version | grep "^bloodward version "
+              bloodwardmsg --version | grep "^bloodwardmsg version "
+              bloodward-session --version | grep "^bloodward version "
+              test -s /usr/share/wayland-sessions/bloodward.desktop
+              test -s /usr/lib/systemd/user/bloodward.service
+              test -s /usr/lib/systemd/user/bloodward-shutdown.target
+              test -s /usr/share/xdg-desktop-portal/bloodward-portals.conf
+            '
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  draft-release:
+    if: inputs.publish
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum -- * > SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          prerelease: ${{ contains(inputs.version, '-') }}
+          tag_name: v${{ inputs.version }}
+          generate_release_notes: true
+          files: dist/*
+          fail_on_unmatched_files: true
+
+  publish-pages:
+    if: inputs.publish && (!contains(inputs.version, '-') || inputs.publish_prerelease)
+    needs: draft-release
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        channel: [apt, arch]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages-${{ matrix.channel }}
+          path: dist
+      - name: Sign and update shared package repository
+        env:
+          CHANNEL: ${{ matrix.channel }}
+          APT_REPO_TOKEN: ${{ secrets.APT_REPO_TOKEN }}
+          ARCH_REPO_TOKEN: ${{ secrets.ARCH_REPO_TOKEN }}
+          APT_GPG_KEY_ID: ${{ secrets.APT_GPG_KEY_ID }}
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+        run: |
+          if [[ "$CHANNEL" == apt ]]; then export GH_TOKEN="$APT_REPO_TOKEN"; else export GH_TOKEN="$ARCH_REPO_TOKEN"; fi
+          : "${GH_TOKEN:?missing package repository token}"
+          : "${APT_GPG_KEY_ID:?missing signing key ID}"
+          : "${APT_GPG_PRIVATE_KEY:?missing signing key}"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dpkg-dev apt-utils gnupg zstd
+          export GNUPGHOME
+          GNUPGHOME=$(mktemp -d)
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+          printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
+          gh auth setup-git --hostname github.com
+          git clone --branch gh-pages --single-branch "https://github.com/martintrojer/$CHANNEL.git" repo
+          case "$CHANNEL" in
+            apt) packaging/deb/update-apt-repo.sh repo "$APT_GPG_KEY_ID" https://martintrojer.github.io/apt dist/*.deb ;;
+            arch) packaging/arch/update-arch-repo.sh repo "$APT_GPG_KEY_ID" https://martintrojer.github.io/arch dist/*.pkg.tar.zst ;;
+          esac
+          cd repo
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "Release bloodward $VERSION"
+            git push origin gh-pages
+          fi
+
+  publish-copr:
+    if: inputs.publish && (!contains(inputs.version, '-') || inputs.publish_prerelease)
+    needs: draft-release
+    runs-on: ubuntu-24.04
+    container: registry.fedoraproject.org/fedora:44
+    strategy:
+      matrix:
+        fedora: [44, 45]
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages-fedora${{ matrix.fedora }}
+          path: dist
+      - name: Submit the matching SRPM to Copr
+        shell: bash
+        env:
+          FEDORA: ${{ matrix.fedora }}
+          COPR_CONFIG: ${{ secrets.COPR_CONFIG }}
+        run: |
+          : "${COPR_CONFIG:?missing Copr credentials}"
+          dnf -y install copr-cli
+          umask 077
+          conf=$(mktemp)
+          trap 'rm -f "$conf"' EXIT
+          printf '%s\n' "$COPR_CONFIG" > "$conf"
+          copr-cli --config "$conf" build --nowait --chroot "fedora-$FEDORA-x86_64" martintrojer/bloodward dist/*.src.rpm
