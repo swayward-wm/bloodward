@@ -28,6 +28,7 @@ pub struct State {
 pub fn State.new() -> State { State {} }
 
 fn zero_size() -> (i32, i32) { (0, 0) }
+fn unset_limits() -> ((i32, i32), (i32, i32)) { (zero_size(), zero_size()) }
 
 @derive(Copy, Eq)
 enum ConfigureSchedule { Idle, Queued }
@@ -56,8 +57,9 @@ struct Surface {
     parent: u64 = 0 // toplevel role handle, not an xdg_surface handle
     title: Option<str> = .None // a client may also set an empty one
     app_id: Option<str> = .None
-    min_size: (i32, i32) = zero_size()
+    min_size: (i32, i32) = zero_size() // requested limits; applied on wl_surface.commit
     max_size: (i32, i32) = zero_size()
+    size_limits: ((i32, i32), (i32, i32)) = unset_limits()
     pending_geometry: Option<bloodward.protocols.xdg_popup.Rect> = .None
     geometry: Option<bloodward.protocols.xdg_popup.Rect> = .None
     flags: ToplevelFlags = ToplevelFlags {}
@@ -284,7 +286,7 @@ fn reset(mut x: Surface) {
     x.serials.clear()
     x.pending_ack = .None; x.acked = .None
     x.parent = 0; x.title = .None; x.app_id = .None; x.flags = ToplevelFlags {}; x.fullscreen_output = .None; x.size = (0, 0); x.drawn = (0, 0)
-    x.geometry = .None; x.pending_geometry = .None; x.min_size = (0, 0); x.max_size = (0, 0)
+    x.geometry = .None; x.pending_geometry = .None; x.min_size = (0, 0); x.max_size = (0, 0); x.size_limits = unset_limits()
 }
 
 fn detach(mut shell: State, raw: u64, role: u64, parent: u64) needs { bloodward.wl.Shim } {
@@ -374,6 +376,7 @@ priv fn commit(mut x: Surface, event: Commit) -> CommitOutcome {
         .Mapped(_) => .MappedCommit,
         _ => .Unchanged,
     }
+    x.size_limits = (x.min_size, x.max_size)
     if x.pending_geometry is .Some(g) { x.geometry = .Some(g); x.pending_geometry = .None }
     if x.pending_ack is .Some(serial) {
         x.acked = .Some(serial)
@@ -410,6 +413,12 @@ pub fn on_commit(mut s: bloodward.wayland.State, client: u64, surface: u64, buff
         },
         .Unchanged | .Rejected(_) => {},
     }
+}
+
+/// Committed toplevel content limits. Zero means unconstrained on that axis.
+pub fn size_limits(shell: State, view: Option<u64>) -> ((i32, i32), (i32, i32)) {
+    if view is .Some(raw) && shell.surfaces.find({ x => x.raw == raw && x.state is .Mapped(_) && x.popup is .None }) is .Some(x) { x.size_limits }
+    else { unset_limits() }
 }
 
 /// A window is as large as its client says, or else as its buffer.
