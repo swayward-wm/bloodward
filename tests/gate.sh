@@ -94,3 +94,6 @@ code=0; wait "$server" || code=$?; server=
 ! grep -En 'AddressSanitizer|LeakSanitizer' "$BW_LOG" || fail 'sanitizer report'
 [ "$code" = 0 ] && [ ! -e "$tmp/wayland-1" ] || fail "unclean SIGTERM shutdown (exit $code)"
 echo 'SIGTERM: exit 0, socket removed, no ASan/LSan report'
+if command -v Xwayland >/dev/null 2>&1; then
+    ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 python3 tests/xwayland.py "$bw"
+fi

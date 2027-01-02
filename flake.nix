@@ -75,7 +75,7 @@
         udev
         seatd
         libdisplay-info
-        libxcb
+        libxcb # Provides libxcb and libxcb-xfixes on the runtime rpath.
         xcbutilwm
         xcbutilerrors
         xcbutilrenderutil

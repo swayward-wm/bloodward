@@ -4,6 +4,9 @@ namespace bloodward.wl
 pub extern service Shim {
     fn open(queue: u64) -> i32 = "bw_open"
     fn socket() -> i32 = "bw_socket"
+    fn xwayland_client(fd: i32) -> u64 = "bw_xwayland_client"
+    fn xwayland_drop() = "bw_xwayland_drop"
+    fn resource_id(h: u64) -> u32 = "bw_resource_id"
     fn dispatch() -> i32 = "bw_dispatch"
     fn flush() = "bw_flush"
     fn serial() -> u32 = "bw_serial"

@@ -13,8 +13,8 @@ const SLOT_URGENCY: u64 = 2
 const SLOT_FLIP_RETRY: u64 = 3
 const SLOT_KEY_REPEAT: u64 = 4
 const SLOT_IDLE: u64 = 5
+const SLOT_XWAYLAND: u64 = 6
 const FRAME_NS: u64 = 16_000_000
-const SA_NOCLDWAIT: i32 = 2
 
 /// Handles queued events, and whatever handling and flushing them queues, until none are
 /// left. The poller must never wait with events queued: a flush that hits a dead socket
@@ -166,7 +166,7 @@ priv fn open_input(b: backend.drm.OutputBackend) -> backend.input.Input needs { 
 }
 priv fn close_input(move i: backend.input.Input) needs { ffi.Udev, ffi.Libinput, wayland.xkb.Xkb, backend.input.XkbState } { i.close() }
 
-priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayland.State, mut ipc_server: ipc.Server, mut session: command.Session, mut backend: backend.drm.OutputBackend, mut input: backend.input.Input) needs { backend.input.Deliver, backend.input.Knobs, ffi.Libinput, wayland.Peer, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, ffi.Libseat, ffi.Libdrm, ffi.Egl, ffi.EglExt, ffi.Gbm, ffi.Gles2, ffi.Cairo, ffi.PangoCairo, ffi.Xcursor, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } fails { std.sys.IoError, backend.drm.DrmError, tree.TreeError } {
+priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayland.State, mut ipc_server: ipc.Server, mut session: command.Session, mut backend: backend.drm.OutputBackend, mut input: backend.input.Input) needs { wl.Shim, std.os.Libc, std.sys.Unix, std.sys.Fs, std.sys.Env, std.sys.ProcSys, std.sys.Stdio, std.sys.Threads, xwayland.Platform, ffi.Xcb, backend.input.Deliver, backend.input.Knobs, ffi.Libinput, wayland.Peer, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, ffi.Libseat, ffi.Libdrm, ffi.Egl, ffi.EglExt, ffi.Gbm, ffi.Gles2, ffi.Cairo, ffi.PangoCairo, ffi.Xcursor, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } fails { std.sys.IoError, backend.drm.DrmError, tree.TreeError } {
     let poller = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poller)?
     std.sys.Poll.register(mut poller, wayland_fd, .{ raw: FD_WAYLAND }, std.sys.Interest.of(.Readable))?
@@ -187,6 +187,12 @@ priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayl
     defer tree.Barrier.close(move barrier, mut session.tree)
     // The devices that were there from the start. The fd does not tell of them.
     if backend is .Drm(d) { input.dispatch(mut s, mut session, barrier, d.seat, std.sys.Clock.now()) }
+    let children = xwayland.watch_children(mut poller) catch { _ => fail std.sys.IoError { kind: .Other { code: 0 }, path: "SIGCHLD signalfd" } }
+    defer std.os.close_quiet(move children)
+    let xwl = xwayland.Server.open(session.settings.xwayland, mut poller)
+    defer xwl.close()
+    xwl.turn(mut s.xwl_shell, ready, std.sys.Clock.now(), mut poller)
+    session.start_config()
     let more = ipc_server.turn(mut session, mut poller, FD_IPC, ready)?
     while session.running {
         sync_backend(mut backend, mut s, mut session)?
@@ -205,6 +211,7 @@ priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayl
         timers.set(SLOT_FLIP_RETRY, match backend { .Drm(d) => d.retry_deadline(), .Headless => .None })
         timers.set(SLOT_KEY_REPEAT, input.router.deadline())
         timers.set(SLOT_IDLE, protocols.idle.deadline(s.idle))
+        timers.set(SLOT_XWAYLAND, xwl.deadline())
         let wants_frame = match backend { .Drm(d) => d.wants_frame(s), .Headless => wayland.compositor.wants_frame(s) }
         if timers.due_of(SLOT_FRAME) is .None && wants_frame {
             timers.set(SLOT_FRAME, .Some(std.sys.Clock.now() + FRAME_NS))
@@ -217,6 +224,9 @@ priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayl
         if ready.any({ e => e.token.raw == FD_INPUT }) { protocols.idle.activity(mut s.idle) }
         // The next turn's `settle` tells whoever waited.
         let _ = timers.take_fired(SLOT_IDLE)
+        let _ = timers.take_fired(SLOT_XWAYLAND)
+        xwl.reap_children(children.borrow(), ready)
+        xwl.turn(mut s.xwl_shell, ready, std.sys.Clock.now(), mut poller)
         if timers.take_fired(SLOT_KEY_REPEAT) { input.router.repeat_due(s, mut session, std.sys.Clock.now()) }
         if ready.any({ e => e.token.raw == FD_WAYLAND }) { let _ = wl.Shim.dispatch() }
         if timers.take_fired(SLOT_FRAME) {
@@ -229,19 +239,7 @@ priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayl
     }
 }
 
-/// Has the kernel reap `exec` children the moment they exit, so they never wake the loop.
-/// Sway ignores SIGCHLD for this, but children inherit that; `exec` clears this flag.
-/// Undone on the way out: LeakSanitizer waits for a child of its own at exit.
-/// ref: sway/main.c:init_signals
-priv fn auto_reap(on: bool) needs { std.sys.ProcSys, std.sys.Stdio } {
-    let act = std.os.LinuxSigaction { handler: std.os.SIG_DFL, mask: [0; 16], flags: if on { SA_NOCLDWAIT } else { 0 }, pad: 0, restorer: 0 }
-    let old = act
-    try { let _ = std.sys.ProcSys.linux_sigaction(std.os.SIGCHLD, .Some(act), mut old)? } catch {
-        e => std.sys.Stdio.eprintln("bloodward: cannot set SIGCHLD: $e"),
-    }
-}
-
-priv fn boot(listen: bool, config: Option<str>, request: backend.drm.BackendRequest) -> u8 needs { wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.ProcSys, ffi.Libseat, ffi.Libinput, backend.input.Knobs, backend.input.XkbState, ffi.Libdrm, ffi.Egl, ffi.EglExt, ffi.Gles2, ffi.Cairo, ffi.PangoCairo, ffi.Xcursor, ffi.Gbm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } fails { std.sys.IoError, std.Malformed, tree.TreeError, backend.drm.DrmError, backend.input.InputError } {
+priv fn boot(listen: bool, config: Option<str>, request: backend.drm.BackendRequest) -> u8 needs { std.sys.Threads, xwayland.Platform, ffi.Xcb, wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.ProcSys, ffi.Libseat, ffi.Libinput, backend.input.Knobs, backend.input.XkbState, ffi.Libdrm, ffi.Egl, ffi.EglExt, ffi.Gles2, ffi.Cairo, ffi.PangoCairo, ffi.Xcursor, ffi.Gbm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } fails { std.sys.IoError, std.Malformed, tree.TreeError, backend.drm.DrmError, backend.input.InputError } {
     // Opened first, so closed last: a signal at any point while the socket exists ends in bw_close.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
@@ -269,8 +267,6 @@ priv fn boot(listen: bool, config: Option<str>, request: backend.drm.BackendRequ
     sync_backend(mut backend, mut s, mut session)?
     session.measure()
     if !listen { return 0 }
-    auto_reap(true)
-    defer auto_reap(false)
     let n = wl.Shim.socket()
     if n < 0 { std.sys.Stdio.eprintln("bloodward: no free wayland-1..32 in XDG_RUNTIME_DIR"); return 1 }
     std.sys.Stdio.eprintln("bloodward: WAYLAND_DISPLAY=wayland-$n")
@@ -279,13 +275,12 @@ priv fn boot(listen: bool, config: Option<str>, request: backend.drm.BackendRequ
     std.sys.Stdio.eprintln("bloodward: SWAYSOCK=${ipc_server.path}")
     session.display = "wayland-$n"
     session.ipc_path = ipc_server.path.clone()
-    session.start_config()
     run(q, fd, signals, mut s, mut ipc_server, mut session, mut backend, mut input)?
     0
 }
 
 /// Answers the options that print something and quit, or starts the compositor.
-priv fn start(args: command.Args) -> u8 needs { wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.ProcSys, ffi.Libseat, ffi.Libinput, backend.input.Knobs, backend.input.XkbState, ffi.Libdrm, ffi.Egl, ffi.EglExt, ffi.Gles2, ffi.Cairo, ffi.PangoCairo, ffi.Xcursor, ffi.Gbm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } fails { std.sys.IoError, std.Malformed, tree.TreeError, backend.drm.DrmError, backend.input.InputError } {
+priv fn start(args: command.Args) -> u8 needs { std.sys.Threads, xwayland.Platform, ffi.Xcb, wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.ProcSys, ffi.Libseat, ffi.Libinput, backend.input.Knobs, backend.input.XkbState, ffi.Libdrm, ffi.Egl, ffi.EglExt, ffi.Gles2, ffi.Cairo, ffi.PangoCairo, ffi.Xcursor, ffi.Gbm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } fails { std.sys.IoError, std.Malformed, tree.TreeError, backend.drm.DrmError, backend.input.InputError } {
     if args.version { std.sys.Stdio.write_out("bloodward version ${command.VERSION}\n")?; return 0 }
     if args.get_socketpath {
         // ref: sway/main.c:main
@@ -337,7 +332,7 @@ priv fn self_test_layout(count: u64) -> Option<str> fails { tree.TreeError, tree
 }
 
 pub fn main() -> u8 {
-    provide { wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Host, std.sys.ProcSys, ffi.Libseat, ffi.Libinput, backend.input.Knobs, backend.input.XkbState, ffi.Libdrm, ffi.Egl, ffi.EglExt, ffi.Gles2, ffi.Cairo, ffi.PangoCairo, ffi.Xcursor, ffi.Gbm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } {
+    provide { std.sys.Threads.Live, xwayland.Platform, ffi.Xcb, wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Host, std.sys.ProcSys, ffi.Libseat, ffi.Libinput, backend.input.Knobs, backend.input.XkbState, ffi.Libdrm, ffi.Egl, ffi.EglExt, ffi.Gles2, ffi.Cairo, ffi.PangoCairo, ffi.Xcursor, ffi.Gbm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } {
         try { start(cli.parse<command.Args>(std.os.args())?)? } catch {
             cli.Usage { message, code, .. } => {
                 if code != 0 { std.sys.Stdio.eprintln(message); return code }
@@ -428,7 +423,7 @@ test "create_output publishes the configured headless mode and scale" {
 }
 
 test "bootstrap" {
-    provide { wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Host, std.sys.ProcSys, ffi.Libseat, ffi.Libinput, backend.input.Knobs, backend.input.XkbState, ffi.Libdrm, ffi.Egl, ffi.EglExt, ffi.Gles2, ffi.Cairo, ffi.PangoCairo, ffi.Xcursor, ffi.Gbm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } {
+    provide { std.sys.Threads.Live, xwayland.Platform, ffi.Xcb, wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Host, std.sys.ProcSys, ffi.Libseat, ffi.Libinput, backend.input.Knobs, backend.input.XkbState, ffi.Libdrm, ffi.Egl, ffi.EglExt, ffi.Gles2, ffi.Cairo, ffi.PangoCairo, ffi.Xcursor, ffi.Gbm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } {
         assert boot(false, .None, .Headless)? == 0
     }
 }

@@ -139,6 +139,8 @@ priv fn SessionConfig.workspace_config(mut c: SessionConfig, name: str) -> u64 {
 }
 // Bar settings are retained for later bar IPC/process support.
 pub struct SessionConfig {
+    pub xwayland: bloodward.xwayland.Mode = .Lazy
+    xwayland_explicit: bool = false
     pub raw: str = ""
     pub symbols: Vec<(str, str)> = []
     pub modes: Vec<BindingMode> = [BindingMode { name: "default" }]

@@ -267,7 +267,7 @@ XML paths use `$WP` = `$(pkg-config --variable=pkgdatadir wayland-protocols)` (c
 
 ## 3. Phase 4 Native `Xwayland` (`src/xwayland/`, Cap `<= 3,000 LOC`)
 
-Phase 4 native `Xwayland` is a **committed Phase 4 milestone** (unlocking real X11 `class`/`instance`/`role`/`window_id` parity and the 242-file i3 X11 test suite), subject to staying under the **35,000 LOC** total budget. All required C libraries (`libxcb`, `xcbutilwm` [`xcb-icccm` + `xcb-ewmh`], `xcbutilerrors`, `xcbutilrenderutil`, `xwayland`) are already present in `flake.nix`.
+Phase 4 native `Xwayland` is a **committed Phase 4 milestone** (unlocking real X11 `class`/`instance`/`role`/`window_id` parity and the 242-file i3 X11 test suite), subject to staying under the **35,000 LOC** total budget. All required C libraries (`libxcb` including `libxcb-xfixes`, `xcbutilwm` [`xcb-icccm` + `xcb-ewmh`], `xcbutilerrors`, `xcbutilrenderutil`, `xwayland`) are already present in `flake.nix`.
 
 Minimalism benchmark: `owl/src/xwayland.c` implements rootless Xwayland + XWM + DPI scaling in **1,269 LOC**.
 
@@ -278,11 +278,28 @@ Minimalism benchmark: `owl/src/xwayland.c` implements rootless Xwayland + XWM + 
   - `enable` (default): register the X11 listening sockets in `std.sys.Poll` and lazy-spawn `Xwayland` on the first incoming client connection (`POLLIN`).
   - `force`: spawn `Xwayland` eagerly at boot.
   - `disable`: do not bind sockets or export `DISPLAY`.
-- On spawn: create a `socketpair(AF_UNIX, SOCK_STREAM)` for the dedicated Wayland client (`wl_client_create`), a `socketpair` for the XWM `xcb_connect_to_fd`, and a `pipe` for `-displayfd`, then exec `Xwayland :<N> -rootless -wm <wm_fd> -listenfd <unix_fd> -listenfd <abs_fd> -displayfd <disp_fd> -terminate` with `WAYLAND_SOCKET=<wl_fd>`.
+- On spawn: create a `socketpair(AF_UNIX, SOCK_STREAM)` for the dedicated Wayland client (`wl_client_create`), a `socketpair` for the XWM `xcb_connect_to_fd`, and a `pipe` for `-displayfd`, then exec `Xwayland :<N> -rootless -wm <wm_fd> -listenfd <unix_fd> -listenfd <abs_fd> -displayfd <disp_fd> -nolisten tcp` with `WAYLAND_SOCKET=<wl_fd>`. In lazy mode, append `-terminate 10`.
 - Register `disp_fd` in `std.sys.Poll`; once `Xwayland` writes `<N>\n`, initialize the `xcb` connection (`xcb_connect_to_fd`), intern ICCCM/EWMH/Wayland atoms, register `xcb_get_file_descriptor` in `std.sys.Poll`, and set `SubstructureRedirect | SubstructureNotify` on the root window.
 // ref: sway/sway/server.c:800
 // ref: wlroots/xwayland/server.c
 // ref: owl/src/xwayland.c:handle_xcb_event
+
+The launch mode is fixed for the session, matching Sway. The launcher uses glibc
+`pidfd_spawnp` so a child can be stopped by identity. The compositor resets
+`SIGCHLD` to `SIG_DFL` without `SA_NOCLDWAIT` and uses `signalfd` and `waitid` to
+reap detached `exec` children without losing Xwayland’s exit status.
+
+Reclaim only regular locks owned by the compositor’s effective UID with a valid
+PID that returns `ESRCH`. Serialize reclaimers and recheck the lock’s inode
+before unlinking it. Remove a stale pathname socket only after acquiring both
+the replacement lock and the abstract socket; leave busy or unverified slots alone.
+
+After `-displayfd` reports the display, the WM must claim `WM_S0` before Xwayland
+will accept X11 connections. In lazy mode, negotiate XFixes and set the WM’s
+client disconnect mode to `TERMINATE` when XFixes 6 or newer is available, so
+the WM connection does not prevent the idle exit. A normal exit after readiness
+keeps the display reserved for the next client without charging the crash retry
+budget; a pre-readiness exit counts as a startup failure even with status 0.
 
 ### 3.2 The `WL_SURFACE_SERIAL` / `WL_SURFACE_ID` Race Pitfall (CRITICAL)
 

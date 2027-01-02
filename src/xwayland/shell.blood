@@ -1,0 +1,178 @@
+namespace bloodward.xwayland.shell
+
+@derive(Copy, Eq, Hash) pub enum Side { Window, Surface }
+@derive(Copy, Eq, Hash) pub enum PairKey { Serial(u64), Legacy(u32) }
+@derive(Copy) pub struct Link {
+    window: u64 = 0
+    surface: u64 = 0
+    eligible: bool = false
+    buffered: bool = false
+    pub visible: bool = false // p4-xwm maps this pair without waiting for another commit
+}
+pub fn Link.endpoint(l: Link, side: Side) -> u64 { if side == .Window { l.window } else { l.surface } }
+pub fn Link.ready(l: Link, side: Side) -> bool { if side == .Window { l.eligible } else { l.buffered } }
+priv fn Link.update(mut l: Link, side: Side, ready: bool) {
+    if side == .Window { l.eligible = ready } else { l.buffered = ready }
+    l.visible = l.window != 0 && l.surface != 0 && l.ready(.Window) && l.ready(.Surface)
+}
+
+// One row per key, with at most one endpoint on each side. Retaining the row
+// while paired also rejects duplicate offers. Reverse indexes make either
+// endpoint's death (or X11 unmap) delete the entire association in O(1).
+pub struct Pairing {
+    rows: Map<PairKey, Link> = Map.new()
+    reverse: Map<(Side, u64), PairKey> = Map.new()
+}
+pub fn Pairing.lookup(p: Pairing, key: PairKey) -> Link { p.rows.get_cloned(key) ?? Link {} }
+pub fn Pairing.key_of(p: Pairing, side: Side, id: u64) -> Option<PairKey> { p.reverse.get_cloned((side, id)) }
+pub fn Pairing.offer(mut p: Pairing, key: PairKey, side: Side, id: u64, ready: bool) -> bool {
+    if id == 0 || key is .Serial(0) | .Legacy(0) || p.key_of(side, id).is_some() { return false }
+    let row = p.lookup(key)
+    if row.endpoint(side) != 0 { return false }
+    if side == .Window { row.window = id } else { row.surface = id }
+    row.update(side, ready)
+    p.rows.insert(key, row)
+    p.reverse.insert((side, id), key)
+    true
+}
+pub fn Pairing.ready(mut p: Pairing, side: Side, id: u64, value: bool) {
+    if p.key_of(side, id) is .Some(key) { let _ = p.rows.modify(key) { row => row.update(side, value) } }
+}
+pub fn Pairing.drop_endpoint(mut p: Pairing, side: Side, id: u64) {
+    let .Some(key) = p.key_of(side, id) else { return }
+    let .Some(row) = p.rows.remove(key) else { return }
+    let _ = p.reverse.remove((.Window, row.window))
+    let _ = p.reverse.remove((.Surface, row.surface))
+}
+
+@derive(Copy) struct Role { object: u64, serial: u64 = 0, committed: bool = false }
+
+// Owned by the active Xwayland connection. Wayland handles include a resource
+// generation; X11 window lifetimes come from the ordered WM event stream.
+pub struct State {
+    client: u64 = 0
+    modern: bool = false
+    wl_serial: u64 = 0
+    x_serial: u64 = 0
+    drafts: Set<u64> = Set.new()
+    pair: Pairing = Pairing {}
+    objects: Map<u64, u64> = Map.new()
+    roles: Map<u64, Role> = Map.new()
+    windows: Map<u32, bool> = Map.new()
+    legacy: Map<u32, u64> = Map.new()
+    ids: Map<u64, u32> = Map.new()
+    buffers: Set<u64> = Set.new()
+}
+pub fn State.activate(mut s: State, client: u64) { s = State { client } }
+pub fn State.client_gone(mut s: State, client: u64) { if s.client == client { s.activate(0) } }
+pub fn advertise() needs { bloodward.wl.Shim } { let _ = bloodward.wl.Shim.global(bloodward.wl.XWAYLAND_SHELL_V1, 1, 0) }
+pub fn bind(mut s: bloodward.wayland.State, e: bloodward.ffi.Event) needs { bloodward.wl.Shim } {
+    if s.xwl_shell.client != e.client { bloodward.wayland.reject(mut s, e.client, e.target, 0, c"not the Xwayland server"); return }
+    s.xwl_shell.modern = true
+}
+
+pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs { bloodward.wl.Shim } fails { std.Malformed } {
+    if e.client != s.xwl_shell.client { return }
+    if e.iface == bloodward.wl.XWAYLAND_SHELL_V1 {
+        match bloodward.wl.XwaylandShellV1.decode(e.op, a, b)? {
+            .Destroy => bloodward.wl.Shim.destroy(e.target),
+            .GetXwaylandSurface { id, surface } => {
+                let raw = surface.raw
+                if bloodward.wayland.compositor.client_of(s.surfaces, raw) != .Some(e.client) ||
+                    bloodward.wayland.compositor.role_of(s.surfaces, raw).is_some() ||
+                    !bloodward.wayland.compositor.take_role(mut s, raw, .Xwayland) {
+                    bloodward.wayland.reject(mut s, e.client, e.target, bloodward.wl.XWAYLAND_SHELL_V1_ERROR_ROLE, c"surface already has a role")
+                    return
+                }
+                s.xwl_shell.objects.insert(id.raw, raw)
+                s.xwl_shell.roles.insert(raw, Role { object: id.raw })
+            },
+        }
+        return
+    }
+    let req = bloodward.wl.XwaylandSurfaceV1.decode(e.op, a, b)?
+    if req is .Destroy { s.xwl_shell.role_gone(e.target); bloodward.wl.Shim.destroy(e.target); return }
+    let raw = s.xwl_shell.objects.get_cloned(e.target) ?? return
+    let role = s.xwl_shell.roles.get_cloned(raw) ?? return
+    if req is .SetSerial { serial_lo, serial_hi } {
+        let value = serial(serial_lo, serial_hi)
+        if role.serial != 0 {
+            bloodward.wayland.reject(mut s, e.client, e.target, bloodward.wl.XWAYLAND_SURFACE_V1_ERROR_ALREADY_ASSOCIATED, c"surface already has a serial")
+        } else if value <= s.xwl_shell.wl_serial {
+            bloodward.wayland.reject(mut s, e.client, e.target, bloodward.wl.XWAYLAND_SURFACE_V1_ERROR_INVALID_SERIAL, c"serial is zero or not increasing")
+        } else {
+            s.xwl_shell.wl_serial = value
+            let _ = s.xwl_shell.drafts.insert(value)
+            let _ = s.xwl_shell.roles.modify(raw) { it => it.serial = value }
+        }
+    }
+}
+
+pub fn serial(lo: u32, hi: u32) -> u64 { (hi.to_u64() << 32) | lo.to_u64() }
+
+pub fn State.role_gone(mut s: State, object: u64) {
+    let raw = s.objects.remove(object) ?? return
+    let role = s.roles.remove(raw) ?? return
+    let _ = s.drafts.remove(role.serial)
+    // A role may die before its first commit, after the X offer has arrived.
+    // Cancel either pending half, but leave an already-established pair alone.
+    let row = s.pair.lookup(.Serial(role.serial))
+    if row.endpoint(.Surface) == 0 { s.pair.drop_endpoint(.Window, row.endpoint(.Window)) }
+    else if row.endpoint(.Window) == 0 { s.pair.drop_endpoint(.Surface, raw) }
+}
+pub fn State.surface_created(mut s: State, client: u64, raw: u64) needs { bloodward.wl.Shim } {
+    if client != s.client || s.modern { return }
+    let id = bloodward.wl.Shim.resource_id(raw)
+    if id == 0 { return }
+    s.legacy.insert(id, raw); s.ids.insert(raw, id)
+    let key = PairKey.Legacy(id)
+    if s.pair.lookup(key).endpoint(.Window) != 0 { let _ = s.pair.offer(key, .Surface, raw, false) }
+}
+pub fn State.surface_gone(mut s: State, raw: u64) {
+    if s.roles.get_cloned(raw) is .Some(role) { s.role_gone(role.object) }
+    if s.ids.remove(raw) is .Some(id) { let _ = s.legacy.remove(id) }
+    let _ = s.buffers.remove(raw)
+    s.pair.drop_endpoint(.Surface, raw)
+}
+pub fn State.commit(mut s: State, client: u64, raw: u64, buffered: bool) {
+    if client != s.client { return }
+    if buffered { let _ = s.buffers.insert(raw) } else { let _ = s.buffers.remove(raw) }
+    if s.roles.get_cloned(raw) is .Some(r) && r.serial != 0 && !r.committed {
+        let _ = s.drafts.remove(r.serial)
+        let key = PairKey.Serial(r.serial)
+        // The X stream has passed this serial without a surviving window offer.
+        if r.serial > s.x_serial || s.pair.lookup(key).endpoint(.Window) != 0 {
+            let _ = s.pair.offer(key, .Surface, raw, buffered)
+        }
+        let _ = s.roles.modify(raw) { it => it.committed = true }
+    } else { s.pair.ready(.Surface, raw, buffered) }
+}
+
+pub fn State.window_created(mut s: State, window: u32) { if !s.windows.contains(window) { s.windows.insert(window, false) } }
+pub fn State.window_mapped(mut s: State, window: u32) {
+    if (s.windows.modify(window) { mapped => mapped = true }) { s.pair.ready(.Window, window.to_u64(), true) }
+}
+pub fn State.window_gone(mut s: State, window: u32, destroyed: bool) {
+    if destroyed { let _ = s.windows.remove(window) } else { let _ = s.windows.modify(window) { it => it = false } }
+    s.pair.drop_endpoint(.Window, window.to_u64())
+}
+pub fn State.window_offer(mut s: State, window: u32, key: PairKey) {
+    let eligible = s.windows.get_cloned(window) ?? return
+    match key {
+        .Serial(n) => {
+            if n <= s.x_serial { return }
+            s.x_serial = n
+            // This serial was already seen and cancelled on the Wayland side.
+            if n <= s.wl_serial && !s.drafts.contains(n) && s.pair.lookup(key).endpoint(.Surface) == 0 { return }
+            let _ = s.pair.offer(key, .Window, window.to_u64(), eligible)
+        },
+        .Legacy(id) => {
+            if s.modern { return }
+            let raw = s.legacy.get_cloned(id) ?? 0
+            if raw != 0 && s.pair.key_of(.Surface, raw).is_some() { return }
+            if s.pair.offer(key, .Window, window.to_u64(), eligible) && raw != 0 {
+                let _ = s.pair.offer(key, .Surface, raw, s.buffers.contains(raw))
+            }
+        },
+    }
+}

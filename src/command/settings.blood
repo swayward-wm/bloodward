@@ -680,7 +680,11 @@ pub fn SessionConfig.configure_setting(mut c: SessionConfig, name: str, a: [str]
             if x < c.title_border || y < c.title_border || y > 10000 { return failed("Invalid size specified") }
             c.title_padding = (x, y)
         },
-        "xwayland" => if v == "force" || boolean(v) { return failed("Xwayland is unavailable in this build") } else if !valid_boolean(v) { return bad },
+        "xwayland" => {
+            // ref: sway/commands/xwayland.c:cmd_xwayland
+            c.xwayland_explicit = true
+            c.xwayland = if v == "force" { .Force } else if boolean(v, true) { .Lazy } else { .Disabled }
+        },
         _ => c.options.set(name, a) catch { why => return refusal(why) },
     }
     done()

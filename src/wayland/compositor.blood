@@ -5,7 +5,7 @@ namespace bloodward.wayland.compositor
 @derive(Copy) struct RegionOp { combine: Combine, area: bloodward.tree.Rect }
 
 /// A surface takes one role for life. xdg-shell keeps its own record, which `take_role` reads.
-@derive(Copy, Eq, Show) pub enum Role { Subsurface, Cursor, DragIcon, LayerShell, SessionLock }
+@derive(Copy, Eq, Show) pub enum Role { Subsurface, Cursor, DragIcon, LayerShell, SessionLock, Xwayland }
 
 /// The scale and transform that suit the outputs showing a surface.
 @derive(Copy, Eq) pub struct Preferred { pub scale: i32, pub transform: i32 }
@@ -61,7 +61,7 @@ pub fn advertise() needs { bloodward.wl.Shim } { let _ = bloodward.wl.Shim.globa
 
 pub fn on_compositor(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlCompositor, move req: bloodward.wl.WlCompositorRequest) needs { bloodward.wl.Shim } {
     match req {
-        .CreateSurface { id } => s.surfaces.objects.insert(id.raw, Surface { client }),
+        .CreateSurface { id } => { s.surfaces.objects.insert(id.raw, Surface { client }); s.xwl_shell.surface_created(client, id.raw) },
         .CreateRegion { id } => s.surfaces.regions.insert(id.raw, []),
         .Release => bloodward.wl.Shim.destroy(me.raw),
     }
@@ -147,6 +147,7 @@ priv fn commit(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlS
     bloodward.protocols.session_lock.on_commit(mut s, client, me.raw, size)
     bloodward.protocols.pointer_constraints.on_commit(mut s.pointer_constraints, me.raw)
     bloodward.protocols.xdg_shell.on_commit(mut s, client, me.raw, size)
+    s.xwl_shell.commit(client, me.raw, size.is_some())
 }
 
 /// Whether the buffer and the scale in force after this commit divide evenly.
@@ -409,6 +410,7 @@ pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodw
         }
         release_use(mut s, obj.buffer)
     }
+    s.xwl_shell.surface_gone(raw)
     bloodward.protocols.layer_shell.surface_gone(mut s, raw)
     bloodward.protocols.session_lock.surface_gone(mut s, raw)
     bloodward.protocols.idle.surface_gone(mut s.idle, raw)

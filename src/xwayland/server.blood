@@ -1,0 +1,615 @@
+namespace bloodward.xwayland
+
+@derive(Copy, Eq)
+pub enum Mode { Disabled, Lazy, Force }
+
+// These tokens are disjoint from the compositor's low tokens and the IPC SlotMap keys.
+const LISTENER: u64 = 20
+const ABSTRACT: u64 = 21
+const CHILD: u64 = 22
+const HANDSHAKE: u64 = 25
+const EXEC_CHILD: u64 = 26
+const DISPLAY_PIPE: u64 = 23
+const WM: u64 = 24
+const SOCK_DIR: str = "/tmp/.X11-unix"
+const START_TIMEOUT: u64 = 10_000_000_000
+const STABLE: u64 = 5_000_000_000
+const MAX_RETRIES: u32 = 3
+
+@repr(C)
+struct UnixAddress { family: u16, path: [u8; 108] }
+
+pub extern service Platform {
+    fn bind_unix(fd: i32, addr: UnixAddress, len: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn pid() -> i32 = "getpid"
+    fn uid() -> u32 = "geteuid"
+    fn set_env(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 fails { std.os.Errno } = "setenv"
+    fn unset_env(name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unsetenv"
+    fn close_from(mut actions: std.sys.SpawnActions, low: i32) -> i32 = "posix_spawn_file_actions_addclosefrom_np"
+    fn spawn(mut pidfd: i32, path: std.ffi.CStr, actions: std.sys.SpawnActions, attrs: std.sys.SpawnAttrs,
+        @ptr argv: [u64], @ptr envp: [u64]) -> i32 = "pidfd_spawnp"
+    fn signal_child(pidfd: i32, signal: i32, info: Option<std.ffi.Ptr<u8>>, flags: u32) -> i32 fails { std.os.Errno } = "pidfd_send_signal"
+    fn signalfd(fd: i32, mask: std.sys.SigSet, flags: i32) -> i32 fails { std.os.Errno } = "signalfd"
+}
+
+@derive(Show, Copy)
+enum StartError { DisplayUnavailable, UnsafeDirectory, ShortLockWrite, Spawn(i32), WaylandClient, WmSetup }
+
+struct Display {
+    number: u32
+    unix: std.os.Fd
+    abstract: std.os.Fd
+}
+
+struct Starting {
+    client: u64
+    child: std.os.Fd
+    pipe: std.os.Fd
+    wm: std.os.Fd
+    handshake: Option<std.sys.Thread<Option<Wm>>> = .None
+    line: Vec<u8> = []
+    until: u64
+}
+
+struct Ready {
+    child: std.os.Fd
+    wm: Wm
+    since: u64
+    lost: Option<u64> = .None
+    again: bool = false
+}
+
+enum XwlState {
+    Disabled,
+    Lazy(Display),
+    Starting { display: Display, process: Starting },
+    Ready { display: Display, process: Ready },
+    Recovering { display: Display, until: u64 },
+}
+
+pub struct Server {
+    mode: Mode
+    state: XwlState = .Disabled
+    failures: u32 = 0
+    exit: Option<std.sys.Exit> = .None
+}
+
+priv fn close_raw(raw: i32) needs { std.os.Libc } { std.os.close_quiet(std.os.from_raw(raw)) }
+
+priv fn lock_path(number: u32) -> str { "/tmp/.X$number-lock" }
+priv fn socket_path(number: u32) -> str { "$SOCK_DIR/X$number" }
+
+priv fn unlink(path: str) needs { std.os.Libc, std.sys.Stdio } {
+    try { let _ = std.os.Libc.unlink(path)? } catch {
+        e => if e.code != std.os.ENOENT { std.sys.Stdio.eprintln("bloodward: Xwayland unlink $path: $e") },
+    }
+}
+
+// ref: wlroots/xwayland/sockets.c:open_display_sockets. Only reclaim our own
+// stale displays; never follow a link or open a blocking special file in /tmp.
+priv fn reclaim_lock(path: str) -> bool needs { Platform, std.os.Libc, std.sys.ProcSys } fails { std.os.Errno } {
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = std.os.Libc.open(path, flags, 0)?
+    defer close_raw(fd)
+    let st = std.sys.CStat { words: [0; 18] }
+    let _ = std.os.Libc.fstat(fd, mut st)?
+    if std.sys.stat_mode(st) & 0o170000 != 0o100000 || std.sys.stat_uid(st) != Platform.uid() { return false }
+    let _ = std.os.Libc.flock(fd, 2 | 4)? // LOCK_EX | LOCK_NB: serialize concurrent reclaimers
+    let bytes = [0u8; 12]
+    if std.os.Libc.read(fd, mut bytes)? != 11 || bytes[10] != 10 { return false }
+    let pid = 0i64
+    let digits = false
+    for b in bytes[0..10] {
+        if b == 32 && !digits { continue }
+        if b < 48 || b > 57 { return false }
+        digits = true
+        pid = pid * 10 + (b - 48).to_i64()
+    }
+    if pid == 0 || pid > 2147483647 { return false }
+    let dead = try { let _ = std.sys.ProcSys.send_signal(pid.to_i32(), 0)?; false } catch { e => e.code == std.os.ESRCH }
+    if !dead { return false }
+    let current = std.os.Libc.open(path, flags, 0)?
+    defer close_raw(current)
+    let check = std.sys.CStat { words: [0; 18] }
+    let _ = std.os.Libc.fstat(current, mut check)?
+    if std.sys.stat_ino(st) != std.sys.stat_ino(check) || std.sys.stat_dev(st) != std.sys.stat_dev(check) { return false }
+    let _ = std.os.Libc.unlink(path)?
+    true
+}
+
+priv fn reserve(number: u32) -> Display needs { Platform, std.os.Libc, std.sys.Unix, std.sys.ProcSys, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError, StartError } {
+    let path = lock_path(number)
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+    let reclaimed = false
+    let lock = try { std.os.Libc.open(path, flags, 0o444)? } catch { e => {
+        if e.code != std.os.EEXIST || !reclaim_lock(path)? { fail e }
+        reclaimed = true
+        std.os.Libc.open(path, flags, 0o444)?
+    } }
+    defer close_raw(lock)
+    errdefer unlink(path)
+    let pid = "${Platform.pid()}"
+    let spaces = "          "
+    let line = "${spaces[0..10 - pid.len()]}$pid\n"
+    if std.os.Libc.write(lock, std.bytes.of_str(line))? != 11 { fail StartError.ShortLockWrite }
+    let name = socket_path(number)
+    let address = UnixAddress { family: std.os.AF_UNIX.to_u16(), path: [0; 108] }
+    for i in 0..name.len() { address.path[i + 1] = name.byte(i) }
+    let raw = std.os.Libc.socket(std.os.AF_UNIX, std.os.SOCK_STREAM | std.os.SOCK_CLOEXEC, 0)?
+    let abs = std.os.from_raw(raw)
+    errdefer std.os.close_quiet(move abs)
+    let _ = Platform.bind_unix(raw, address, (name.len() + 3).to_u32())?
+    let _ = std.os.Libc.listen(raw, 16)?
+    if reclaimed { unlink(name) } // only after winning the lock AND the abstract socket
+    let unix = std.sys.Unix.listen_with_mode(name, 16, 0o777)?
+    .{ number, unix: move unix, abstract: move abs }
+}
+
+priv fn reserve_display() -> Display needs { Platform, std.os.Libc, std.sys.Unix, std.sys.ProcSys, std.sys.Fs, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError, StartError } {
+    // Verify the shared directory before creating a socket in it. Do not chmod a
+    // directory we didn't create or allow a symlink in its place.
+    if !std.sys.Fs.exists(SOCK_DIR)? {
+        try { std.sys.Fs.create_dir_mode(SOCK_DIR, 0o1755)? } catch { e => if e.kind != .Exists { fail e } }
+    }
+    let dir = std.os.DirFd.open_dir_nofollow(SOCK_DIR)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let stat = std.os.BorrowedFd.fstat(dir.borrow())?
+    let (uid, mode) = (std.sys.stat_uid(stat), std.sys.stat_mode(stat))
+    if (uid != 0 && uid != Platform.uid()) || (mode & 0o022 != 0 && mode & 0o1000 == 0) { fail StartError.UnsafeDirectory }
+    for n in 0..33u32 {
+        let result: Option<Display> = try reserve(n)
+        if move result is .Some(display) { return move display }
+    }
+    fail StartError.DisplayUnavailable
+}
+
+priv fn Display.close(move d: Display) needs { std.os.Libc, std.sys.Stdio } {
+    std.os.close_quiet(move d.unix)
+    std.os.close_quiet(move d.abstract)
+    unlink(socket_path(d.number))
+    unlink(lock_path(d.number))
+}
+
+priv fn close_copies(fds: [i32]) needs { std.os.Libc } { for fd in fds { close_raw(fd) } }
+
+priv fn spawn_ok(code: i32) fails { StartError } { if code != 0 { fail StartError.Spawn(code) } }
+
+priv fn c_vector(items: [str]) -> Vec<u64> needs { std.mem.Arena } fails { std.Malformed } {
+    let out: Vec<u64> = []
+    for item in items { out.push(std.ffi.CStr.from_str(item)?.as_ptr()) }
+    out.push(0)
+    out
+}
+
+priv fn child_environment() -> Vec<u64> needs { std.mem.Arena, std.sys.Env } fails { std.Malformed } {
+    let out: Vec<u64> = [c"WAYLAND_SOCKET=3".as_ptr()]
+    for entry in std.sys.Env.snapshot().entries_bytes() {
+        if entry.key.view_of() == std.bytes.of_str("WAYLAND_SOCKET") { continue }
+        let item = std.bytes.Bytes.new()
+        item.push_bytes(entry.key.view_of())
+        item.push_bytes([61])
+        item.push_bytes(entry.value.view_of())
+        out.push(std.ffi.CStr.from_bytes(item.view_of())?.as_ptr())
+    }
+    out.push(0)
+    out
+}
+
+// ref: wlroots/xwayland/server.c:exec_xwayland. Map exactly five descriptors
+// into the child. First duplicate sources above the destination range, then
+// close everything else in the child, even if an external library omitted CLOEXEC.
+priv fn spawn(display: u32, mode: Mode, fds: [i32]) -> std.os.Fd needs { Platform, std.os.Libc, std.sys.ProcSys, std.sys.Env } fails { std.os.Errno, std.Malformed, StartError } {
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    spawn_ok(std.sys.ProcSys.actions_init(mut actions))?
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    let copies: Vec<i32> = []
+    defer close_copies(copies)
+    spawn_ok(std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", std.os.O_RDONLY, 0))?
+    let target = 3
+    for fd in fds {
+        let copy = std.os.Libc.fcntl(fd, 1030, 8)? // Linux F_DUPFD_CLOEXEC
+        copies.push(copy)
+        spawn_ok(std.sys.ProcSys.actions_dup(mut actions, copy, target))?
+        target += 1
+    }
+    spawn_ok(Platform.close_from(mut actions, 8))?
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    spawn_ok(std.sys.ProcSys.attrs_init(mut attrs))?
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    let mask = std.sys.SigSet { words: [0; 16] }
+    spawn_ok(std.sys.ProcSys.attrs_sigmask(mut attrs, mut mask))?
+    spawn_ok(std.sys.ProcSys.attrs_flags(mut attrs, 8))? // POSIX_SPAWN_SETSIGMASK
+    let fd = -1
+    provide { std.mem.Arena } {
+        let args: Vec<str> = ["Xwayland", ":$display", "-rootless", "-wm", "4", "-listenfd", "5", "-listenfd", "6", "-displayfd", "7", "-nolisten", "tcp"]
+        if mode == .Lazy { args.push("-terminate"); args.push("10") }
+        let argv = c_vector(args)?
+        let env = child_environment()?
+        spawn_ok(Platform.spawn(mut fd, c"Xwayland", actions, attrs, argv, env))?
+    }
+    std.os.from_raw(fd)
+}
+
+priv fn stop(move child: std.os.Fd) needs { Platform, std.os.Libc, std.sys.ProcSys, std.sys.Stdio } {
+    defer std.os.close_quiet(move child)
+    try { let _ = Platform.signal_child(child.borrow().raw_fd(), 9, .None, 0)? } catch {
+        e => if e.code != std.os.ESRCH { std.sys.Stdio.eprintln("bloodward: cannot kill Xwayland: $e"); return },
+    }
+    // Wait before releasing the display. ECHILD means the loop already reaped it.
+    let _ = wait_exit(3, child.borrow().raw_fd().to_u32(), 4) // P_PIDFD, WEXITED
+}
+
+priv fn start(d: Display, mode: Mode, now: u64) -> Starting needs { Platform, std.os.Libc, std.sys.Unix, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, bloodward.wl.Shim } fails { std.os.Errno, std.sys.IoError, std.Malformed, StartError } {
+    let (wayland, wayland_peer) = std.sys.Unix.pair()?
+    errdefer std.os.close_quiet(move wayland)
+    defer std.os.close_quiet(move wayland_peer)
+    let (wm, wm_peer) = std.sys.Unix.pair()?
+    errdefer std.os.close_quiet(move wm)
+    defer std.os.close_quiet(move wm_peer)
+    let fds = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe2(mut fds, std.os.O_CLOEXEC | std.os.O_NONBLOCK)?
+    let pipe = std.os.from_raw(fds.read)
+    errdefer std.os.close_quiet(move pipe)
+    defer close_raw(fds.write)
+    let child = spawn(d.number, mode, [wayland_peer.borrow().raw_fd(), wm_peer.borrow().raw_fd(), d.unix.borrow().raw_fd(), d.abstract.borrow().raw_fd(), fds.write])?
+    errdefer stop(move child)
+    let client = bloodward.wl.Shim.xwayland_client(wayland.borrow().raw_fd())
+    if client == 0 { fail StartError.WaylandClient }
+    let _ = std.os.into_raw(move wayland) // wl_client owns it
+    .{ client, child: move child, pipe: move pipe, wm: move wm, until: now + START_TIMEOUT }
+}
+
+priv fn register(mut poller: std.sys.Poller, fd: std.os.BorrowedFd, token: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register_fd(mut poller, fd, .{ raw: token }, std.sys.Interest.of(.Readable))?
+}
+
+priv fn listen(d: Display, mut poller: std.sys.Poller) needs { std.sys.Poll } fails { std.sys.IoError } {
+    register(mut poller, d.unix.borrow(), LISTENER)?
+    register(mut poller, d.abstract.borrow(), ABSTRACT)?
+}
+
+priv fn unlisten(d: Display, mut poller: std.sys.Poller) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.deregister_fd(mut poller, d.unix.borrow())?
+    std.sys.Poll.deregister_fd(mut poller, d.abstract.borrow())?
+}
+
+priv fn Starting.close(move p: Starting) needs { Platform, bloodward.ffi.Xcb, std.os.Libc, std.sys.ProcSys, std.sys.Stdio } {
+    if move p.handshake is .Some(worker) {
+        // The duplicate refers to the same socket as XCB. Shutdown wakes any
+        // blocking setup I/O even if a descendant kept the peer open.
+        let _ = try std.os.Libc.shutdown(p.wm.borrow().raw_fd(), 2)
+        if std.sys.Thread.join(move worker) is .Some(wm) { bloodward.ffi.Xcb.disconnect(wm.conn) }
+    }
+    stop(move p.child)
+    std.os.close_quiet(move p.pipe)
+    std.os.close_quiet(move p.wm)
+}
+
+priv fn Ready.close(move p: Ready) needs { Platform, bloodward.ffi.Xcb, std.os.Libc, std.sys.ProcSys, std.sys.Stdio } {
+    stop(move p.child)
+    bloodward.ffi.Xcb.disconnect(p.wm.conn)
+}
+
+priv fn Starting.register(p: Starting, mut poller: std.sys.Poller) needs { std.sys.Poll } fails { std.sys.IoError } {
+    register(mut poller, p.child.borrow(), CHILD)?
+    register(mut poller, p.pipe.borrow(), DISPLAY_PIPE)?
+}
+
+priv fn check_request(c: bloodward.ffi.XcbConnection, cookie: bloodward.ffi.XcbCookie) needs { bloodward.ffi.Xcb } fails { StartError } {
+    if bloodward.ffi.Xcb.request_check(c, move cookie) is .Some(error) {
+        bloodward.ffi.Xcb.free(error)
+        fail StartError.WmSetup
+    }
+}
+
+priv fn intern(c: bloodward.ffi.XcbConnection, name: std.ffi.CStr) -> u32 needs { bloodward.ffi.Xcb } fails { StartError } {
+    let request = bloodward.ffi.Xcb.intern_atom(c, 0, name.len().to_u16(), name)
+    let .Some(reply) = bloodward.ffi.Xcb.intern_atom_reply(c, move request, .None) else { fail StartError.WmSetup }
+    bloodward.ffi.Xcb.reply_atom(reply)
+}
+
+@derive(Copy) struct Wm { conn: bloodward.ffi.XcbConnection, root: u32, serial: u32, legacy: u32 }
+
+priv fn Wm.drain(wm: Wm, mut shell_state: shell.State) -> bool needs { bloodward.ffi.Xcb, std.Unsafe } {
+    // XCB may already have queued events while reading the setup replies.
+    // Limit the work in a turn so an event flood cannot starve other clients.
+    for _ in 0..256 {
+        let .Some(event) = bloodward.ffi.Xcb.poll_for_event(wm.conn) else { return false }
+        defer bloodward.ffi.Xcb.free(event)
+        let e = std.ffi.Ptr.from_raw<bloodward.ffi.XcbEvent>(event.raw()).read()
+        match e.response_type & 0x7f {
+            16 => shell_state.window_created(e.second), // CreateNotify
+            17 => shell_state.window_gone(e.second, true), // DestroyNotify
+            18 => shell_state.window_gone(e.second, false), // UnmapNotify
+            19 => shell_state.window_mapped(e.second), // MapNotify; granting MapRequest is p4-xwm
+            21 => if e.words[0] == wm.root { shell_state.window_created(e.second) } else { shell_state.window_gone(e.second, true) },
+            33 if e.detail == 32 && e.second == wm.serial => shell_state.window_offer(e.first, .Serial(shell.serial(e.words[0], e.words[1]))),
+            33 if e.detail == 32 && e.second == wm.legacy => shell_state.window_offer(e.first, .Legacy(e.words[0])),
+            _ => {},
+        }
+    }
+    true
+}
+
+priv fn connect_wm(move fd: std.os.Fd, mode: Mode) -> Wm needs { bloodward.ffi.Xcb } fails { StartError } {
+    let c = bloodward.ffi.Xcb.connect_to_fd(std.os.into_raw(move fd), .None)
+    errdefer bloodward.ffi.Xcb.disconnect(c)
+    if bloodward.ffi.Xcb.connection_error(c) != 0 { fail StartError.WmSetup }
+    let .Some(setup) = bloodward.ffi.Xcb.get_setup(c) else { fail StartError.WmSetup }
+    let root = bloodward.ffi.Xcb.setup_root(setup)
+    if root == 0 { fail StartError.WmSetup }
+    check_request(c, bloodward.ffi.Xcb.change_window_attributes_checked(c, root, 1 << 11, [(1 << 20) | (1 << 19)]))?
+    for atom in [c"WM_PROTOCOLS", c"WM_DELETE_WINDOW", c"UTF8_STRING", c"_NET_WM_NAME"] {
+        let _ = intern(c, atom)?
+    }
+    let (serial, legacy) = (intern(c, c"WL_SURFACE_SERIAL")?, intern(c, c"WL_SURFACE_ID")?)
+    // ref: wlroots/xwayland/xwm.c:xwm_create. In lazy mode the WM must not
+    // count as an active client, or -terminate never fires.
+    if mode == .Lazy && bloodward.ffi.Xcb.xfixes_present(c) != 0 {
+        let cookie = bloodward.ffi.Xcb.xfixes_query_version(c, 6, 0)
+        let .Some(reply) = bloodward.ffi.Xcb.xfixes_query_version_reply(c, move cookie, .None) else { fail StartError.WmSetup }
+        if bloodward.ffi.Xcb.xfixes_reply_major(reply) >= 6 {
+            check_request(c, bloodward.ffi.Xcb.xfixes_set_client_disconnect_mode_checked(c, bloodward.ffi.XCB_XFIXES_CLIENT_DISCONNECT_FLAGS_TERMINATE))?
+        }
+    }
+    // ref: xserver/hw/xwayland/xwayland.c:wm_selection_callback. The displayfd
+    // tells us to connect the WM, but Xwayland only accepts clients after WM_S0.
+    let owner = bloodward.ffi.Xcb.generate_id(c)
+    check_request(c, bloodward.ffi.Xcb.create_window_checked(c, 0, owner, root, 0, 0, 1, 1, 0, 2, 0, 0, []))? // InputOnly
+    check_request(c, bloodward.ffi.Xcb.set_selection_owner_checked(c, owner, intern(c, c"WM_S0")?, 0))?
+    if bloodward.ffi.Xcb.connection_error(c) != 0 { fail StartError.WmSetup }
+    Wm { conn: c, root, serial, legacy }
+}
+
+priv fn handshake_worker(move arg: (std.os.Fd, std.os.Fd, Mode)) -> Option<Wm> needs { bloodward.ffi.Xcb, std.os.Libc } {
+    let (fd, done, mode) = move arg
+    defer std.os.close_quiet(move done) // HUP tells the loop there is no more XCB work to wait for
+    try connect_wm(move fd, mode)
+}
+
+priv fn Starting.begin_wm(mut p: Starting, mode: Mode, mut poller: std.sys.Poller) needs { std.sys.Threads, bloodward.ffi.Xcb, std.os.Libc, std.sys.ProcSys, std.sys.Poll } fails { std.os.Errno, std.sys.IoError } {
+    let pipe = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe2(mut pipe, std.os.O_CLOEXEC | std.os.O_NONBLOCK)?
+    let (rx, tx) = (std.os.from_raw(pipe.read), std.os.from_raw(pipe.write))
+    errdefer std.os.close_quiet(move rx)
+    let raw = try {
+        register(mut poller, rx.borrow(), HANDSHAKE)?
+        std.os.Libc.fcntl(p.wm.borrow().raw_fd(), 1030, 8)?
+    } catch { e => { std.os.close_quiet(move tx); fail e } }
+    let worker = match move std.sys.Thread.spawn((std.os.from_raw(raw), move tx, mode), handshake_worker) {
+        .Ok(worker) => move worker,
+        .Err(err) => { let std.sys.Thread.SpawnError { arg: (fd, done, _), error } = move err; std.os.close_quiet(move fd); std.os.close_quiet(move done); fail error },
+    }
+    if move std.mem.replace(mut p.handshake, .Some(move worker)) is .Some(old) {
+        let _ = try std.os.Libc.shutdown(p.wm.borrow().raw_fd(), 2)
+        if std.sys.Thread.join(move old) is .Some(wm) { bloodward.ffi.Xcb.disconnect(wm.conn) }
+    }
+    std.os.close_quiet(std.mem.replace(mut p.pipe, move rx))
+}
+
+priv fn Starting.finish(move p: Starting, now: u64, mut poller: std.sys.Poller) -> Ready needs { Platform, bloodward.ffi.Xcb, std.os.Libc, std.sys.ProcSys, std.sys.Stdio, std.sys.Poll } fails { StartError, std.sys.IoError } {
+    std.os.close_quiet(move p.pipe)
+    std.os.close_quiet(move p.wm)
+    errdefer stop(move p.child)
+    let .Some(worker) = move p.handshake else { fail StartError.WmSetup }
+    let .Some(wm) = std.sys.Thread.join(move worker) else { fail StartError.WmSetup }
+    errdefer bloodward.ffi.Xcb.disconnect(wm.conn)
+    std.sys.Poll.register(mut poller, bloodward.ffi.Xcb.get_file_descriptor(wm.conn), .{ raw: WM }, std.sys.Interest.of(.Readable))?
+    .{ child: move p.child, wm, since: now }
+}
+
+// Detached config commands and Xwayland share SIGCHLD. Probe the pidfd after
+// peeking each dead PID so a general reap cannot steal Xwayland's exit status.
+pub fn watch_children(mut poller: std.sys.Poller) -> std.os.Fd needs { Platform, std.os.Libc, std.sys.ProcSys, std.sys.Poll } fails { std.os.Errno, std.sys.IoError } {
+    let mask = std.sys.SigSet { words: [0; 16] }
+    mask.words[0] = 1u64 << (std.os.SIGCHLD - 1).to_u64()
+    let old = mask
+    let _ = std.sys.ProcSys.sigmask(0, mut mask, mut old) // SIG_BLOCK
+    // SIG_IGN survives exec and auto-reaps children, losing their wait status.
+    let action = std.os.LinuxSigaction { handler: std.os.SIG_DFL, mask: [0; 16], flags: 0, pad: 0, restorer: 0 }
+    let previous = action
+    let _ = std.sys.ProcSys.linux_sigaction(std.os.SIGCHLD, .Some(action), mut previous)?
+    let fd = std.os.from_raw(Platform.signalfd(-1, mask, std.os.O_CLOEXEC | std.os.O_NONBLOCK)?)
+    errdefer std.os.close_quiet(move fd)
+    register(mut poller, fd.borrow(), EXEC_CHILD)?
+    move fd
+}
+
+priv fn wait_exit(kind: i32, id: u32, flags: i32) -> Option<std.sys.WaitIdInfo> needs { std.sys.ProcSys } {
+    while true {
+        let info = std.sys.WaitSigInfo.zero()
+        let r = try std.sys.ProcSys.waitid(kind, id, mut info, flags)
+        if r.is_ok() { return std.sys.decode_waitid_siginfo(true, info) }
+        if r is .Err(e) && e.code != std.os.EINTR { return .None }
+    }
+    .None
+}
+
+pub fn Server.reap_children(mut s: Server, fd: std.os.BorrowedFd, events: [std.sys.PollEvent]) needs { std.os.Libc, std.sys.ProcSys } {
+    if !has_event(events, CHILD) && !has_event(events, EXEC_CHILD) { return }
+    let buf = [0u8; 128]
+    while (try std.os.Libc.read(fd.raw_fd(), mut buf)).is_ok() {}
+    let child = match s.state {
+        .Starting { process, .. } => process.child.borrow().raw_fd(),
+        .Ready { process, .. } => process.child.borrow().raw_fd(),
+        _ => -1,
+    }
+    // WNOWAIT | WEXITED | WNOHANG: consider only already-exited children.
+    while wait_exit(0, 0, 0x01000005) is .Some(next) {
+        if child >= 0 && wait_exit(3, child.to_u32(), 5) is .Some(own) {
+            s.exit = .Some(own.exit)
+            if own.pid == next.pid { continue }
+        }
+        let _ = wait_exit(1, next.pid.to_u32(), 5)
+    }
+}
+
+priv fn has_event(events: [std.sys.PollEvent], token: u64) -> bool { events.any({ e => e.token.raw == token }) }
+
+@derive(Copy)
+enum Readiness { Pending, Closed, Complete, Invalid }
+
+priv fn Starting.read_ready(mut p: Starting, display: u32) -> Readiness needs { std.os.Libc } {
+    // Xwayland can write the digits and newline separately. Don't close early.
+    let buf = [0u8; 16]
+    try {
+        let n = std.os.Libc.read(p.pipe.borrow().raw_fd(), mut buf)?
+        if n == 0 { return .Closed }
+        if p.line.len() + n.to_u64() > 16 { return .Invalid }
+        for b in buf[0..n.to_u64()] { p.line.push(b) }
+        display_line(p.line, display)
+    } catch {
+        e => if e.code == std.os.EINTR || e.code == std.os.EAGAIN { .Pending } else { .Invalid },
+    }
+}
+
+priv fn display_line(bytes: [u8], display: u32) -> Readiness {
+    for b in bytes {
+        if b == 10 { return if bytes == std.bytes.of_str("$display\n") { .Complete } else { .Invalid } }
+    }
+    .Pending
+}
+
+test "xwayland displayfd requires the whole line for our display" {
+    assert display_line([49, 50], 12) is .Pending
+    assert display_line([49, 50, 10], 12) is .Complete
+    assert display_line([49, 51, 10], 12) is .Invalid
+    assert display_line([49, 50, 10, 10], 12) is .Invalid
+}
+
+pub fn Server.open(mode: Mode, mut poller: std.sys.Poller) -> Server needs { Platform, std.os.Libc, std.sys.Unix, std.sys.ProcSys, std.sys.Fs, std.sys.Stdio, std.sys.Poll } {
+    clear_env()
+    if mode == .Disabled { return Server { mode } }
+    let state = try {
+        let d = reserve_display()?
+        errdefer d.close()
+        provide { std.mem.Arena } {
+            let _ = Platform.set_env(c"DISPLAY", std.ffi.CStr.from_str(":${d.number}")?, 1)?
+        }
+        std.sys.Stdio.eprintln("bloodward: DISPLAY=:${d.number}")
+        if mode == .Lazy { listen(d, mut poller)? }
+        if mode == .Lazy { XwlState.Lazy(move d) } else { XwlState.Recovering { display: move d, until: 0 } }
+    } catch { _ => { std.sys.Stdio.eprintln("bloodward: could not reserve and publish an Xwayland display"); clear_env(); .Disabled } }
+    Server { mode, state: move state }
+}
+
+priv fn clear_env() needs { Platform, std.sys.Stdio } {
+    try { let _ = Platform.unset_env(c"DISPLAY")? } catch { e => std.sys.Stdio.eprintln("bloodward: cannot unset DISPLAY: $e") }
+}
+
+pub fn Server.close(move s: Server) needs { Platform, bloodward.ffi.Xcb, bloodward.wl.Shim, std.os.Libc, std.sys.ProcSys, std.sys.Stdio } {
+    clear_env()
+    bloodward.wl.Shim.xwayland_drop()
+    match move s.state {
+        .Disabled => {},
+        .Lazy(d) | .Recovering { display: d, .. } => d.close(),
+        .Starting { display, process } => { process.close(); display.close() },
+        .Ready { display, process } => { process.close(); display.close() },
+    }
+}
+
+pub fn Server.deadline(s: Server) -> Option<u64> {
+    match s.state { .Starting { process, .. } => .Some(process.until), .Recovering { until, .. } => .Some(until), .Ready { process, .. } => if process.again { .Some(0) } else { process.lost }, _ => .None }
+}
+
+priv fn retry(mut failures: u32, move d: Display, now: u64) -> XwlState needs { Platform, std.os.Libc, std.sys.Stdio } {
+    failures += 1
+    if failures > MAX_RETRIES {
+        std.sys.Stdio.eprintln("bloodward: Xwayland restart limit reached on :${d.number}")
+        d.close()
+        clear_env()
+        return .Disabled
+    }
+    .Recovering { display: move d, until: now + failures.to_u64() * 100_000_000 }
+}
+
+priv fn recover(mut failures: u32, move d: Display, now: u64, exit: Option<std.sys.Exit>) -> XwlState needs { Platform, std.os.Libc, std.sys.Stdio } {
+    if exit is .Some(.Code { code: 0 }) {
+        std.sys.Stdio.eprintln("bloodward: Xwayland exited normally on :${d.number}")
+        return .Recovering { display: move d, until: now + 100_000_000 }
+    }
+    retry(mut failures, move d, now)
+}
+
+priv fn launch(mut failures: u32, mut shell_state: shell.State, move d: Display, mode: Mode, now: u64, mut poller: std.sys.Poller) -> XwlState needs { Platform, bloodward.wl.Shim, bloodward.ffi.Xcb, std.os.Libc, std.sys.Unix, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.sys.Poll } {
+    let started = try {
+        let p = start(d, mode, now)?
+        errdefer { p.close(); bloodward.wl.Shim.xwayland_drop() }
+        p.register(mut poller)?
+        move p
+    } catch { StartError.Spawn(code) => { std.sys.Stdio.eprintln("bloodward: cannot spawn Xwayland (errno $code)"); return retry(mut failures, move d, now) },
+        _ => { std.sys.Stdio.eprintln("bloodward: could not set up Xwayland process"); return retry(mut failures, move d, now) } }
+    shell_state.activate(started.client)
+    .Starting { display: move d, process: move started }
+}
+
+priv fn drop_client(mut shell_state: shell.State) needs { bloodward.wl.Shim } {
+    bloodward.wl.Shim.xwayland_drop()
+    shell_state.activate(0)
+}
+
+pub fn Server.turn(mut s: Server, mut shell_state: shell.State, events: [std.sys.PollEvent], now: u64, mut poller: std.sys.Poller) needs { std.sys.Threads, Platform, bloodward.ffi.Xcb, bloodward.wl.Shim, std.Unsafe, std.os.Libc, std.sys.Unix, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.sys.Poll } {
+    let state = move s.state
+    let exit = std.mem.take(mut s.exit)
+    s.state = match move state {
+        .Disabled => .Disabled,
+        .Lazy(d) => {
+            if !has_event(events, LISTENER) && !has_event(events, ABSTRACT) { .Lazy(move d) }
+            else if (try unlisten(d, mut poller)).is_ok() { launch(mut s.failures, mut shell_state, move d, s.mode, now, mut poller) }
+            else { d.close(); clear_env(); .Disabled }
+        },
+        .Recovering { display, until } => {
+            if now < until { .Recovering { display: move display, until } }
+            else if s.mode == .Force { launch(mut s.failures, mut shell_state, move display, s.mode, now, mut poller) }
+            else if (try listen(display, mut poller)).is_ok() { .Lazy(move display) }
+            else { display.close(); clear_env(); .Disabled }
+        },
+        .Starting { display, process } => {
+            let status: Readiness = if exit.is_some() || now >= process.until { .Invalid }
+                else if process.handshake.is_some() { if has_event(events, HANDSHAKE) { .Complete } else { .Pending } }
+                else if !has_event(events, DISPLAY_PIPE) { .Pending }
+                else { match process.read_ready(display.number) {
+                    .Complete => try { process.begin_wm(s.mode, mut poller)?; .Pending } catch { _ => { std.sys.Stdio.eprintln("bloodward: cannot start Xwayland handshake worker"); .Invalid } },
+                    other => other,
+                } }
+            match status {
+                .Pending => .Starting { display: move display, process: move process },
+                .Closed => {
+                    // Pipe EOF can precede child exit. Wait on the pidfd or deadline.
+                    try { std.sys.Poll.deregister_fd(mut poller, process.pipe.borrow())? } catch { e => std.sys.Stdio.eprintln("bloodward: cannot stop polling Xwayland displayfd: $e") }
+                    .Starting { display: move display, process: move process }
+                },
+                .Invalid => {
+                    std.sys.Stdio.eprintln("bloodward: Xwayland failed to become ready on :${display.number}")
+                    process.close()
+                    drop_client(mut shell_state)
+                    retry(mut s.failures, move display, now)
+                },
+                .Complete => try {
+                    let p = process.finish(now, mut poller)?
+                    p.again = p.wm.drain(mut shell_state)
+                    std.sys.Stdio.eprintln("bloodward: Xwayland ready on :${display.number}")
+                    .Ready { display: move display, process: move p }
+                } catch { _ => { drop_client(mut shell_state); std.sys.Stdio.eprintln("bloodward: Xwayland WM setup failed"); retry(mut s.failures, move display, now) } },
+            }
+        },
+        .Ready { display, process } => {
+            if (has_event(events, WM) || process.again) && process.lost.is_none() {
+                let fd = bloodward.ffi.Xcb.get_file_descriptor(process.wm.conn)
+                process.again = process.wm.drain(mut shell_state)
+                if bloodward.ffi.Xcb.connection_error(process.wm.conn) != 0 {
+                    try { std.sys.Poll.deregister(mut poller, fd)? } catch { e => std.sys.Stdio.eprintln("bloodward: cannot stop polling Xwayland WM: $e") }
+                    process.again = false
+                    // EOF can precede waitid status during a clean shutdown.
+                    process.lost = .Some(now + 1_000_000_000)
+                }
+            }
+            if exit.is_some() || (process.lost ?? std.u64.MAX) <= now {
+                if now - process.since >= STABLE { s.failures = 0 }
+                process.close()
+                drop_client(mut shell_state)
+                recover(mut s.failures, move display, now, exit)
+            } else { .Ready { display: move display, process: move process } }
+        },
+    }
+}

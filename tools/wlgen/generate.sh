@@ -33,5 +33,6 @@ trap 'rm -f "$new"' EXIT
 	../../protocols/wlr-screencopy-unstable-v1.xml \
 	../../protocols/xdg-activation-v1.xml \
 	../../protocols/xdg-decoration-unstable-v1.xml \
-	../../protocols/xdg-output-unstable-v1.xml)
+	../../protocols/xdg-output-unstable-v1.xml \
+	"$(pkg-config --variable=pkgdatadir wayland-protocols)/staging/xwayland-shell/xwayland-shell-v1.xml")
 if [ "${1-}" = --check ]; then cmp "$new" "$out"; else cp "$new" "$out"; fi

@@ -38,6 +38,7 @@ pub struct State {
     pub viewporter: bloodward.protocols.viewporter.State
     pub xdg_decoration: bloodward.protocols.xdg_decoration.State
     pub xdg_output: bloodward.protocols.xdg_output.State
+    pub xwl_shell: bloodward.xwayland.shell.State
 }
 
 pub fn State.new(trace: bool) -> State {
@@ -69,6 +70,7 @@ pub fn State.new(trace: bool) -> State {
         viewporter: bloodward.protocols.viewporter.State.new()
         xdg_decoration: bloodward.protocols.xdg_decoration.State.new()
         xdg_output: bloodward.protocols.xdg_output.State.new()
+        xwl_shell: .{}
     }
 }
 
@@ -115,6 +117,7 @@ pub fn start(mut s: State, outputs: Option<str>) needs { bloodward.wl.Shim, xkb.
     bloodward.protocols.viewporter.advertise(mut s)
     bloodward.protocols.xdg_decoration.advertise(mut s)
     bloodward.protocols.xdg_output.advertise(mut s)
+    bloodward.xwayland.shell.advertise()
 }
 
 /// Posts a protocol error and hangs up. `target` may be any object of `client`; if it is
@@ -133,6 +136,7 @@ pub fn handle(mut s: State, e: bloodward.ffi.Event, batch: bloodward.ffi.Batch) 
     } else if e.kind == bloodward.ffi.EV_CLIENT_GONE {
         let _ = s.dead.remove(e.client)
         seat.client_gone(mut s, e.client)
+        s.xwl_shell.client_gone(e.client)
     } else if s.dead.contains(e.client) {
         if e.kind == bloodward.ffi.EV_REQUEST { bloodward.wl.close_fds(e.iface, e.op, a) }
     } else if e.kind == bloodward.ffi.EV_BIND {
@@ -200,6 +204,7 @@ priv fn bind(mut s: State, e: bloodward.ffi.Event, token: u64) needs { bloodward
         bloodward.wl.WP_VIEWPORTER => bloodward.protocols.viewporter.bind(mut s, e),
         bloodward.wl.ZXDG_DECORATION_MANAGER_V1 => bloodward.protocols.xdg_decoration.bind(mut s, e),
         bloodward.wl.ZXDG_OUTPUT_MANAGER_V1 => bloodward.protocols.xdg_output.bind(mut s, e),
+        bloodward.wl.XWAYLAND_SHELL_V1 => bloodward.xwayland.shell.bind(mut s, e),
         _ => {} // wl_compositor, wl_subcompositor and wl_data_device_manager have no events
     }
 }
@@ -252,6 +257,7 @@ priv fn request(mut s: State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs {
         bloodward.wl.WP_VIEWPORTER | bloodward.wl.WP_VIEWPORT => bloodward.protocols.viewporter.request(mut s, e, a, b)?,
         bloodward.wl.ZXDG_DECORATION_MANAGER_V1 | bloodward.wl.ZXDG_TOPLEVEL_DECORATION_V1 => bloodward.protocols.xdg_decoration.request(mut s, e, a, b)?,
         bloodward.wl.ZXDG_OUTPUT_MANAGER_V1 | bloodward.wl.ZXDG_OUTPUT_V1 => bloodward.protocols.xdg_output.request(mut s, e, a, b)?,
+        bloodward.wl.XWAYLAND_SHELL_V1 | bloodward.wl.XWAYLAND_SURFACE_V1 => bloodward.xwayland.shell.request(mut s, e, a, b)?,
         _ => bloodward.wl.close_fds(e.iface, e.op, a), // never advertised
     }
 }
@@ -295,6 +301,7 @@ priv fn gone(mut s: State, iface: u32, raw: u64) needs { bloodward.wl.Shim, std.
         bloodward.wl.WP_VIEWPORTER | bloodward.wl.WP_VIEWPORT => bloodward.protocols.viewporter.gone(mut s, iface, raw),
         bloodward.wl.ZXDG_DECORATION_MANAGER_V1 | bloodward.wl.ZXDG_TOPLEVEL_DECORATION_V1 => bloodward.protocols.xdg_decoration.gone(mut s, iface, raw),
         bloodward.wl.ZXDG_OUTPUT_MANAGER_V1 | bloodward.wl.ZXDG_OUTPUT_V1 => bloodward.protocols.xdg_output.gone(mut s, iface, raw),
+        bloodward.wl.XWAYLAND_SURFACE_V1 => s.xwl_shell.role_gone(raw),
         _ => {}
     }
 }

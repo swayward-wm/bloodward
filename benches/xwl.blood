@@ -1,0 +1,17 @@
+namespace bloodward.xwayland.shell
+
+pub fn bench_x11_serial_pair(mut b: std.perf.Bencher) -> u64 {
+    let table = Pairing {}
+    for i in 1..65 { let _ = table.offer(.Serial(i), .Window, i, true) }
+    let i = 65u64
+    let sum = 0u64
+    while b.step() {
+        let key = PairKey.Serial(i)
+        let _ = table.offer(key, .Surface, i, true)
+        let _ = table.offer(key, .Window, i, true)
+        sum = sum.wrapping_add(table.lookup(key).endpoint(.Window))
+        table.drop_endpoint(.Surface, i)
+        i += 1
+    }
+    sum
+}

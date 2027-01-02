@@ -99,10 +99,12 @@ pub const ZXDG_DECORATION_MANAGER_V1: u32 = 94
 pub const ZXDG_TOPLEVEL_DECORATION_V1: u32 = 95
 pub const ZXDG_OUTPUT_MANAGER_V1: u32 = 96
 pub const ZXDG_OUTPUT_V1: u32 = 97
+pub const XWAYLAND_SHELL_V1: u32 = 98
+pub const XWAYLAND_SURFACE_V1: u32 = 99
 
 /// Publishes every wl_interface to the shim. Call once, before any global.
 pub fn register() needs { Shim } {
-    let _ = Shim.proto(98)
+    let _ = Shim.proto(100)
     Shim.iface(0, c"wl_display", 1, 2, 2)
     Shim.msg(0, 0, c"sync", c"n", [2])
     Shim.msg(0, 1, c"get_registry", c"n", [1])
@@ -706,6 +708,12 @@ pub fn register() needs { Shim } {
     Shim.msg(97, 3, c"done", c"", [])
     Shim.msg(97, 4, c"name", c"2s", [-1])
     Shim.msg(97, 5, c"description", c"2s", [-1])
+    Shim.iface(98, c"xwayland_shell_v1", 1, 2, 0)
+    Shim.msg(98, 0, c"destroy", c"", [])
+    Shim.msg(98, 1, c"get_xwayland_surface", c"no", [99, 13])
+    Shim.iface(99, c"xwayland_surface_v1", 1, 2, 0)
+    Shim.msg(99, 0, c"set_serial", c"uu", [-1, -1])
+    Shim.msg(99, 1, c"destroy", c"", [])
 }
 
 /// Closes the fds of a request nobody will decode.
@@ -4159,4 +4167,41 @@ pub fn ZxdgOutputV1.send_description(me: ZxdgOutputV1, description: str) needs {
     let b = std.bytes.Bytes.new()
     let args: [u64; 1] = [put_text(mut b, description)]
     let _ = Shim.post(me.raw, 4, args, b.view_of())
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct XwaylandShellV1 { pub raw: u64 }
+pub const XWAYLAND_SHELL_V1_ERROR_ROLE: u32 = 0
+
+@derive(Copy)
+pub enum XwaylandShellV1Request {
+    Destroy
+    GetXwaylandSurface { id: XwaylandSurfaceV1, surface: WlSurface }
+}
+
+pub fn XwaylandShellV1.decode(op: u32, a: [u64], b: [u8]) -> XwaylandShellV1Request fails { std.Malformed } {
+    match op {
+        0 => XwaylandShellV1Request.Destroy,
+        1 => XwaylandShellV1Request.GetXwaylandSurface { id: XwaylandSurfaceV1 { raw: a[0] }, surface: WlSurface { raw: a[1] } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct XwaylandSurfaceV1 { pub raw: u64 }
+pub const XWAYLAND_SURFACE_V1_ERROR_ALREADY_ASSOCIATED: u32 = 0
+pub const XWAYLAND_SURFACE_V1_ERROR_INVALID_SERIAL: u32 = 1
+
+@derive(Copy)
+pub enum XwaylandSurfaceV1Request {
+    SetSerial { serial_lo: u32, serial_hi: u32 }
+    Destroy
+}
+
+pub fn XwaylandSurfaceV1.decode(op: u32, a: [u64], b: [u8]) -> XwaylandSurfaceV1Request fails { std.Malformed } {
+    match op {
+        0 => XwaylandSurfaceV1Request.SetSerial { serial_lo: a[0].to_u32(), serial_hi: a[1].to_u32() },
+        1 => XwaylandSurfaceV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
 }

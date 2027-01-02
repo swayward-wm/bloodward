@@ -398,6 +398,10 @@ pub fn Session.finish_ipc_turn(mut s: Session) needs { bloodward.wayland.xkb.Xkb
 }
 
 priv fn Session.apply_reload(mut s: Session, move settings: SessionConfig) -> CommandResult needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Stdio, bloodward.ffi.Pango } {
+    if settings.xwayland_explicit && settings.xwayland != s.settings.xwayland {
+        std.sys.Stdio.eprintln("bloodward: xwayland can only be enabled/disabled at launch")
+    }
+    settings.xwayland = s.settings.xwayland
     let previous_bars = s.settings.bars.map { bar => bar.id.clone() }
     // ref: sway/config.c:load_config. An active session uses the valid lines.
     s.config_text = std.mem.take(mut settings.raw)
@@ -509,7 +513,7 @@ priv fn Session.taskbar_fullscreen(mut s: Session, k: std.SlotMap.Key<bloodward.
     s.tree.fullscreen_enable(mut s.arranger, .Container(target), false)?
 }
 
-/// Lets go of a child. It outlives us, as under Sway, and the kernel reaps it (`auto_reap` in main).
+/// Lets go of a child. It outlives us, as under Sway, and the event loop reaps it.
 priv fn release(move c: std.sys.IoChild) needs { std.sys.Process } {
     match move std.sys.IoChild.detach(move c) {
         .Ok(_) => (),
@@ -644,11 +648,11 @@ priv fn Session.exec(mut s: Session, name: str, args: [str]) -> CommandResult ne
     let payload = args[if flag { 1 } else { 0 }..args.len()]
     if payload.is_empty() { return invalid("Invalid ${if flag { "--no-startup-id" } else { name }} command (expected at least 1 argument, got 0)") }
     let line = if payload.len() == 1 { unquote(payload[0]) } else { join_words(payload) }
-    // The outer shell only sets the session's variables, so the rest of the environment passes
-    // through untouched. DISPLAY would name some other session's X server.
+    // DISPLAY is exported (or cleared) by the Xwayland lifecycle. Never let
+    // an inherited WAYLAND_SOCKET override this session's WAYLAND_DISPLAY.
     let cmd = std.sys.command("/bin/sh")
     cmd.args = [
-        "-c", r#"unset DISPLAY; export SWAYSOCK="$1" I3SOCK="$1" WAYLAND_DISPLAY="$2"; exec /bin/sh -c "$3""#, "sh"
+        "-c", r#"unset WAYLAND_SOCKET; export SWAYSOCK="$1" I3SOCK="$1" WAYLAND_DISPLAY="$2"; exec /bin/sh -c "$3""#, "sh"
         s.ipc_path.clone(), s.display.clone(), line
     ]
     try {

@@ -1,0 +1,118 @@
+namespace bloodward.verify_tests
+
+// The model uses endpoint slots, not the production hash table. Slots 0–1
+// are windows and 2–3 are generation-tagged surfaces. 0 is the invalid key.
+@derive(Copy, Eq, Hash) priv struct PairState {
+    keys: [u8; 4] = [0; 4]
+    ready: [bool; 4] = [false; 4]
+    mapped: [bool; 2] = [false; 2]
+    accepted: bool = false
+    stale: bool = false
+}
+@derive(Copy) priv enum PairAct { Offer(u64, u8, bool), Ready(u64), Unmap(u64), Destroy(u64), Restart }
+@derive(Copy, Eq) priv enum PairBug { None, KeepPending, IgnoreBuffer }
+priv struct PairModel { bug: PairBug = .None }
+priv fn can_map(s: PairState, w: u64) -> bool {
+    s.keys[w] != 0 && s.ready[w] && [2u64, 3].any({ i => s.keys[i] == s.keys[w] && s.ready[i] })
+}
+impl verify.Named<PairAct> for PairModel {
+    fn action_name(_m: Self, a: PairAct) -> str {
+        match a { .Offer(i, k, r) => "offer_${i}_${k}_$r", .Ready(i) => "ready_$i", .Unmap(i) => "unmap_$i", .Destroy(i) => "destroy_$i", .Restart => "restart" }
+    }
+}
+impl verify.Model<PairState, PairAct> for PairModel {
+    fn init(_m: Self, mut out: Vec<PairState>) { out.push(.{}) }
+    fn actions(_m: Self, s: PairState, mut out: Vec<PairAct>) {
+        out.push(.Restart)
+        for i in 0..4 {
+            out.push(.Destroy(i)); if i < 2 { out.push(.Unmap(i)) }
+            if s.keys[i] != 0 { out.push(.Ready(i)) }
+            for k in 0u8..3 { out.push(.Offer(i, k, false)); if k != 0 { out.push(.Offer(i, k, true)) } }
+        }
+    }
+    fn step(m: Self, s: PairState, act: PairAct) -> Option<PairState> {
+        let t = s
+        match act {
+            .Restart => return .Some(.{}),
+            .Offer(i, k, r) => {
+                let other = i ^ 1
+                t.accepted = k != 0 && s.keys[i] == 0 && s.keys[other] != k
+                if t.accepted { t.keys[i] = k; t.ready[i] = r }
+            },
+            .Ready(i) => t.ready[i] = !t.ready[i],
+            .Unmap(i) | .Destroy(i) => {
+                let k = s.keys[i]
+                if k != 0 {
+                    if m.bug == .KeepPending && i < 2 && s.keys[2] != k && s.keys[3] != k { t.stale = true }
+                    else { for j in 0..4 { if s.keys[j] == k { t.keys[j] = 0; t.ready[j] = false } } }
+                }
+            },
+        }
+        for w in 0..2 { t.mapped[w] = can_map(t, w) && !(m.bug == .IgnoreBuffer && act is .Offer(_, _, _)) }
+        .Some(t)
+    }
+    fn check(_m: Self, s: PairState, mut broken: Vec<verify.FailureId>) {
+        if s.stale { broken.push(verify.FailureId.invariant("pair", .Custom("pending_cleanup"))) }
+        if s.mapped[0] != can_map(s, 0) || s.mapped[1] != can_map(s, 1) { broken.push(verify.FailureId.invariant("pair", .Custom("late_buffer"))) }
+        for i in [0u64, 2] {
+            if s.keys[i] != 0 && s.keys[i] == s.keys[i + 1] { broken.push(verify.FailureId.invariant("pair", .Custom("unique"))) }
+        }
+    }
+}
+priv struct PairSut { table: bloodward.xwayland.shell.Pairing, legacy: bool, accepted: bool = false }
+priv fn ep(i: u64) -> (bloodward.xwayland.shell.Side, u64) { (if i < 2 { .Window } else { .Surface }, i + 1) }
+priv fn key(s: PairSut, k: u8) -> bloodward.xwayland.shell.PairKey {
+    if s.legacy { .Legacy(k.to_u32()) } else { .Serial(if k == 0 { 0 } else { 0x100000000 | k.to_u64() }) }
+}
+impl verify.Sut<PairState, PairAct> for PairSut {
+    fn reset(mut s: Self) { s.table = .{}; s.accepted = false }
+    fn apply(mut s: Self, a: PairAct) fails { verify.Refused } {
+        match a {
+            .Restart => { s.table = .{}; s.accepted = false },
+            .Offer(i, k, r) => { let (side, id) = ep(i); let k2 = key(s, k); s.accepted = s.table.offer(k2, side, id, r) },
+            .Ready(i) => {
+                let (side, id) = ep(i)
+                let k = s.table.key_of(side, id) ?? fail verify.Refused {}
+                let row = s.table.lookup(k)
+                s.table.ready(side, id, !row.ready(side))
+            },
+            .Unmap(i) | .Destroy(i) => { let (side, id) = ep(i); s.table.drop_endpoint(side, id) },
+        }
+    }
+    fn observe(s: Self) -> PairState {
+        let out = PairState { accepted: s.accepted }
+        for i in 0..4 {
+            let (side, id) = ep(i)
+            for k in 1u8..3 {
+                let k2 = key(s, k); let row = s.table.lookup(k2)
+                let forward = row.endpoint(side) == id; let reverse = s.table.key_of(side, id) == .Some(k2)
+                out.stale = out.stale || forward != reverse
+                if forward { out.keys[i] = k; out.ready[i] = row.ready(side); if i < 2 { out.mapped[i] = row.visible } }
+            }
+        }
+        out
+    }
+}
+test "xwl_pairing proved" {
+    let sp = verify.spec<PairModel, PairState, PairAct>(PairModel {})
+    let space = prove_graph<PairModel, PairState, PairAct>(sp, "xwl_pairing")
+    let (surface_first, window_first, eligible, ineligible) = (false, false, false, false)
+    for i in 0..space.states_len() {
+        if space.get_cloned(i) is .Some(s) {
+            surface_first = surface_first || (s.keys[0] == 0 && s.keys[2] == 1 && s.ready[2])
+            window_first = window_first || (s.keys[0] == 1 && s.keys[2] == 0)
+            eligible = eligible || s.mapped[0]
+            ineligible = ineligible || (s.keys[0] == 1 && s.keys[2] == 1 && s.ready[2] && !s.ready[0] && !s.mapped[0])
+        }
+    }
+    assert surface_first && window_first && eligible && ineligible
+    let sut = PairSut { table: .{}, legacy: false }; sp.conform(space, mut sut, name: "serial_pairing_sut")
+    let legacy = PairSut { table: .{}, legacy: true }; sp.conform(space, mut legacy, name: "legacy_pairing_sut")
+}
+test "xwl_pairing typed mutants caught" {
+    let v: Vec<verify.BreakVerdict> = []
+    for (bug, label) in [(PairBug.KeepPending, "pending_cleanup"), (PairBug.IgnoreBuffer, "late_buffer")] {
+        v.push(mutant_caught<PairModel, PairState, PairAct>(label, verify.spec<PairModel, PairState, PairAct>(PairModel { bug }), "pair", label))
+    }
+    verify.assert_all_break(v)
+}

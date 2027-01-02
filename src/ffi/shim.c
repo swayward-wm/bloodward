@@ -11,6 +11,8 @@
 #include <libinput.h>
 #include <libseat.h>
 #include <xf86drm.h>
+#include <xcb/xcb.h>
+#include <xcb/xfixes.h>
 
 enum { EV_REQUEST, EV_BIND, EV_SYNC, EV_GONE, EV_CLIENT, EV_CLIENT_GONE,
        EV_SEAT_ENABLE, EV_SEAT_DISABLE, EV_DRM_FLIP };
@@ -25,6 +27,7 @@ extern void bw_on_event(uint64_t q, uint32_t kind, uint32_t iface, uint32_t op,
 
 static struct {
 	struct wl_display *display;
+	struct wl_client *xwayland;
 	struct wl_event_loop *loop;
 	struct wl_listener client_created;
 	struct wl_list globals;
@@ -180,6 +183,7 @@ static void on_sync(struct wl_client *c, struct wl_resource *r, uint32_t id) {
 	else wl_client_post_no_memory(c);
 }
 static void on_client_gone(struct wl_listener *l, void *data) {
+	if (data == bw.xwayland) bw.xwayland = NULL;
 	emit(EV_CLIENT_GONE, NULL, 0, data, NULL, 0, NULL, 0);
 	free(l);
 }
@@ -201,12 +205,17 @@ static void on_client(struct wl_listener *l, void *data) {
 	emit(EV_CLIENT, NULL, 0, c, NULL, 0, NULL, 0);
 }
 
+static bool global_visible(const struct wl_client *client, const struct wl_global *global, void *data) {
+	(void)data;
+	return strcmp(wl_global_get_interface(global)->name, "xwayland_shell_v1") || client == bw.xwayland;
+}
 int32_t bw_open(uint64_t queue) {
 	if (bw.display) return -1;
 	bw.queue = queue;
 	wl_list_init(&bw.globals);
 	bw.display = wl_display_create();
 	if (!bw.display) return -1;
+	wl_display_set_global_filter(bw.display, global_visible, NULL);
 	bw.loop = wl_display_get_event_loop(bw.display);
 	bw.client_created.notify = on_client;
 	wl_display_add_client_created_listener(bw.display, &bw.client_created);
@@ -222,6 +231,14 @@ int32_t bw_socket(void) {
 	}
 	return -1;
 }
+/* wl_client_create takes ownership of fd on success. */
+uint64_t bw_xwayland_client(int32_t fd) { return (uintptr_t)(bw.xwayland = wl_client_create(bw.display, fd)); }
+void bw_xwayland_drop(void) { if (bw.xwayland) wl_client_destroy(bw.xwayland); }
+uint32_t bw_resource_id(uint64_t h) { struct wl_resource *r = res_get(h); return r ? wl_resource_get_id(r) : 0; }
+uint32_t bw_xcb_root(const xcb_setup_t *setup) { xcb_screen_iterator_t s = xcb_setup_roots_iterator(setup); return s.rem ? s.data->root : 0; }
+uint32_t bw_xcb_atom(xcb_intern_atom_reply_t *reply) { uint32_t atom = reply->atom; free(reply); return atom; }
+uint8_t bw_xcb_xfixes_present(xcb_connection_t *c) { const xcb_query_extension_reply_t *r = xcb_get_extension_data(c, &xcb_xfixes_id); return r && r->present; }
+uint32_t bw_xcb_xfixes_major(xcb_xfixes_query_version_reply_t *r) { uint32_t major = r->major_version; free(r); return major; }
 int32_t bw_dispatch(void) { return wl_event_loop_dispatch(bw.loop, 0); }
 void bw_flush(void) { wl_display_flush_clients(bw.display); }
 uint32_t bw_serial(void) { return wl_display_next_serial(bw.display); }

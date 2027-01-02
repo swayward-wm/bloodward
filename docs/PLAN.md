@@ -11,8 +11,8 @@ gates. It is ready to seed an implementation `mu3` workstream (§3).
 - **Order, file ownership and LOC caps:** this document. Where it disagrees with a spec
   on those three things, this document wins. §1 settles the technical conflicts.
 
-**Totals:** 38 units. Every hand-written line, tests included, is capped at **33,722**,
-leaving **1,278** under the 35,000 ceiling (§4).
+**Totals:** 38 units. Every hand-written line, tests included, is capped at **33,922**,
+leaving **1,078** under the 35,000 ceiling (§4).
 
 ---
 
@@ -395,8 +395,8 @@ passing.
 
 | Unit | Spec | After | Files | Prod | Other |
 |---|---|---|---|---:|---:|
-| `p4-xwl-core` | 03 `p4-xwayland-core` | `p3-gate` | `src/ffi/xcb.blood` (286), extend `src/ffi/shim.c` (14), `src/xwayland/{server,shell}.blood` (600), `package.blood` (6), `tests/verify/xwl_pairing_tests.blood` (100), extend `tests/verify/transaction_tests.blood` (20), `benches/xwl.blood` (30) | 906 | 150 |
-| `p4-xwm` | 03 `p4-xwayland-core` | `p4-xwl-core` | `src/xwayland/xwm.blood` (1,150), extend `src/tree/transaction.blood` with geometry readiness (50) | 1,200 | 0 |
+| `p4-xwl-core` | 03 `p4-xwayland-core` | `p3-gate` | `src/ffi/xcb.blood` (286), extend `src/ffi/shim.c` (14 + 3 from unused Phase 3 shim allowance), `src/xwayland/{server,shell}.blood` (800), `package.blood` (6), `flake.nix`, `tests/xwayland.py`, `tests/verify/xwl_pairing_tests.blood` (100), `benches/xwl.blood` (30) | 1,106 | 130 |
+| `p4-xwm` | 03 `p4-xwayland-core` | `p4-xwl-core` | `src/xwayland/xwm.blood` (1,150), extend `src/tree/transaction.blood` with geometry readiness (50) and `tests/verify/transaction_tests.blood` with Xwayland views once they exist (20) | 1,200 | 20 |
 | `p4-xwl-props` | 03 `p4-xwayland-ipc-clip` | `p4-xwm` | `src/xwayland/{properties,clipboard}.blood` | 800 | 0 |
 | `p4-i3-suite` | 03 §3.3 | `p4-xwl-props` | oracle repo: `contrib/i3-suite-run` (with `--candidate`), `i3/adapters/bloodward/` | 0 | 0 |
 | `p4-gate` | 03 §4 | `p4-i3-suite` | oracle repo: `pins.toml`, committed `bloodward` snapshots; full ladder and launch checklist (§7) | 0 | 0 |
@@ -404,9 +404,12 @@ passing.
 ```sh
 # p4-xwl-core: pairing model, including unmap and destroy on either side, before and after
 # pairing, and a buffered surface paired with a window that is not map-eligible
-blood test -k xwl_pairing && blood test -k transaction
+blood test -k xwl_pairing
 blood bench benches/xwl.blood --samples 50          # bench_x11_serial_pair
+blood build bloodward.main --release -o build/bloodward
+python3 tests/xwayland.py build/bloodward            # headless lifecycle
 # p4-xwm: xeyes and xterm map; X11 focus goes through the seat's focus setter; an override-redirect menu opens in place
+blood test -k transaction                          # extend with Xwayland views in p4-xwm
 # p4-xwl-props: window_properties match Sway; copy and paste both ways
 # p4-i3-suite: rung O3 (§5.2)
 # p4-gate
@@ -461,7 +464,7 @@ Generated code is reported separately. 01 measured **1,484** lines for `wayland.
 |---|---|---:|---:|
 | `package.blood` and build stubs | `p0-build` 40 + later manifest entries 4 + 6 + 4 + 20 + 6 | 80 | 40, stub only |
 | `src/main.blood` | 120 + 100 + 30 + 150 | 400 | 500 |
-| `src/ffi/shim.c` | 352 + 34 + 14 | 400 | 400 |
+| `src/ffi/shim.c` | 352 + 31 + 17 (3 unused Phase 3 lines reassigned) | 400 | 400 |
 | `src/ffi/*.blood` | queue 90 + pango 150 + hardware 866 + xcb 286 | 1,392 | 1,500 |
 | `src/wl/rt.blood` | 80 | 80 | 80 |
 | `src/wayland/` | 130 + 450 + 350 + lock gate 40 + 900 + 1,000 | 2,870 | 4,000 |
@@ -471,9 +474,9 @@ Generated code is reported separately. 01 measured **1,484** lines for `wayland.
 | `src/tree/` | 550 + 800 + 1,900 + 1,250 + 800 + 50 | 5,350 | 5,500 |
 | `src/command/` | 250 + 650 + 1,050 + 1,150 + 1,400 | 4,500 | 4,500 |
 | `src/ipc/` | 850 + 1,050 + 800 | 2,700 | 2,700 |
-| `src/xwayland/` | 600 + 1,150 + 800 | 2,550 | 3,000 |
+| `src/xwayland/` | 800 + 1,150 + 800 | 2,750 | 3,000 |
 | `tools/wlgen/` | 350 | 350 | 350 |
-| **Production total** | | **30,102** | |
+| **Production total** | | **30,302** | |
 
 `src/tree/` is 02's 5,500 minus its 200-line slot map, plus 50 lines for Xwayland
 geometry waits. `src/protocols/` starts from 03's unit caps. Its per-module caps total 4,640;
@@ -488,10 +491,10 @@ integration slack. The other 40 lines of slack pay for the later `package.blood`
 | 1 | 4,930 | 100 | 415 | 500 | 5,945 | 7,277 |
 | 2 | 9,674 | 120 | 345 | 800 | 10,939 | 18,216 |
 | 3 | 11,430 | 250 | 120 | 450 | 12,250 | 30,466 |
-| 4 | 2,906 | 30 | 120 | 200 | 3,256 | 33,722 |
-| **Total** | **30,102** | **620** | **1,000** | **2,000** | **33,722** | |
+| 4 | 3,106 | 30 | 120 | 200 | 3,456 | 33,922 |
+| **Total** | **30,302** | **620** | **1,000** | **2,000** | **33,922** | |
 
-**33,722 ≤ 35,000. Reserve: 1,278.**
+**33,922 ≤ 35,000. Reserve: 1,078.**
 
 - *Harness*: probe client, client runner, gate scripts, benchmarks.
 - *`pkg/verify` suite*: 04's budget, split by where each driver first lands.
@@ -502,7 +505,7 @@ integration slack. The other 40 lines of slack pay for the later `package.blood`
 | Tree graphs: reparent 90, focus 50, scratch 50, outputs 50 | 240 | `p1-tree-model`, `p2-tree-core`, `p2-tree-float`, `p2-tree-arrange` |
 | IPC framer tape | 70 | `p1-ipc` |
 | Lexer/parser tape | 85 | `p1-config` |
-| Transaction barrier: xdg 80, Xwayland 20 | 100 | `p1-layout-txn`, `p4-xwl-core` |
+| Transaction barrier: xdg 80, Xwayland 20 | 100 | `p1-layout-txn`, `p4-xwm` |
 | Simulated loop | 130 | `p2-tree-arrange` |
 | Criteria tape | 65 | `p2-cmd-registry` |
 | Session lock | 120 | `p3-proto-desktop` |
@@ -522,6 +525,9 @@ extra is charged to this ledger, as 02 requires.
 - Over cap: simplify first. If that fails, take lines from the reserve in a commit that
   edits these tables. Record the phase's actual count at each phase gate. By §4.1, Phase 2 ended
   at 15,476 lines of its 18,216, and Phase 3 at 29,547 of its 30,466.
+  Phase 4 takes 200 lines from the reserve for the bounded Xwayland lifecycle and
+  surface pairing in `p4-xwl-core`. The X11 transaction model remains in `p4-xwm`,
+  where X11 views and their geometry waits first exist.
 - **Never delete a test to make room.** Cut scope.
 - If the reserve drops below 500, stop and ask the maintainer what to cut. Candidates, in
   order: `kde-server-decoration`, the X11 clipboard bridge, the legacy (non-atomic) KMS
@@ -722,7 +728,7 @@ Not measured: both DRM rows of the memory table, and the frame time. They need a
 
 | # | Risk | Hits | Mitigation | Trigger to act |
 |---|---|---|---|---|
-| R1 | **LOC ceiling.** The reserve is 3.7%. The caps for `p3-wayland-full`, `p3-seat-ops` and contract tests (3,900 lines) are this plan's estimates, not a spec's | P3, P4 | Record actuals at each phase gate; §4.4 rules | Reserve below 500 |
+| R1 | **LOC ceiling.** The reserve is 3.1%. The caps for `p3-wayland-full`, `p3-seat-ops` and contract tests (3,900 lines) are this plan's estimates, not a spec's | P3, P4 | Record actuals at each phase gate; §4.4 rules | Reserve below 500 |
 | R2 | **`shim.c` headroom.** The prototype is 352 lines. 48 remain for libseat, libinput, page-flip and Xwayland callbacks | `p3-ffi` | Write all Phase 3 and 4 trampolines first, before the bindings. Anything that is not a callback is imported directly by Blood | Over 386 lines after `p3-ffi` |
 | R3 | **Pre-alpha Blood.** A release can change syntax, `std` or the FFI | all | One pin, upgrades in their own commits, C ABI confined to `src/ffi/` and `src/wl/` | An upgrade needs more than mechanical edits |
 | R4 | **Xwayland pairing races.** X11 and Wayland sockets have no mutual ordering. Pinned wlroots itself loses maps when the first buffer arrives before the pairing (oracle `i3/adapters/sway/README.md`) | `p4-xwl-core` | Model first. On pairing, map a surface that already has a buffer if its window is map-eligible. Clear pending entries and associations on X11 unmap, X11 destroy and `wl_surface` destroy (03 §3.2) | Any X11 window that never appears |
