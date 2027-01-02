@@ -1,0 +1,762 @@
+namespace bloodward.backend.drm
+
+@derive(Copy, Eq)
+pub enum BackendRequest { Headless, Drm }
+
+pub fn backend_request(backends: Option<str>, headless_outputs: Option<str>) -> BackendRequest {
+    if backends is .Some(names) {
+        if std.text.split(names, ",").contains("headless") { .Headless } else { .Drm }
+    } else if headless_outputs.is_some() { .Headless } else { .Drm }
+}
+
+test "drm backend selection matches a complete headless token" {
+    assert backend_request(.Some("headless,libinput"), .None) == .Headless
+    assert backend_request(.Some("drm,headless"), .None) == .Headless
+    assert backend_request(.Some("not-headless,libinput"), .Some("2")) == .Drm
+    assert backend_request(.None, .Some("2")) == .Headless
+}
+
+pub enum OutputBackend { Headless, Drm(Drm) }
+
+/// Separate request and completion IDs: a late event after a VT switch must not
+/// complete a new submission on the same CRTC.
+@derive(Copy)
+priv enum Flip { Presented, Pending(u64) }
+@derive(Copy, Eq)
+priv enum Probe { Current, Hotplug, Resume }
+@derive(Copy, Eq)
+pub enum OutputEvent { Enabled, Hotplug }
+
+pub fn invalidate_cover(mut gate: bloodward.wayland.LockGate, out: u64, event: OutputEvent) {
+    match event { .Enabled | .Hotplug => gate.presented_lock_gen.insert(out, .None) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DrmError { Seat, SeatDispatch, Inactive, Udev, NoGpu, Resources, Atomic, AtomicCommit(i32), LostGpu }
+
+priv fn refresh_mhz(m: bloodward.ffi.DrmMode) -> i32 {
+    // ref: wlroots/backend/drm/util.c:calculate_refresh_rate
+    if m.htotal == 0 || m.vtotal == 0 { return 0 }
+    let refresh = (m.clock.to_u64() * 1_000_000 / m.htotal.to_u64() + m.vtotal.to_u64() / 2) / m.vtotal.to_u64()
+    if m.flags & bloodward.ffi.DRM_MODE_FLAG_DBLSCAN != 0 { refresh /= 2 }
+    if m.vscan > 1 { refresh /= m.vscan.to_u64() }
+    std.num.min(refresh, 2147483647).to_i32()
+}
+
+priv fn mode_index(modes: [bloodward.ffi.DrmMode], configured: Option<(i32, i32, i32)>) -> Option<u64> {
+    let best = Option<u64>.None
+    let (best_rank, best_area, best_score) = (0u32, 0u64, std.i64.MIN)
+    for i in 0..modes.len() {
+        let m = modes[i]
+        // ref: wlroots/backend/drm/drm.c:create_drm_connector
+        if m.flags & bloodward.ffi.DRM_MODE_FLAG_INTERLACE != 0 { continue }
+        let hz = refresh_mhz(m)
+        if m.hdisplay == 0 || m.vdisplay == 0 || hz == 0 { continue }
+        // ref: sway/config/output.c:set_mode
+        let requested: Option<i32> = match configured {
+            .Some((w, h, target)) if w == m.hdisplay.to_i32() && h == m.vdisplay.to_i32() => .Some(target),
+            _ => Option<i32>.None,
+        }
+        let area = m.hdisplay.to_u64() * m.vdisplay.to_u64()
+        let rank = if requested.is_some() { 2u32 } else if m.kind & bloodward.ffi.DRM_MODE_TYPE_PREFERRED != 0 { 1u32 } else { 0u32 }
+        let score = if requested is .Some(target) && target > 0 { -(hz.to_i64() - target.to_i64()).abs() } else { hz.to_i64() }
+        if best.is_none() || rank > best_rank || (rank == best_rank && (area > best_area || (area == best_area && score > best_score))) {
+            best_rank = rank; best_area = area; best_score = score
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// Maximum-cardinality matching by augmenting paths, with stable-order ties.
+/// Each left-side mask is in the kernel's CRTC/plane index order, not object-ID order.
+priv fn match_crtcs(masks: [u32], count: u64) -> Vec<Option<u64>> {
+    let owners: Vec<Option<u64>> = []
+    for _ in 0..count { owners.push(.None) }
+    for i in 0..masks.len() {
+        let seen = 0u32
+        let _ = augment(i, masks, mut owners, mut seen)
+    }
+    let assigned: Vec<Option<u64>> = []
+    for _ in masks { assigned.push(.None) }
+    for c in 0..owners.len() { if owners[c] is .Some(i) { assigned[i] = .Some(c) } }
+    assigned
+}
+
+priv fn augment(i: u64, masks: [u32], mut owners: Vec<Option<u64>>, mut seen: u32) -> bool {
+    // Try free CRTCs first, so a flexible newcomer does not move an existing output gratuitously.
+    for c in 0..owners.len() {
+        if (masks[i] & (1u32 << c.to_u32())) == 0 || owners[c].is_some() { continue }
+        owners[c] = .Some(i)
+        return true
+    }
+    for c in 0..owners.len() {
+        let bit = 1u32 << c.to_u32()
+        if (masks[i] & bit) == 0 || (seen & bit) != 0 { continue }
+        let .Some(other) = owners[c] else { continue }
+        seen = seen | bit
+        if augment(other, masks, mut owners, mut seen) { owners[c] = .Some(i); return true }
+    }
+    false
+}
+
+@derive(Copy, Eq)
+priv enum Prop {
+    Crtc, Active, Mode, Fb, Type, Edid, SrcX, SrcY, SrcW, SrcH, X, Y, W, H,
+}
+
+priv fn property_name(name: [u8]) -> Option<Prop> {
+    let end = name.find_index({ c => c == 0 }) ?? name.len()
+    match std.text.from_utf8_lossy(name[0..end]) {
+        "CRTC_ID" => .Some(.Crtc), "ACTIVE" => .Some(.Active), "MODE_ID" => .Some(.Mode),
+        "FB_ID" => .Some(.Fb), "type" => .Some(.Type), "EDID" => .Some(.Edid),
+        "SRC_X" => .Some(.SrcX), "SRC_Y" => .Some(.SrcY), "SRC_W" => .Some(.SrcW), "SRC_H" => .Some(.SrcH),
+        "CRTC_X" => .Some(.X), "CRTC_Y" => .Some(.Y), "CRTC_W" => .Some(.W), "CRTC_H" => .Some(.H),
+        _ => .None,
+    }
+}
+
+@derive(Copy)
+priv struct Property { key: Prop, id: u32, value: u64 }
+priv struct KmsObject { id: u32, props: Vec<Property> }
+
+priv fn read_objects(fd: i32, id: u32, kind: u32) -> Option<KmsObject> needs { bloodward.ffi.Libdrm, std.Unsafe } {
+    let .Some(raw) = bloodward.ffi.Libdrm.properties(fd, id, kind) else { return .None }
+    defer bloodward.ffi.Libdrm.free_properties(raw)
+    let props = raw.read()
+    let mapped: Vec<Property> = []
+    for i in 0..props.count.to_u64() {
+        let .Some(p) = bloodward.ffi.Libdrm.property(fd, props.ids.read_at(i)) else { continue }
+        let info = p.read()
+        bloodward.ffi.Libdrm.free_property(p)
+        if property_name(info.name) is .Some(key) { mapped.push(.{ key, id: info.id, value: props.values.read_at(i) }) }
+    }
+    .Some(.{ id, props: mapped })
+}
+
+priv fn KmsObject.value(o: KmsObject, key: Prop) -> u64 {
+    for p in o.props { if p.key == key { return p.value } }
+    0
+}
+
+priv struct Connector {
+    obj: KmsObject
+    name: str
+    display: bloodward.backend.edid.DisplayInfo
+    modes: Vec<bloodward.ffi.DrmMode>
+    mask: u32
+}
+
+@derive(Copy)
+priv enum PlaneKind { Primary, Cursor, Other }
+priv struct Plane { obj: KmsObject, kind: PlaneKind, mask: u32 }
+priv struct Topology { connectors: Vec<Connector>, crtcs: Vec<KmsObject>, planes: Vec<Plane> }
+
+priv fn display_info(fd: i32, id: u64, c: bloodward.ffi.DrmConnector) -> bloodward.backend.edid.DisplayInfo needs { bloodward.ffi.Libdrm, bloodward.ffi.DisplayInfo, std.Unsafe } {
+    let bytes: Vec<u8> = []
+    if id != 0 && bloodward.ffi.Libdrm.blob(fd, id.to_u32()) is .Some(blob) {
+        defer bloodward.ffi.Libdrm.free_blob(blob)
+        let property = blob.read()
+        // EDID has at most 256 128-byte blocks.
+        if property.length <= 32768 && !property.data.is_null() {
+            for i in 0..property.length.to_u64() { bytes.push(property.data.read_at(i)) }
+        }
+    }
+    bloodward.backend.edid.parse_edid(bytes.view_of(), c.mm_width, c.mm_height, bloodward.backend.edid.drm_subpixel(c.subpixel))
+}
+
+priv fn read_connector(fd: i32, id: u32) -> Option<Connector> needs { bloodward.ffi.Libdrm, bloodward.ffi.DisplayInfo, std.Unsafe } {
+    let .Some(raw) = bloodward.ffi.Libdrm.connector(fd, id) else { return .None }
+    defer bloodward.ffi.Libdrm.free_connector(raw)
+    let c = raw.read()
+    let .Some(obj) = read_objects(fd, id, bloodward.ffi.DRM_MODE_OBJECT_CONNECTOR) else { return .None }
+    let name = match bloodward.ffi.Libdrm.connector_type_name(c.connector_type) { .Some(n) => (try n.to_str()).ok() ?? "Unknown", .None => "Unknown" }
+    let modes: Vec<bloodward.ffi.DrmMode> = []
+    let mask = 0u32
+    if c.connection == bloodward.ffi.DRM_MODE_CONNECTED {
+        for i in 0..std.num.max(c.count_modes, 0).to_u64() { modes.push(c.modes.read_at(i)) }
+        for i in 0..std.num.max(c.count_encoders, 0).to_u64() {
+            let .Some(enc) = bloodward.ffi.Libdrm.encoder(fd, c.encoders.read_at(i)) else { continue }
+            mask = mask | enc.read().possible_crtcs
+            bloodward.ffi.Libdrm.free_encoder(enc)
+        }
+    }
+    let display = display_info(fd, obj.value(.Edid), c)
+    .Some(.{ obj, name: "$name-${c.connector_type_id}", display, modes, mask })
+}
+
+priv fn read_plane(fd: i32, id: u32) -> Plane needs { bloodward.ffi.Libdrm, std.Unsafe } fails { DrmError } {
+    let raw = bloodward.ffi.Libdrm.plane(fd, id) ?? fail DrmError.Resources
+    defer bloodward.ffi.Libdrm.free_plane(raw)
+    let p = raw.read()
+    let obj = read_objects(fd, id, bloodward.ffi.DRM_MODE_OBJECT_PLANE) ?? fail DrmError.Resources
+    let kind: PlaneKind = match obj.value(.Type) {
+        bloodward.ffi.DRM_PLANE_TYPE_PRIMARY => .Primary,
+        2 => .Cursor, // DRM_PLANE_TYPE_CURSOR
+        _ => .Other,
+    }
+    let mask = 0u32
+    for i in 0..p.count_formats.to_u64() {
+        if p.formats.read_at(i) == bloodward.ffi.DRM_FORMAT_XRGB8888 { mask = p.possible_crtcs; break }
+    }
+    .{ obj, kind, mask: if kind is .Primary { mask } else { p.possible_crtcs } }
+}
+
+priv fn read_topology(fd: i32) -> Topology needs { bloodward.ffi.Libdrm, bloodward.ffi.DisplayInfo, std.Unsafe, std.sys.Stdio } fails { DrmError } {
+    let raw = bloodward.ffi.Libdrm.resources(fd) ?? fail DrmError.Resources
+    defer bloodward.ffi.Libdrm.free_resources(raw)
+    let r = raw.read()
+    if r.count_crtcs <= 0 || r.count_crtcs > 32 { fail DrmError.Resources }
+    let crtcs: Vec<KmsObject> = []
+    for i in 0..r.count_crtcs.to_u64() {
+        let c = read_objects(fd, r.crtcs.read_at(i), bloodward.ffi.DRM_MODE_OBJECT_CRTC) ?? fail DrmError.Resources
+        crtcs.push(c)
+    }
+    let connectors: Vec<Connector> = []
+    for i in 0..std.num.max(r.count_connectors, 0).to_u64() {
+        let id = r.connectors.read_at(i)
+        // An MST connector can disappear between GetResources and GetConnector.
+        // ref: wlroots/backend/drm/drm.c:scan_drm_connectors
+        if read_connector(fd, id) is .Some(c) { connectors.push(move c) }
+        else { std.sys.Stdio.eprintln("bloodward: skipping unreadable DRM connector $id") }
+    }
+    let raw = bloodward.ffi.Libdrm.plane_resources(fd) ?? fail DrmError.Resources
+    defer bloodward.ffi.Libdrm.free_plane_resources(raw)
+    let list = raw.read()
+    let planes: Vec<Plane> = []
+    for i in 0..list.count_planes.to_u64() { planes.push(read_plane(fd, list.planes.read_at(i))?) }
+    .{ crtcs, connectors, planes }
+}
+
+priv struct GpuCandidate { node: str, priority: u32 }
+
+priv fn candidate(ctx: bloodward.ffi.UdevContext, entry: bloodward.ffi.UdevEntry, seat: str) -> Option<GpuCandidate> needs { bloodward.ffi.Udev } {
+    let .Some(path) = bloodward.ffi.Udev.entry_name(entry) else { return .None }
+    let .Some(dev) = bloodward.ffi.Udev.device(ctx, path) else { return .None }
+    defer { let _ = bloodward.ffi.Udev.unref_device(dev) }
+    let name = text_of(bloodward.ffi.Udev.sysname(dev)) ?? ""
+    if name.len() < 5 || !name.starts_with("card") { return .None }
+    for i in 4..name.len() { if !std.text.is_ascii_digit(name.byte(i)) { return .None } }
+    if (text_of(bloodward.ffi.Udev.property(dev, c"ID_SEAT")) ?? "seat0") != seat { return .None }
+    let .Some(node) = text_of(bloodward.ffi.Udev.devnode(dev)) else { return .None }
+    let boot: Option<str> = match bloodward.ffi.Udev.parent(dev) { .Some(parent) => text_of(bloodward.ffi.Udev.sysattr(parent, c"boot_vga")), .None => .None }
+    .Some(.{ node, priority: if boot == .Some("1") { 0 } else { 1 } })
+}
+
+priv fn text_of(c: Option<std.ffi.CStr>) -> Option<str> {
+    let .Some(s) = c else { return .None }
+    let .Some(t) = (try s.to_str()).ok() else { return .None }
+    .Some(t.clone())
+}
+
+priv fn find_gpu(ctx: bloodward.ffi.UdevContext, seat: bloodward.backend.seat.Seat) -> (bloodward.backend.seat.Device, str, bloodward.ffi.GbmDevice) needs { bloodward.ffi.Udev, bloodward.ffi.Libseat, std.mem.Arena, std.os.Libc, bloodward.ffi.Libdrm, bloodward.ffi.Gbm } fails { DrmError } {
+    let list = bloodward.ffi.Udev.enumerate(ctx) ?? fail DrmError.Udev
+    defer { let _ = bloodward.ffi.Udev.unref_enumerate(list) }
+    if bloodward.ffi.Udev.match_subsystem(list, c"drm") < 0 || bloodward.ffi.Udev.scan(list) < 0 { fail DrmError.Udev }
+    let cards: Vec<GpuCandidate> = []
+    let entry = bloodward.ffi.Udev.first(list)
+    let name = seat.name()
+    while entry is .Some(e) {
+        if candidate(ctx, e, name) is .Some(card) { cards.push(card) }
+        entry = bloodward.ffi.Udev.next(e)
+    }
+    for priority in 0..2u32 {
+        for card in cards {
+            if card.priority != priority { continue }
+            let .Some(device) = seat.open_device(card.node) else { continue }
+            if negotiate(device.fd) && bloodward.ffi.Gbm.create(device.fd) is .Some(gbm) {
+                return (device, card.node.clone(), gbm)
+            }
+            seat.close_device(move device)
+        }
+    }
+    fail DrmError.NoGpu
+}
+
+priv fn negotiate(fd: i32) -> bool needs { bloodward.ffi.Libdrm } {
+    let dumb = 0u64
+    if bloodward.ffi.Libdrm.get_cap(fd, bloodward.ffi.DRM_CAP_DUMB_BUFFER, mut dumb) != 0 || dumb == 0 { return false }
+    bloodward.ffi.Libdrm.set_client_cap(fd, bloodward.ffi.DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1) == 0 &&
+        bloodward.ffi.Libdrm.set_client_cap(fd, bloodward.ffi.DRM_CLIENT_CAP_ATOMIC, 1) == 0
+}
+
+pub extern service DumbBuffer {
+    fn create(fd: i32, width: u32, height: u32, bpp: u32, flags: u32, mut handle: u32, mut stride: u32, mut size: u64) -> i32 = "drmModeCreateDumbBuffer"
+    fn destroy(fd: i32, handle: u32) -> i32 = "drmModeDestroyDumbBuffer"
+}
+
+@derive(Copy)
+priv struct Black { fb: u32, handle: u32 }
+
+/// GEM dumb buffers are zero initialized before allocation is returned. Until
+/// p3-render supplies scanout frames, no previous VT/client content is reused.
+priv fn black_buffer(fd: i32, m: bloodward.ffi.DrmMode) -> Black needs { DumbBuffer, bloodward.ffi.Libdrm } fails { DrmError } {
+    let (handle, pitch, size, fb) = (0u32, 0u32, 0u64, 0u32)
+    let (w, h) = (m.hdisplay.to_u32(), m.vdisplay.to_u32())
+    if DumbBuffer.create(fd, w, h, 32, 0, mut handle, mut pitch, mut size) != 0 { fail DrmError.Atomic }
+    errdefer { let _ = DumbBuffer.destroy(fd, handle) }
+    if bloodward.ffi.Libdrm.add_fb(fd, w, h, bloodward.ffi.DRM_FORMAT_XRGB8888, [handle, 0, 0, 0], [pitch, 0, 0, 0], [0, 0, 0, 0], mut fb, 0) != 0 { fail DrmError.Atomic }
+    .{ fb, handle }
+}
+
+priv fn release_black(fd: i32, b: Black) needs { DumbBuffer, bloodward.ffi.Libdrm } {
+    let _ = bloodward.ffi.Libdrm.rm_fb(fd, b.fb)
+    let _ = DumbBuffer.destroy(fd, b.handle)
+}
+
+@derive(Copy, Eq)
+priv struct Choice { mode: Option<u64>, enabled: bool, scale: i32 }
+
+priv fn Choice.scan_mode(c: Choice) -> Option<u64> { if c.enabled { c.mode } else { .None } }
+
+priv fn choices(t: Topology, config: bloodward.command.SessionConfig) -> Vec<Choice> {
+    let selected: Vec<Choice> = []
+    for c in t.connectors {
+        let r = bloodward.command.output_rule(config, c.name, c.display.identifier())
+        selected.push(.{ mode: mode_index(c.modes.view_of(), r.mode), enabled: (r.enabled ?? true) && (r.power ?? true), scale: r.advertised_scale(1) })
+    }
+    selected
+}
+
+@derive(Copy)
+priv struct Route { connector: u64, crtc: u64, primary: u64, cursor: Option<u64>, mode: u64 }
+
+@derive(Copy)
+priv enum Capacity { Free, Used }
+@derive(Copy)
+priv struct Arc { to: u64, capacity: Capacity }
+priv struct Flow { edges: Vec<Arc>, links: Vec<Vec<u64>> }
+
+priv fn Flow.link(mut f: Flow, from: u64, to: u64) {
+    let i = f.edges.len()
+    f.links[from].push(i)
+    f.links[to].push(i + 1)
+    f.edges.push(.{ to, capacity: .Free })
+    f.edges.push(.{ to: from, capacity: .Used })
+}
+
+priv fn Flow.augment(mut f: Flow, sink: u64) -> bool {
+    let path: Vec<Option<u64>> = []
+    for _ in f.links { path.push(.None) }
+    let queue: Vec<u64> = [0]
+    let i = 0u64
+    while i < queue.len() && path[sink].is_none() {
+        for edge in f.links[queue[i]] {
+            let a = f.edges[edge]
+            if a.capacity is .Used || a.to == 0 || path[a.to].is_some() { continue }
+            path[a.to] = .Some(edge)
+            queue.push(a.to)
+        }
+        i += 1
+    }
+    if path[sink].is_none() { return false }
+    let node = sink
+    while path[node] is .Some(edge) {
+        f.edges[edge].capacity = .Used
+        f.edges[edge ^ 1].capacity = .Free
+        node = f.edges[edge ^ 1].to
+    }
+    true
+}
+
+/// Unit-capacity paths from each connector through a CRTC and primary plane.
+/// Split CRTC nodes so every path uses a distinct CRTC as well as a distinct
+/// plane. Assigning planes first would wrongly exclude routable configurations.
+priv fn route_primary(connectors: [u32], planes: [u32], count: u64) -> Vec<(u64, u64, u64)> {
+    let crtc_in = 1 + connectors.len()
+    let crtc_out = crtc_in + count
+    let plane_in = crtc_out + count
+    let sink = plane_in + planes.len()
+    let f = Flow { edges: [], links: [] }
+    for _ in 0..sink + 1 { f.links.push([]) }
+    for i in 0..connectors.len() {
+        if connectors[i] == 0 { continue }
+        f.link(0, 1 + i)
+        for c in 0..count {
+            if connectors[i] & (1u32 << c.to_u32()) != 0 { f.link(1 + i, crtc_in + c) }
+        }
+    }
+    for c in 0..count { f.link(crtc_in + c, crtc_out + c) }
+    for i in 0..planes.len() {
+        if planes[i] == 0 { continue }
+        for c in 0..count {
+            if planes[i] & (1u32 << c.to_u32()) != 0 { f.link(crtc_out + c, plane_in + i) }
+        }
+        f.link(plane_in + i, sink)
+    }
+    while f.augment(sink) {}
+    let routes: Vec<(u64, u64, u64)> = []
+    for i in 0..connectors.len() {
+        for edge in f.links[1 + i] {
+            let a = f.edges[edge]
+            if a.to < crtc_in || a.capacity is .Free { continue }
+            let c = a.to - crtc_in
+            for edge in f.links[crtc_out + c] {
+                let p = f.edges[edge]
+                if p.to >= plane_in && p.capacity is .Used { routes.push((i, c, p.to - plane_in)) }
+            }
+        }
+    }
+    routes
+}
+
+priv fn route_outputs(t: Topology, selected: [Choice]) -> Vec<Route> {
+    let connectors: Vec<u32> = []
+    for i in 0..selected.len() { connectors.push(if selected[i].scan_mode().is_some() { t.connectors[i].mask } else { 0 }) }
+    let primary = t.planes.map({ p => if p.kind is .Primary { p.mask } else { 0 } })
+    let main = route_primary(connectors.view_of(), primary.view_of(), t.crtcs.len())
+    let in_use = 0u32
+    for (_, c, _) in main { in_use = in_use | (1u32 << c.to_u32()) }
+    let cursors = match_crtcs(t.planes.map({ p => if p.kind is .Cursor { p.mask & in_use } else { 0 } }), t.crtcs.len())
+    let routes: Vec<Route> = []
+    for (i, c, p) in main {
+        let .Some(mode) = selected[i].scan_mode() else { continue }
+        routes.push(.{ connector: i, crtc: c, primary: p, cursor: cursors.find_index({ a => a == .Some(c) }), mode })
+    }
+    routes
+}
+
+@derive(Copy)
+priv struct Write { object: u32, prop: u32, value: u64 }
+priv fn set(mut edits: Vec<Write>, obj: KmsObject, key: Prop, value: u64) fails { DrmError } {
+    let .Some(i) = obj.props.find_index({ p => p.key == key }) else { fail DrmError.Atomic }
+    let prop = obj.props[i].id
+    let write = Write { object: obj.id, prop, value }
+    match edits.find_index({ e => e.object == obj.id && e.prop == prop }) {
+        .Some(i) => edits[i] = write, .None => edits.push(write),
+    }
+}
+
+/// Reset KMS routes taken over from fbcon/another VT as part of the same transaction.
+/// Reset all overlays and cursor planes as well; a leftover plane can expose old content.
+priv fn detach_old(mut edits: Vec<Write>, t: Topology) fails { DrmError } {
+    for c in t.connectors { if c.obj.value(.Crtc) != 0 { set(mut edits, c.obj, .Crtc, 0)? } }
+    for c in t.crtcs {
+        if c.value(.Mode) == 0 && c.value(.Active) == 0 { continue }
+        set(mut edits, c, .Active, 0)?
+        set(mut edits, c, .Mode, 0)?
+    }
+    for p in t.planes {
+        if p.obj.value(.Crtc) == 0 { continue }
+        set(mut edits, p.obj, .Crtc, 0)?
+        set(mut edits, p.obj, .Fb, 0)?
+    }
+}
+
+priv fn program(mut edits: Vec<Write>, t: Topology, r: Route, mode_blob: u32, fb: u32) fails { DrmError } {
+    let c = t.crtcs[r.crtc]
+    let p = t.planes[r.primary].obj
+    let mode = t.connectors[r.connector].modes[r.mode]
+    let (w, h) = (mode.hdisplay.to_u64(), mode.vdisplay.to_u64())
+    set(mut edits, t.connectors[r.connector].obj, .Crtc, c.id.to_u64())?
+    set(mut edits, c, .Active, 1)?
+    set(mut edits, c, .Mode, mode_blob.to_u64())?
+    set(mut edits, p, .Fb, fb.to_u64())?
+    set(mut edits, p, .Crtc, c.id.to_u64())?
+    for key in [Prop.SrcX, .SrcY, .X, .Y] { set(mut edits, p, key, 0)? }
+    set(mut edits, p, .SrcW, w << 16)?
+    set(mut edits, p, .SrcH, h << 16)?
+    set(mut edits, p, .W, w)?
+    set(mut edits, p, .H, h)?
+}
+
+priv struct Scanout { route: Route, crtc: u32, black: Black, flip: Flip }
+
+priv fn modeset(fd: i32, t: Topology, routes: [Route], cookie: u64) -> Vec<Scanout> needs { DumbBuffer, bloodward.ffi.Libdrm } fails { DrmError } {
+    let edits: Vec<Write> = []
+    detach_old(mut edits, t)?
+    let out: Vec<Scanout> = []
+    errdefer { for i in 0..out.len() { release_black(fd, out[i].black) } }
+    let blobs: Vec<u32> = []
+    defer { for i in 0..blobs.len() { let _ = bloodward.ffi.Libdrm.destroy_blob(fd, blobs[i]) } }
+    // Wait synchronously for any CRTC disable. Async commits below account
+    // for a completion only on CRTCs in routes.
+    let flags = bloodward.ffi.DRM_MODE_ATOMIC_ALLOW_MODESET
+    let nonblock = cookie != 0 && !routes.is_empty() && all_active_routed(t, routes)
+    for r in routes {
+        let blob = 0u32
+        let mode = t.connectors[r.connector].modes[r.mode]
+        if bloodward.ffi.Libdrm.mode_blob(fd, mode, std.ffi.CSize.from_u64(std.mem.size_of<bloodward.ffi.DrmMode>()), mut blob) != 0 { fail DrmError.Atomic }
+        blobs.push(blob)
+        let black = black_buffer(fd, mode)?
+        out.push(.{ route: r, crtc: t.crtcs[r.crtc].id, black, flip: .Presented })
+        program(mut edits, t, r, blob, black.fb)?
+    }
+    if edits.is_empty() { return out }
+    let req = bloodward.ffi.Libdrm.atomic_alloc() ?? fail DrmError.Atomic
+    defer bloodward.ffi.Libdrm.atomic_free(req)
+    for e in edits { if bloodward.ffi.Libdrm.atomic_add(req, e.object, e.prop, e.value) < 0 { fail DrmError.Atomic } }
+    let tested = bloodward.ffi.Libdrm.atomic_commit(fd, req, flags | bloodward.ffi.DRM_MODE_ATOMIC_TEST_ONLY, 0)
+    if tested != 0 { fail DrmError.AtomicCommit(tested) }
+    let async_flags = flags | bloodward.ffi.DRM_MODE_ATOMIC_NONBLOCK | bloodward.ffi.DRM_MODE_PAGE_FLIP_EVENT
+    if nonblock && bloodward.ffi.Libdrm.atomic_commit(fd, req, async_flags, cookie) == 0 {
+        for i in 0..out.len() { out[i].flip = .Pending(cookie) }
+        return out
+    }
+    // hw-quirk: some drivers support atomic but reject nonblocking modesets.
+    let committed = bloodward.ffi.Libdrm.atomic_commit(fd, req, flags, 0)
+    if committed != 0 { fail DrmError.AtomicCommit(committed) }
+    out
+}
+
+priv fn all_active_routed(t: Topology, routes: [Route]) -> bool {
+    for i in 0..t.crtcs.len() {
+        if t.crtcs[i].value(.Mode) == 0 && t.crtcs[i].value(.Active) == 0 { continue }
+        if !routes.any({ r => r.crtc == i }) { return false }
+    }
+    true
+}
+
+priv fn flips_pending(out: [Scanout]) -> bool { out.any({ x => x.flip is .Pending(_) }) }
+
+pub struct Drm {
+    pub seat: bloodward.backend.seat.Seat
+    priv device: bloodward.backend.seat.Device
+    priv card: str
+    pub gbm: bloodward.ffi.GbmDevice
+    priv monitor: bloodward.ffi.UdevMonitor
+    priv queue: u64
+    priv batch: bloodward.ffi.Batch
+    priv topology: Option<Topology> = .None
+    priv requested: Vec<Choice> = []
+    priv scanouts: Vec<Scanout> = []
+    priv retiring: Vec<Black> = []
+    priv probe: Probe = .Resume
+    priv deferred: Option<Vec<bloodward.command.OutputConfig>> = .None
+    priv last_outputs: Vec<bloodward.command.OutputConfig> = []
+    priv next_cookie: u64 = 1
+    priv next_output: u64 = 1
+    priv numbers: Map<u32, u64> = Map.new<u32, u64>()
+}
+
+pub fn Drm.open(mut gate: bloodward.wayland.LockGate) -> Drm needs { bloodward.ffi.Libseat, bloodward.ffi.Libdrm, bloodward.ffi.Gbm, bloodward.ffi.Udev, std.os.Libc, std.mem.Arena, std.sys.Clock } fails { DrmError } {
+    let queue = bloodward.ffi.queue_new()
+    errdefer std.hot.box_drop<bloodward.ffi.Batch>(queue)
+    let seat = bloodward.backend.seat.Seat.open(queue) ?? fail DrmError.Seat
+    errdefer seat.close()
+    let batch = bloodward.ffi.Batch.new()
+    // libseat may queue the initial activation during open or its first dispatch.
+    let deadline = std.sys.Clock.now() + 1_000_000_000
+    let timeout_ms = 0i32
+    while seat.state != .Active {
+        if seat.dispatch(timeout_ms) < 0 { fail DrmError.SeatDispatch }
+        batch = bloodward.ffi.queue_swap(queue, move batch)
+        apply_seat_events(mut seat, batch, mut gate)?
+        if seat.state == .Active { break }
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail DrmError.Inactive }
+        timeout_ms = ((deadline - now + 999_999) / 1_000_000).to_i32()
+    }
+    let ctx = bloodward.ffi.Udev.create() ?? fail DrmError.Udev
+    defer { let _ = bloodward.ffi.Udev.unref(ctx) }
+    let monitor = bloodward.ffi.Udev.monitor(ctx, c"udev") ?? fail DrmError.Udev
+    errdefer { let _ = bloodward.ffi.Udev.unref_monitor(monitor) }
+    if bloodward.ffi.Udev.monitor_filter(monitor, c"drm", .None) < 0 || bloodward.ffi.Udev.monitor_enable(monitor) < 0 { fail DrmError.Udev }
+    let (device, card, gbm) = find_gpu(ctx, seat)?
+    .{ seat, device, card, gbm, monitor, queue, batch }
+}
+
+pub fn Drm.close(move d: Drm) needs { DumbBuffer, bloodward.ffi.Libseat, bloodward.ffi.Libdrm, bloodward.ffi.Gbm, bloodward.ffi.Udev, std.os.Libc } {
+    for out in d.scanouts { release_black(d.device.fd, out.black) }
+    for buffer in d.retiring { release_black(d.device.fd, buffer) }
+    let _ = bloodward.ffi.Udev.unref_monitor(d.monitor)
+    bloodward.ffi.Gbm.destroy(d.gbm)
+    d.seat.close_device(move d.device)
+    d.seat.close()
+    std.hot.box_drop<bloodward.ffi.Batch>(d.queue)
+}
+
+pub fn Drm.fd(d: Drm) -> i32 { d.device.fd }
+pub fn Drm.monitor_fd(d: Drm) -> i32 needs { bloodward.ffi.Udev } { bloodward.ffi.Udev.monitor_fd(d.monitor) }
+
+priv fn apply_seat_events(mut seat: bloodward.backend.seat.Seat, batch: bloodward.ffi.Batch, mut gate: bloodward.wayland.LockGate) -> Option<bloodward.backend.seat.SeatEvent> needs { bloodward.ffi.Libseat } fails { DrmError } {
+    let last = Option<bloodward.backend.seat.SeatEvent>.None
+    for e in batch.events {
+        let .Some(event) = bloodward.backend.seat.seat_event(e.kind) else { continue }
+        bloodward.backend.seat.transition(mut seat.state, event, mut gate)
+        if event is .Disable && !seat.ack_disable() { fail DrmError.SeatDispatch }
+        last = .Some(event)
+    }
+    last
+}
+
+pub fn Drm.dispatch_seat(mut d: Drm, mut gate: bloodward.wayland.LockGate) needs { bloodward.ffi.Libseat } fails { DrmError } {
+    if d.seat.dispatch(0) < 0 { fail DrmError.SeatDispatch }
+    d.batch = bloodward.ffi.queue_swap(d.queue, move d.batch)
+    if apply_seat_events(mut d.seat, d.batch, mut gate)? is .Some(.Enable) {
+        d.probe = .Resume
+        d.deferred = .None
+    }
+}
+
+pub fn Drm.dispatch_udev(mut d: Drm, mut gate: bloodward.wayland.LockGate) needs { bloodward.ffi.Udev } fails { DrmError } {
+    while bloodward.ffi.Udev.receive(d.monitor) is .Some(dev) {
+        defer { let _ = bloodward.ffi.Udev.unref_device(dev) }
+        if text_of(bloodward.ffi.Udev.devnode(dev)) != .Some(d.card.clone()) { continue }
+        match text_of(bloodward.ffi.Udev.action(dev)) {
+            .Some("remove") => fail DrmError.LostGpu,
+            .Some("change") => {
+                for out in gate.presented_lock_gen.keys_view().to_vec() { invalidate_cover(mut gate, out, .Hotplug) }
+                if d.probe != .Resume { d.probe = .Hotplug }
+                d.deferred = .None
+            },
+            _ => (),
+        }
+    }
+}
+
+pub fn Drm.dispatch_flips(mut d: Drm) needs { DumbBuffer, bloodward.ffi.Libdrm, std.sys.Stdio } {
+    if bloodward.ffi.Libdrm.dispatch(d.device.fd, d.queue) != 0 {
+        std.sys.Stdio.eprintln("bloodward: DRM flip dispatch failed; retaining pending scanouts")
+        // The next reprobe must not depend on a completion we may have missed.
+        if d.probe != .Resume { d.probe = .Resume; d.deferred = .Some(d.last_outputs.clone()) }
+        return
+    }
+    d.batch = bloodward.ffi.queue_swap(d.queue, move d.batch)
+    for e in d.batch.events {
+        if e.kind != bloodward.ffi.EV_DRM_FLIP { continue }
+        let crtc = d.batch.args_of(e)[0].to_u32()
+        for i in 0..d.scanouts.len() {
+            if d.scanouts[i].crtc != crtc { continue }
+            d.scanouts[i].flip = complete(d.scanouts[i].flip, e.target)
+        }
+    }
+    if !flips_pending(d.scanouts.view_of()) { d.release_retired() }
+}
+
+priv fn complete(flip: Flip, cookie: u64) -> Flip {
+    if flip is .Pending(expected) && expected == cookie { .Presented } else { flip }
+}
+
+priv fn Drm.release_retired(mut d: Drm) needs { DumbBuffer, bloodward.ffi.Libdrm } {
+    for buffer in std.mem.take(mut d.retiring) { release_black(d.device.fd, buffer) }
+}
+
+/// Reprobe and force black modesets after activation. Hotplug/config changes wait
+/// for an in-flight flip; a resumed VT cannot rely on an old completion arriving.
+pub fn Drm.update(mut d: Drm, config: bloodward.command.SessionConfig, mut gate: bloodward.wayland.LockGate) -> Option<Vec<bloodward.wayland.output.Output>> needs { DumbBuffer, bloodward.ffi.Libdrm, bloodward.ffi.DisplayInfo, std.Unsafe, std.sys.Stdio } {
+    if d.seat.state != .Active { return .None }
+    if d.deferred is .Some(rejected) {
+        if config.outputs == rejected { return .None }
+        d.deferred = .None
+    }
+    d.last_outputs = config.outputs.clone()
+    if d.probe == .Current && d.topology is .Some(t) {
+        let desired = choices(t, config)
+        if desired.view_of() == d.requested.view_of() { return .None }
+        // An advertised scale (or a disabled connector's mode) doesn't change KMS.
+        if desired.map({ c => c.scan_mode() }) == d.requested.map({ c => c.scan_mode() }) {
+            d.requested = desired
+            return .Some(d.snapshot())
+        }
+    }
+    if d.probe != .Resume && flips_pending(d.scanouts.view_of()) { return .None }
+    return try {
+        let t = read_topology(d.device.fd)?
+        let desired = choices(t, config)
+        let routes = route_outputs(t, desired.view_of())
+        let cookie = if d.probe == .Resume && d.topology.is_some() { 0 } else { d.next_cookie }
+        let fresh = modeset(d.device.fd, t, routes.view_of(), cookie)?
+        // Only replace the committed state after KMS accepts the entire transaction.
+        for number in d.numbers.values_view() { invalidate_cover(mut gate, number, .Enabled) }
+        d.next_cookie += 1
+        for out in std.mem.take(mut d.scanouts) { d.retiring.push(out.black) }
+        if !flips_pending(fresh.view_of()) { d.release_retired() }
+        d.scanouts = fresh
+        d.topology = .Some(t)
+        d.requested = desired
+        d.probe = .Current
+        .Some(d.snapshot())
+    } catch {
+        e => {
+            // Don't retry on unrelated event-loop turns. Preserve the probe kind:
+            // after a failed resume we still cannot wait for pre-switch flips.
+            std.sys.Stdio.eprintln("bloodward: DRM reprobe/modeset failed ($e); keeping previous scanouts until seat enable, hotplug, or output config change")
+            d.deferred = .Some(config.outputs.clone())
+            .None
+        },
+    }
+}
+
+priv fn Drm.snapshot(mut d: Drm) -> Vec<bloodward.wayland.output.Output> {
+    let outputs: Vec<bloodward.wayland.output.Output> = []
+    let .Some(t) = d.topology else { return outputs }
+    let numbers = Map.new<u32, u64>()
+    for i in 0..t.connectors.len() {
+        let c = t.connectors[i]
+        let choice = d.requested[i]
+        let .Some(mode) = choice.mode else { continue }
+        let m = c.modes[mode]
+        if choice.enabled && !d.scanouts.any({ out => out.route.connector == i }) { continue }
+        let number = d.numbers.lookup(c.obj.id) ?? d.next_output
+        if number == d.next_output { d.next_output += 1 }
+        numbers.insert(c.obj.id, number)
+        let identifier = c.display.identifier()
+        outputs.push(.{
+            number, name: c.name.clone(), description: "$identifier (${c.name})", identifier,
+            width: m.hdisplay.to_i32(), height: m.vdisplay.to_i32(), refresh_mhz: refresh_mhz(m), scale: choice.scale,
+        })
+    }
+    d.numbers = numbers
+    outputs
+}
+
+/// Ref: sway/commands/create_output.c. Startup headless outputs use the
+/// backend defaults; explicit runtime outputs use Sway's 1920×1080.
+pub fn create_headless(number: u64) -> bloodward.wayland.output.Output {
+    .{ number, name: "HEADLESS-$number", description: "Headless output $number", width: 1920, height: 1080, refresh_mhz: 60_000, scale: 1 }
+}
+
+test "lock_cover output enable and hotplug invalidate only that output" {
+    for event in [OutputEvent.Enabled, .Hotplug] {
+        let gate = bloodward.wayland.LockGate.new()
+        gate.lock_gen = 11
+        gate.presented_lock_gen.insert(4, .Some(11))
+        gate.presented_lock_gen.insert(5, .Some(11))
+        invalidate_cover(mut gate, 4, event)
+        assert gate.presented_lock_gen.lookup(4) == .Some(.None) && gate.presented_lock_gen.lookup(5) == .Some(.Some(11))
+    }
+}
+
+test "drm flip ignores a delayed completion from before resume" {
+    let flip = Flip.Pending(19)
+    assert complete(flip, 18) is .Pending(19)
+    assert complete(flip, 19) is .Presented
+}
+
+test "crtc match reassigns a flexible connector without double allocating" {
+    assert match_crtcs([0b11, 0b01, 0b10, 0], 2).view_of() == [.Some(1), .Some(0), .None, .None]
+}
+
+test "crtc routing jointly assigns connectors and shared primary planes" {
+    // A plane-first allocation could use CRTC 0 for plane 0, stranding
+    // connector 0. The valid solution sends connector 0 through CRTC 2.
+    assert route_primary([0b100, 0b011], [0b101, 0b010], 3).view_of() == [(0, 2, 0), (1, 1, 1)]
+    // The augmenting path has to move an already routed connector.
+    assert route_primary([0b11, 0b01], [0b01, 0b10], 2).view_of() == [(0, 1, 1), (1, 0, 0)]
+}
+
+priv fn mode(w: u16, h: u16, clock: u32, preferred: u32) -> bloodward.ffi.DrmMode {
+    .{ clock, hdisplay: w, vdisplay: h, htotal: 2200, vtotal: 1125, kind: preferred, flags: 0, name: [0; 32],
+        hsync_start: 0, hsync_end: 0, hskew: 0, vsync_start: 0, vsync_end: 0, vscan: 0, vrefresh: 0 }
+}
+
+test "drm mode selection skips interlaced timings even when preferred or requested" {
+    let interlaced = mode(1920, 1080, 74250, bloodward.ffi.DRM_MODE_TYPE_PREFERRED)
+    interlaced.flags = bloodward.ffi.DRM_MODE_FLAG_INTERLACE
+    let progressive = mode(1280, 720, 148500, 0)
+    assert mode_index([interlaced, progressive], .None) == .Some(1)
+    assert mode_index([interlaced, progressive], .Some((1920, 1080, 60_000))) == .Some(1)
+    assert mode_index([interlaced], .None).is_none()
+}
+
+test "drm mode selection honors configuration then preferred then refresh" {
+    let slow = mode(1920, 1080, 148500, 0)
+    let fast = mode(1920, 1080, 297000, 0)
+    let preferred = mode(1280, 720, 148500, bloodward.ffi.DRM_MODE_TYPE_PREFERRED)
+    assert mode_index([slow, fast, preferred], .None) == .Some(2)
+    assert mode_index([slow, fast, preferred], .Some((1920, 1080, 120_000))) == .Some(1)
+    assert mode_index([slow, fast, preferred], .Some((1920, 1080, 59_940))) == .Some(0)
+    assert mode_index([slow, fast, preferred], .Some((1920, 1080, 0))) == .Some(1)
+    assert mode_index([slow, fast], .None) == .Some(1)
+}

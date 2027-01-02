@@ -3,6 +3,9 @@ namespace bloodward
 const FD_WAYLAND: u64 = 1
 const FD_SIGNAL: u64 = 2
 const FD_IPC: u64 = 3
+const FD_SEAT: u64 = 4
+const FD_DRM: u64 = 5
+const FD_UDEV: u64 = 6
 const SLOT_FRAME: u64 = 0
 const SLOT_TRANSACTION: u64 = 1
 const SLOT_URGENCY: u64 = 2
@@ -47,12 +50,107 @@ priv fn publish(mut s: wayland.State, mut session: command.Session, mut barrier:
     protocols.xdg_shell.flush_configures(mut s)
 }
 
-priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayland.State, mut ipc_server: ipc.Server, mut session: command.Session) needs { wayland.xkb.Xkb, wl.Shim, wayland.Peer, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, ffi.Pango } fails { std.sys.IoError } {
+/// The DRM snapshot owns physical mode selection. Preserve existing output numbers
+/// and tree nodes across modesets; only connect/disconnect changes the registry.
+priv fn publish_drm(outputs: [wayland.output.Output], mut s: wayland.State, mut session: command.Session) needs { wl.Shim, std.sys.Stdio } fails { tree.TreeError } {
+    for old in session.physical_outputs.clone() {
+        if outputs.any({ o => o.number == old.number }) { continue }
+        session.detach_output(old.number)?
+        wl.Shim.global_remove(old.number)
+        let _ = s.lock_gate.presented_lock_gen.remove(old.number)
+        if s.outputs.list.find_index({ o => o.number == old.number }) is .Some(i) { let _ = (try s.outputs.list.remove(i)).ok() }
+    }
+    for o in outputs {
+        if session.physical_outputs.find_index({ old => old.number == o.number }) is .Some(i) {
+            let old = session.physical_outputs[i]
+            let mode_changed = (old.width, old.height, old.refresh_mhz) != (o.width, o.height, o.refresh_mhz)
+            let scale_changed = old.scale != o.scale
+            if mode_changed || scale_changed {
+                for raw in s.outputs.bound.keys_view() {
+                    if s.outputs.bound.lookup(raw) != .Some(o.number) { continue }
+                    let resource = wl.WlOutput { raw }
+                    if mode_changed { resource.send_mode(wl.WL_OUTPUT_MODE_CURRENT, o.width, o.height, o.refresh_mhz) }
+                    if scale_changed { resource.send_scale(o.scale) }
+                    resource.send_done()
+                }
+            }
+            session.physical_outputs[i] = o.clone()
+            if s.outputs.list.find_index({ old => old.number == o.number }) is .Some(j) { s.outputs.list[j] = o.clone() }
+            continue
+        }
+        backend.drm.invalidate_cover(mut s.lock_gate, o.number, .Hotplug)
+        session.attach_output(o.clone())?
+        wayland.output.advertise(mut s, o.clone())
+    }
+    let placed = session.apply_outputs()
+    if placed.error is .Some(why) { std.sys.Stdio.eprintln("bloodward: $why") }
+}
+
+priv fn sync_headless(mut s: wayland.State, mut session: command.Session) needs { wl.Shim } {
+    for out in std.mem.take(mut session.enabled_outputs) { backend.drm.invalidate_cover(mut s.lock_gate, out, .Enabled) }
+    // create_output appends to the tree synchronously, so later commands in the
+    // same IPC frame can use it. Advertise before the next Wayland dispatch.
+    for i in s.outputs.list.len()..session.physical_outputs.len() {
+        let o = session.physical_outputs[i].clone()
+        let rule = command.output_rule(session.settings, o.name, o.identifier)
+        if rule.mode is .Some((w, h, hz)) { o.width = w; o.height = h; o.refresh_mhz = hz }
+        o.scale = rule.advertised_scale(o.scale)
+        backend.drm.invalidate_cover(mut s.lock_gate, o.number, .Hotplug)
+        wayland.output.advertise(mut s, move o)
+    }
+}
+
+priv fn sync_backend(mut backend: backend.drm.OutputBackend, mut s: wayland.State, mut session: command.Session) needs { wl.Shim, std.sys.Stdio, ffi.Libdrm, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } fails { tree.TreeError } {
+    match std.mem.replace(mut backend, .Headless) {
+        .Drm(d) => {
+            let result = d.update(session.settings, mut s.lock_gate)
+            backend = .Drm(move d)
+            if result is .Some(outputs) { publish_drm(outputs.view_of(), mut s, mut session)? }
+        },
+        .Headless => sync_headless(mut s, mut session),
+    }
+}
+
+priv fn service_backend(mut backend: backend.drm.OutputBackend, ready: [std.sys.PollEvent], mut gate: wayland.LockGate, mut poller: std.sys.Poller) needs { ffi.Libseat, ffi.Libdrm, ffi.Udev, backend.drm.DumbBuffer, std.sys.Poll, std.sys.Stdio } fails { backend.drm.DrmError } {
+    let .Drm(d) = std.mem.replace(mut backend, .Headless) else { return }
+    let result = try {
+        // Apply seat transitions before acting on any other hardware readiness.
+        if ready.find({ e => e.token.raw == FD_SEAT }) is .Some(ev) {
+            if ev.error || ev.hangup { fail bloodward.backend.drm.DrmError.SeatDispatch }
+            d.dispatch_seat(mut gate)?
+        }
+        if ready.find({ e => e.token.raw == FD_DRM }) is .Some(ev) {
+            if ev.error || ev.hangup { fail bloodward.backend.drm.DrmError.LostGpu }
+            d.dispatch_flips()
+        }
+        if ready.find({ e => e.token.raw == FD_UDEV }) is .Some(ev) {
+            if ev.error || ev.hangup {
+                std.sys.Stdio.eprintln("bloodward: DRM hotplug monitor lost; keeping current outputs")
+                std.sys.Poll.deregister(mut poller, d.monitor_fd()) catch {
+                    e => std.sys.Stdio.eprintln("bloodward: cannot stop polling the hotplug monitor: $e"),
+                }
+            } else { d.dispatch_udev(mut gate)? }
+        }
+    }
+    backend = .Drm(move d)
+    result?
+}
+
+priv fn close_backend(move b: backend.drm.OutputBackend) needs { ffi.Libseat, ffi.Libdrm, ffi.Gbm, ffi.Udev, backend.drm.DumbBuffer, std.os.Libc } {
+    if move b is .Drm(d) { d.close() }
+}
+
+priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayland.State, mut ipc_server: ipc.Server, mut session: command.Session, mut backend: backend.drm.OutputBackend) needs { wayland.xkb.Xkb, wl.Shim, wayland.Peer, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, ffi.Pango, ffi.Libseat, ffi.Libdrm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } fails { std.sys.IoError, backend.drm.DrmError, tree.TreeError } {
     let poller = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poller)?
     std.sys.Poll.register(mut poller, wayland_fd, .{ raw: FD_WAYLAND }, std.sys.Interest.of(.Readable))?
     if std.sys.Signals.poll_fd(signals) is .Some(fd) {
         std.sys.Poll.register_fd(mut poller, fd, .{ raw: FD_SIGNAL }, std.sys.Interest.of(.Readable))?
+    }
+    if backend is .Drm(d) {
+        std.sys.Poll.register(mut poller, d.seat.fd(), .{ raw: FD_SEAT }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register(mut poller, d.fd(), .{ raw: FD_DRM }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register(mut poller, d.monitor_fd(), .{ raw: FD_UDEV }, std.sys.Interest.of(.Readable))?
     }
     let timers = std.sys.TimerHeap.new()
     let ready: Vec<std.sys.PollEvent> = []
@@ -61,6 +159,7 @@ priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayl
     defer tree.Barrier.close(move barrier, mut session.tree)
     let more = ipc_server.turn(mut session, mut poller, FD_IPC, ready)?
     while session.running {
+        sync_backend(mut backend, mut s, mut session)?
         batch = drain(q, mut s, mut session, mut barrier, move batch)
         ipc_server.publish_events(mut session, mut poller)?
         timers.set(SLOT_TRANSACTION, barrier.deadline())
@@ -69,10 +168,9 @@ priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayl
             timers.set(SLOT_FRAME, .Some(std.sys.Clock.now() + FRAME_NS))
         }
         let _ = std.sys.Poll.wait_timers(mut poller, mut timers, mut ready, if more { .Some(0) } else { .None })?
-        for ev in ready {
-            if ev.token.raw == FD_WAYLAND { let _ = wl.Shim.dispatch() }
-            if ev.token.raw == FD_SIGNAL { session.running = false }
-        }
+        if ready.any({ e => e.token.raw == FD_SIGNAL }) { break }
+        service_backend(mut backend, ready, mut s.lock_gate, mut poller)?
+        if ready.any({ e => e.token.raw == FD_WAYLAND }) { let _ = wl.Shim.dispatch() }
         if timers.take_fired(SLOT_FRAME) { wayland.compositor.tick(mut s, clock_ms()) }
         if timers.take_fired(SLOT_TRANSACTION) { barrier.expire(mut session.tree, std.sys.Clock.now()) }
         more = ipc_server.turn(mut session, mut poller, FD_IPC, ready)?
@@ -91,7 +189,7 @@ priv fn auto_reap(on: bool) needs { std.sys.ProcSys, std.sys.Stdio } {
     }
 }
 
-priv fn boot(listen: bool, config: Option<str>) -> u8 needs { wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.ProcSys } fails { std.sys.IoError, std.Malformed, tree.TreeError } {
+priv fn boot(listen: bool, config: Option<str>, request: backend.drm.BackendRequest) -> u8 needs { wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.ProcSys, ffi.Libseat, ffi.Libdrm, ffi.Gbm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } fails { std.sys.IoError, std.Malformed, tree.TreeError, backend.drm.DrmError } {
     // Opened first, so closed last: a signal at any point while the socket exists ends in bw_close.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
@@ -101,9 +199,18 @@ priv fn boot(listen: bool, config: Option<str>) -> u8 needs { wl.Shim, wayland.P
     if fd < 0 { return 1 }
     defer wl.Shim.close()
     let s = wayland.State.new(std.sys.Env.var("BLOODWARD_TRACE") is .Some(_))
-    wayland.start(mut s, std.sys.Env.var("WLR_HEADLESS_OUTPUTS"))
+    let backend: backend.drm.OutputBackend = match request {
+        .Headless => .Headless,
+        .Drm => .Drm(provide { std.mem.Arena } { backend.drm.Drm.open(mut s.lock_gate)? }),
+    }
+    defer close_backend(move backend)
+    let count: Option<str> = if request == .Headless { std.sys.Env.var("WLR_HEADLESS_OUTPUTS") } else { .Some("0") }
+    wayland.start(mut s, count)
     let session = command.Session.open(config, mut s.outputs.list)?
     defer ffi.release_fonts()
+    session.output_factory = if request == .Headless { .Headless(s.outputs.list.len() + 1) } else { .Drm }
+    for o in s.outputs.list { bloodward.backend.drm.invalidate_cover(mut s.lock_gate, o.number, .Enabled) }
+    sync_backend(mut backend, mut s, mut session)?
     session.measure()
     if !listen { return 0 }
     auto_reap(true)
@@ -117,12 +224,12 @@ priv fn boot(listen: bool, config: Option<str>) -> u8 needs { wl.Shim, wayland.P
     session.display = "wayland-$n"
     session.ipc_path = ipc_server.path.clone()
     session.start_config()
-    run(q, fd, signals, mut s, mut ipc_server, mut session)?
+    run(q, fd, signals, mut s, mut ipc_server, mut session, mut backend)?
     0
 }
 
 /// Answers the options that print something and quit, or starts the compositor.
-priv fn start(args: command.Args) -> u8 needs { wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.ProcSys } fails { std.sys.IoError, std.Malformed, tree.TreeError } {
+priv fn start(args: command.Args) -> u8 needs { wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.ProcSys, ffi.Libseat, ffi.Libdrm, ffi.Gbm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } fails { std.sys.IoError, std.Malformed, tree.TreeError, backend.drm.DrmError } {
     if args.version { std.sys.Stdio.write_out("bloodward version ${command.VERSION}\n")?; return 0 }
     if args.get_socketpath {
         // ref: sway/main.c:main
@@ -135,7 +242,8 @@ priv fn start(args: command.Args) -> u8 needs { wl.Shim, wayland.Peer, ffi.Pango
         if fault is .Some(why) { std.sys.Stdio.eprintln("bloodward: self-test: $why"); return 1 }
         return 0
     }
-    boot(true, args.config)?
+    let request = backend.drm.backend_request(std.sys.Env.var("WLR_BACKENDS"), std.sys.Env.var("WLR_HEADLESS_OUTPUTS"))
+    boot(true, args.config, request)?
 }
 
 /// Opens windows on workspaces of 50, in groups of every layout and with some that float, then
@@ -173,7 +281,7 @@ priv fn self_test_layout(count: u64) -> Option<str> fails { tree.TreeError, tree
 }
 
 pub fn main() -> u8 {
-    provide { wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Host, std.sys.ProcSys } {
+    provide { wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Host, std.sys.ProcSys, ffi.Libseat, ffi.Libdrm, ffi.Gbm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } {
         try { start(cli.parse<command.Args>(std.os.args())?)? } catch {
             cli.Usage { message, code, .. } => {
                 if code != 0 { std.sys.Stdio.eprintln(message); return code }
@@ -181,9 +289,59 @@ pub fn main() -> u8 {
             },
             std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("bloodward: ${kind.message()}: $path"); 1 },
             std.Malformed { at } => { std.sys.Stdio.eprintln("bloodward: config is not valid UTF-8 at byte $at"); 1 },
+            backend.drm.DrmError.Seat | backend.drm.DrmError.SeatDispatch | backend.drm.DrmError.Inactive |
+            backend.drm.DrmError.Udev | backend.drm.DrmError.NoGpu |
+            backend.drm.DrmError.Resources | backend.drm.DrmError.Atomic | backend.drm.DrmError.AtomicCommit(_) |
+            backend.drm.DrmError.LostGpu => { std.sys.Stdio.eprintln("bloodward: DRM backend failed; use WLR_BACKENDS=headless for a virtual session"); 1 },
             _ => { std.sys.Stdio.eprintln("bloodward: cannot build the initial tree"); 1 },
         }
     }
 }
 
-test "bootstrap" { provide { wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Host, std.sys.ProcSys } { assert boot(false, .None)? == 0 } }
+test "lock_cover headless output disable and re-enable in one turn" {
+    provide { wl.Shim, ffi.Pango } {
+        let s = wayland.State.new(false)
+        let session = command.Session { tree: tree.Tree.new(), config_path: "", config_text: "", output_factory: .Headless(2) }
+        let output = backend.drm.create_headless(1)
+        // Existing clients already know this output. No registry traffic is needed.
+        s.outputs.list.push(output.clone())
+        session.attach_output(move output)?
+        assert session.apply_outputs().success
+        sync_headless(mut s, mut session)
+        s.lock_gate.lock_gen = 23
+        s.lock_gate.presented_lock_gen.insert(1, .Some(23))
+        let target = command.Target { node: .Root, origin: .Chosen }
+        assert session.setting_command("output", ["HEADLESS-1", "disable"], target).success
+        assert session.setting_command("output", ["HEADLESS-1", "enable"], target).success
+        sync_headless(mut s, mut session)
+        assert s.lock_gate.presented_lock_gen.lookup(1) == .Some(.None)
+    }
+}
+
+test "create_output publishes the configured headless mode and scale" {
+    provide { wl.Shim, ffi.Pango } {
+        let q = ffi.queue_new()
+        defer std.hot.box_drop<ffi.Batch>(q)
+        assert wl.Shim.open(q) >= 0
+        defer wl.Shim.close()
+        let s = wayland.State.new(false)
+        let session = command.Session { tree: tree.Tree.new(), config_path: "", config_text: "", output_factory: .Headless(2) }
+        let output = backend.drm.create_headless(1)
+        session.attach_output(output.clone())?
+        wayland.output.advertise(mut s, move output)
+        assert session.apply_outputs().success
+        let target = command.Target { node: .Root, origin: .Chosen }
+        assert session.setting_command("output", ["HEADLESS-2", "mode", "800x600", "scale", "2"], target).success
+        assert session.setting_command("create_output", [], target).success
+        sync_headless(mut s, mut session)
+        assert s.outputs.list.len() == 2 && s.outputs.list[1].name == "HEADLESS-2"
+        let o = s.outputs.list[1]
+        assert (o.width, o.height, o.refresh_mhz, o.scale) == (800, 600, 0, 2)
+    }
+}
+
+test "bootstrap" {
+    provide { wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Host, std.sys.ProcSys, ffi.Libseat, ffi.Libdrm, ffi.Gbm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } {
+        assert boot(false, .None, .Headless)? == 0
+    }
+}

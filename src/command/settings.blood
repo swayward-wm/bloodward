@@ -163,7 +163,7 @@ pub fn Session.setting_command(mut s: Session, name: str, args: [str], at: Targe
     let bar = Option<u64>.None
     match name {
         "gaps" => if args.len() != 2 { return s.runtime_gaps(args, at) },
-        "create_output" => return failed("Creating live outputs requires a backend output factory"),
+        "create_output" => return s.create_headless(),
         "output" => return s.output_command(args, at),
         "seat" => {
             let a = args.to_vec()
@@ -220,6 +220,14 @@ priv fn Session.output_command(mut s: Session, args: [str], at: Target) -> Comma
     s.settings.outputs[s.settings.outputs.len() - 1].live_name = true
     s.apply_outputs()
 }
+// ref: sway/commands/create_output.c:cmd_create_output
+priv fn Session.create_headless(mut s: Session) -> CommandResult {
+    let .Headless(next) = s.output_factory else { return invalid("Can only create outputs for Wayland, X11 or headless backends") }
+    s.attach_output(bloodward.backend.drm.create_headless(next)) catch { e => return failed("Cannot create output: $e") }
+    s.output_factory = .Headless(next + 1)
+    s.apply_outputs()
+}
+
 /// Gives every output its configured place, and switches it on or off.
 /// ref: sway/config/output.c:apply_resolved_output_configs, finalize_output_config
 pub fn Session.apply_outputs(mut s: Session) -> CommandResult {
@@ -228,7 +236,13 @@ pub fn Session.apply_outputs(mut s: Session) -> CommandResult {
     for k in s.tree.all_outputs { if !keys.contains(k) { keys.push(k) } }
     let sources: Vec<bloodward.wayland.output.Output> = []
     for k in keys { if s.tree.all_outputs.find_index({ x => x == k }) is .Some(i) { sources.push(s.physical_outputs[i].clone()) } }
-    let layout = layout_outputs(s.settings, mut sources)
+    let layout = if s.output_factory is .Drm {
+        // Hardware chooses an advertised mode. Do not overwrite it with a
+        // request for a timing that the connector might not support.
+        let config = s.settings.clone()
+        for i in 0..config.outputs.len() { config.outputs[i].mode = .None }
+        layout_outputs(config, mut sources)
+    } else { layout_outputs(s.settings, mut sources) }
     try {
         for i in 0..keys.len() {
             let (rect, scale, want) = layout[i]
@@ -237,7 +251,10 @@ pub fn Session.apply_outputs(mut s: Session) -> CommandResult {
             s.tree.mark_dirty(.Output(keys[i]))
             if on && !want { s.tree.output_disable(mut s.arranger, keys[i])? }
             s.tree.output_layout(mut s.arranger, keys[i], within_reach(rect), .{})?
-            if want && !on { s.tree.output_enable(mut s.arranger, keys[i])? }
+            if want && !on {
+                s.tree.output_enable(mut s.arranger, keys[i])?
+                if s.output_factory is .Headless(_) { s.enabled_outputs.push(sources[i].number) }
+            }
         }
         s.tree.arrange_root(mut s.arranger)
         s.keep_pointer_on_output()

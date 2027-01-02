@@ -1,0 +1,85 @@
+namespace bloodward.backend.seat
+
+@derive(Copy, Eq)
+pub enum SeatState { Opening, Active, Inactive, Closed }
+@derive(Copy)
+pub enum SeatEvent { Enable, Disable }
+
+pub struct Seat {
+    priv handle: bloodward.ffi.SeatHandle
+    pub state: SeatState
+}
+
+/// Caller releases the libseat ID before closing its duplicate of the fd.
+pub struct Device { priv id: i32, pub fd: i32 }
+
+pub fn Seat.open(queue: u64) -> Option<Seat> needs { bloodward.ffi.Libseat } {
+    let .Some(handle) = bloodward.ffi.Libseat.open(queue) else { return .None }
+    .Some(.{ handle, state: .Opening })
+}
+
+pub fn Seat.fd(s: Seat) -> i32 needs { bloodward.ffi.Libseat } { bloodward.ffi.Libseat.fd(s.handle) }
+pub fn Seat.name(s: Seat) -> str needs { bloodward.ffi.Libseat } {
+    (try bloodward.ffi.Libseat.name(s.handle).to_str()).ok() ?? "seat0"
+}
+pub fn Seat.dispatch(s: Seat, timeout_ms: i32) -> i32 needs { bloodward.ffi.Libseat } {
+    bloodward.ffi.Libseat.dispatch(s.handle, timeout_ms)
+}
+pub fn Seat.close(mut s: Seat) needs { bloodward.ffi.Libseat } {
+    let _ = bloodward.ffi.Libseat.close(s.handle)
+    s.state = .Closed
+}
+
+pub fn Seat.open_device(s: Seat, path: str) -> Option<Device> needs { bloodward.ffi.Libseat, std.mem.Arena } {
+    if s.state != .Active { return .None }
+    let .Some(cpath) = (try std.ffi.CStr.from_str(path)).ok() else { return .None }
+    let fd = -1i32
+    let .Some(id) = (try bloodward.ffi.Libseat.open_device(s.handle, cpath, mut fd)).ok() else { return .None }
+    if id < 0 { return .None }
+    .Some(.{ id, fd })
+}
+
+pub fn Seat.close_device(s: Seat, move d: Device) needs { bloodward.ffi.Libseat, std.os.Libc } {
+    let _ = bloodward.ffi.Libseat.close_device(s.handle, d.id)
+    std.os.close_quiet(std.os.from_raw(d.fd))
+}
+
+pub fn Seat.switch_session(s: Seat, vt: i32) -> bool needs { bloodward.ffi.Libseat } {
+    s.state == .Active && vt > 0 && bloodward.ffi.Libseat.switch_vt(s.handle, vt) == 0
+}
+
+pub fn Seat.ack_disable(s: Seat) -> bool needs { bloodward.ffi.Libseat } {
+    bloodward.ffi.Libseat.disable(s.handle) == 0
+}
+
+pub fn seat_event(kind: u32) -> Option<SeatEvent> {
+    match kind {
+        bloodward.ffi.EV_SEAT_ENABLE => .Some(.Enable),
+        bloodward.ffi.EV_SEAT_DISABLE => .Some(.Disable),
+        _ => .None,
+    }
+}
+
+/// Coverage is about the current scanout, never a frame shown before a VT switch.
+pub fn transition(mut state: SeatState, event: SeatEvent, mut gate: bloodward.wayland.LockGate) {
+    if state == .Closed { return }
+    match event {
+        .Enable => {
+            for out in gate.presented_lock_gen.keys_view().to_vec() { gate.presented_lock_gen.insert(out, .None) }
+            state = .Active
+        },
+        .Disable => state = .Inactive,
+    }
+}
+
+test "lock_cover seat enable invalidates every presented output" {
+    let gate = bloodward.wayland.LockGate.new()
+    gate.lock_gen = 7
+    gate.presented_lock_gen.insert(1, .Some(7))
+    gate.presented_lock_gen.insert(2, .Some(7))
+    let state = SeatState.Inactive
+    transition(mut state, .Enable, mut gate)
+    assert state == .Active
+    assert gate.presented_lock_gen.lookup(1) == .Some(.None)
+    assert gate.presented_lock_gen.lookup(2) == .Some(.None)
+}

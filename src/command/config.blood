@@ -28,7 +28,7 @@ pub fn Transform.is_sideways(t: Transform) -> bool { match t { .Turn90 | .Turn27
 /// `bare` is the color of what the picture leaves bare.
 @derive(Eq) pub enum Background { Solid(Color), Picture { path: str, mode: BackgroundMode, bare: Option<Color> } }
 /// What `output` commands say. `.None` leaves the choice to other rules, and then to the output.
-pub struct OutputConfig {
+@derive(Eq) pub struct OutputConfig {
     pub selector: str
     pub mode: Option<(i32, i32, i32)> = .None
     pub position: Option<(i32, i32)> = .None
@@ -156,10 +156,15 @@ priv fn OutputConfig.merge_output(mut dest: OutputConfig, src: OutputConfig, cle
     merge(mut dest.hdr, src.hdr, clear)
 }
 priv fn merge<T: std.Clone>(mut dest: Option<T>, src: Option<T>, clear: bool) { if src is .Some(_) { dest = if clear { .None } else { src.clone() } } }
+// wl_output carries an integer buffer scale; layout keeps the fractional scale.
+pub fn OutputConfig.advertised_scale(r: OutputConfig, fallback: i32) -> i32 {
+    std.num.min((r.scale ?? fallback.to_f64()).ceil(), 2147483647.0).to_i32()
+}
+
 priv fn OutputConfig.output_geometry(r: OutputConfig, mut o: bloodward.wayland.output.Output) -> (bloodward.tree.Rect, f64) {
     let scale = r.scale ?? o.scale.to_f64()
     if r.mode is .Some((w, h, hz)) { o.width = w; o.height = h; o.refresh_mhz = hz }
-    o.scale = std.num.min(scale.ceil(), 2147483647.0).to_i32()
+    o.scale = r.advertised_scale(o.scale)
     let (w, h) = if r.transform is .Some(t) && t.is_sideways() { (o.height, o.width) } else { (o.width, o.height) }
     let (x, y) = r.position ?? (0, 0)
     (bloodward.tree.Rect { x, y, width: logical_dimension(w, scale), height: logical_dimension(h, scale) }, scale)

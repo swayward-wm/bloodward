@@ -18,7 +18,12 @@ pub struct Args {
     pub self_test_layout_1000: bool
 }
 
+@derive(Copy)
+pub enum OutputFactory { Fixed, Headless(u64), Drm }
+
 pub struct Session {
+    pub output_factory: OutputFactory = .Fixed
+    pub enabled_outputs: Vec<u64> = []
     pub tree: bloodward.tree.Tree
     pub config_path: str
     pub config_text: str
@@ -26,7 +31,7 @@ pub struct Session {
     /// Binding modes in creation order, `default` first.
     pub modes: Vec<str> = ["default"]
     pub mode: str = "default"
-    physical_outputs: Vec<bloodward.wayland.output.Output> = []
+    pub physical_outputs: Vec<bloodward.wayland.output.Output> = []
     applied_rules: Map<u64, Vec<u64>> = Map.new<u64, Vec<u64>>()
     /// Windows that `kill` has to ask to close.
     closing: Vec<u64> = []
@@ -53,11 +58,8 @@ pub struct Session {
 /// Reads the config before the first client binds an output or queries IPC.
 pub fn Session.open(config: Option<str>, mut outputs: Vec<bloodward.wayland.output.Output>) -> Session needs { bloodward.wayland.xkb.Xkb, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, bloodward.tree.TreeError } {
     let settings = if config is .Some(path) { SessionConfig.load(path)? } else { SessionConfig {} }
-    let s = Session { tree: bloodward.tree.Tree.new(), config_path: config.clone() ?? "", config_text: std.mem.take(mut settings.raw), settings, physical_outputs: outputs.clone() }
-    for o in outputs {
-        let k = s.tree.add_output(o.name, .{}, false)?
-        let _ = (try s.tree.outputs_map.update(k) { mut out => out.identifier = o.identifier.clone() }).ok()
-    }
+    let s = Session { tree: bloodward.tree.Tree.new(), config_path: config.clone() ?? "", config_text: std.mem.take(mut settings.raw), settings }
+    for o in outputs { s.attach_output(o.clone())? }
     let _ = layout_outputs(s.settings, mut outputs) // clients see the configured modes too
     s.sync_modes()
     s.sync_config_seats()
@@ -66,6 +68,19 @@ pub fn Session.open(config: Option<str>, mut outputs: Vec<bloodward.wayland.outp
     let placed = s.apply_outputs()
     if placed.error is .Some(why) { std.sys.Stdio.eprintln("bloodward: $why") }
     s
+}
+
+/// Keep physical_outputs and tree.all_outputs in the same discovery order.
+pub fn Session.attach_output(mut s: Session, move o: bloodward.wayland.output.Output) fails { bloodward.tree.TreeError } {
+    let k = s.tree.add_output(o.name, .{}, false)?
+    let _ = (try s.tree.outputs_map.update(k) { mut out => out.identifier = o.identifier.clone() }).ok()
+    s.physical_outputs.push(move o)
+}
+
+pub fn Session.detach_output(mut s: Session, number: u64) fails { bloodward.tree.TreeError } {
+    let .Some(i) = s.physical_outputs.find_index({ o => o.number == number }) else { return }
+    s.tree.output_begin_destroy(mut s.arranger, s.tree.all_outputs[i])?
+    let _ = (try s.physical_outputs.remove(i)).ok()
 }
 
 /// Gives the tree what its commands need to know from the config. Call after that changes.

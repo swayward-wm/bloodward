@@ -1,0 +1,106 @@
+namespace bloodward.backend.edid
+
+@derive(Copy, Eq)
+pub enum Subpixel { Unknown, HorizontalRgb, HorizontalBgr, VerticalRgb, VerticalBgr, None }
+
+pub fn drm_subpixel(n: u32) -> Subpixel {
+    match n {
+        2 => .HorizontalRgb, 3 => .HorizontalBgr, 4 => .VerticalRgb, 5 => .VerticalBgr, 6 => .None,
+        _ => .Unknown,
+    }
+}
+
+pub struct DisplayInfo {
+    pub make: str = "Unknown"
+    pub model: str = "Unknown"
+    pub serial: str = "Unknown"
+    pub phys_width_mm: u32 = 0
+    pub phys_height_mm: u32 = 0
+    pub subpixel: Subpixel = .Unknown
+}
+
+pub fn DisplayInfo.identifier(d: DisplayInfo) -> str { "${d.make} ${d.model} ${d.serial}" }
+
+priv fn owned_text(raw: Option<std.ffi.CStr>, fallback: str) -> str needs { bloodward.ffi.DisplayInfo } {
+    let .Some(text) = raw else { return fallback.clone() }
+    defer bloodward.ffi.DisplayInfo.free_string(text)
+    let .Some(value) = (try text.to_str()).ok() else { return fallback.clone() }
+    if value.is_empty() { fallback.clone() } else { value.clone() }
+}
+
+priv fn pnp_id(a: u8, b: u8) -> str {
+    let id = [(a >> 2) & 31, ((a & 3) << 3) | (b >> 5), b & 31]
+    let ascii: Vec<u8> = []
+    for c in id { if c == 0 || c > 26 { return "Unknown" }; ascii.push(64 + c) }
+    std.text.from_utf8_lossy(ascii.view_of())
+}
+
+/// Kernel connector dimensions and subpixel still apply without readable EDID.
+/// Base-block size bytes contain an aspect ratio, not cm, when either is zero.
+pub fn parse_edid(bytes: [u8], width_mm: u32, height_mm: u32, subpixel: Subpixel) -> DisplayInfo needs { bloodward.ffi.DisplayInfo } {
+    let out = DisplayInfo { phys_width_mm: width_mm, phys_height_mm: height_mm, subpixel }
+    // Guard our base-block reads; libdisplay-info handles extension counts and checksums.
+    if bytes.len() < 128 { return out }
+    let .Some(info) = bloodward.ffi.DisplayInfo.parse_edid(bytes) else { return out }
+    defer bloodward.ffi.DisplayInfo.destroy(info)
+    out.make = owned_text(bloodward.ffi.DisplayInfo.make(info), pnp_id(bytes[8], bytes[9]))
+    out.model = owned_text(bloodward.ffi.DisplayInfo.model(info), "Unknown")
+    out.serial = owned_text(bloodward.ffi.DisplayInfo.serial(info), "Unknown")
+    if bytes[21] != 0 && bytes[22] != 0 {
+        if width_mm == 0 { out.phys_width_mm = bytes[21].to_u32() * 10 }
+        if height_mm == 0 { out.phys_height_mm = bytes[22].to_u32() * 10 }
+    }
+    out
+}
+
+priv fn panel_edid() -> [u8; 128] {
+    let bytes: [u8; 128] = [
+        0, 255, 255, 255, 255, 255, 255, 0, 0x10, 0xac, 1, 0, 1, 0, 0, 0,
+        1, 34, 1, 4, 0x80, 52, 29, 120, 10, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        0x02, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 0x58, 0x2c, 0x45, 0x00, 0x08, 0x22, 0x21, 0, 0, 0x1e,
+        0, 0, 0, 0xfc, 0, 66, 108, 111, 111, 100, 32, 80, 97, 110, 101, 108, 10, 32,
+        0, 0, 0, 0xff, 0, 66, 87, 45, 48, 48, 49, 10, 32, 32, 32, 32, 32, 32,
+        0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    let total = 0u32
+    for byte in bytes { total += byte.to_u32() }
+    bytes[127] = ((256 - total % 256) % 256).to_u8()
+    bytes
+}
+
+test "edid parses base block descriptors and dimensions" {
+    let bytes = panel_edid()
+    provide { bloodward.ffi.DisplayInfo } {
+        let info = parse_edid(bytes, 0, 0, .HorizontalRgb)
+        assert info.make != "Unknown" && info.model == "Blood Panel" && info.serial == "BW-001"
+        assert info.phys_width_mm == 520 && info.phys_height_mm == 290 && info.subpixel == .HorizontalRgb
+        bytes[10] = 2
+        assert parse_edid(bytes, 700, 300, .VerticalBgr).model == "Unknown"
+    }
+}
+
+test "edid keeps base descriptors when a CTA extension has a bad checksum" {
+    let base = panel_edid()
+    base[126] = 1
+    base[127] = base[127].wrapping_sub(1)
+    let cta: [u8; 128] = [0; 128]
+    cta[0] = 2 // CTA extension, revision 3, no data blocks or timings
+    cta[1] = 3
+    cta[2] = 4
+    // Leave the checksum at zero rather than 247.
+    let bytes = base.to_vec()
+    for byte in cta { bytes.push(byte) }
+    provide { bloodward.ffi.DisplayInfo } {
+        assert parse_edid(bytes.view_of(), 0, 0, .Unknown).model == "Blood Panel"
+    }
+}
+
+test "edid absent or truncated preserves kernel metadata" {
+    provide { bloodward.ffi.DisplayInfo } {
+        let missing = parse_edid([], 500, 280, .HorizontalBgr)
+        assert missing.identifier() == "Unknown Unknown Unknown"
+        assert missing.phys_width_mm == 500 && missing.phys_height_mm == 280 && missing.subpixel == .HorizontalBgr
+        assert parse_edid([0, 255, 255, 255, 255, 255, 255, 0], 0, 0, .Unknown).make == "Unknown"
+    }
+}

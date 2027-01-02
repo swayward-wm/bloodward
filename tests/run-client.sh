@@ -15,6 +15,7 @@ if [ "$1" = ./probe ]; then
 	shift && set -- "$tmp/probe" "$@"
 fi
 export XDG_RUNTIME_DIR="$tmp" WAYLAND_DISPLAY=wayland-1 BW_LOG="$tmp/log" BLOODWARD_TRACE=1
+export WLR_BACKENDS="${WLR_BACKENDS:-headless}"
 timeout -k 5 0 "$BW" 2>"$BW_LOG" & server=$!
 for _ in $(seq 100); do [ ! -S "$tmp/wayland-1" ] && kill -0 "$server" 2>/dev/null || break; sleep 0.05; done
 [ -S "$tmp/wayland-1" ] || { cat "$BW_LOG"; echo "server exited or timed out before its socket appeared"; exit 1; }
