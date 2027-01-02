@@ -98,6 +98,13 @@ pub fn Tree.floating_client_size(mut t: Tree, a: Arranger, k: std.SlotMap.Key<Co
     edit(mut t, k) { mut c => c.pending.content.width = width.to_f64(); c.pending.content.height = height.to_f64() }
     fit_frame(mut t, k, a.titlebar_height)
 }
+/// An X11 client asks for another size. One that covers the screen keeps its place.
+/// ref: sway/desktop/xwayland.c:handle_request_configure
+pub fn Tree.floating_request_size(mut t: Tree, a: Arranger, k: std.SlotMap.Key<Container>, width: i32, height: i32) {
+    if !floats(t, k) || t.in_fullscreen(k) { return }
+    edit(mut t, k) { mut c => c.natural_width = width; c.natural_height = height }
+    resize_and_center(mut t, k, a.titlebar_height)
+}
 /// Sizes the client of a window, or a whole group, within the configured limits.
 priv fn set_size(mut t: Tree, k: std.SlotMap.Key<Container>, width: f64, height: f64, titlebar: i32) {
     let ((min_w, max_w), (min_h, max_h)) = (floating_limits(t, true), floating_limits(t, false))

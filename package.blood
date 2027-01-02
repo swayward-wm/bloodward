@@ -12,7 +12,7 @@ Package {
             c_sources: ["src/ffi/shim.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
             libs: ["wayland-server", "xkbcommon", "pangocairo-1.0", "pango-1.0", "cairo", "gobject-2.0", "fontconfig",
-                "seat", "drm", "gbm", "EGL", "GLESv2", "input", "udev", "display-info", "Xcursor", "xcb", "xcb-xfixes"
+                "seat", "drm", "gbm", "EGL", "GLESv2", "input", "udev", "display-info", "Xcursor", "xcb", "xcb-xfixes", "xcb-composite"
             ]
         }
     }

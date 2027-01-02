@@ -335,7 +335,7 @@ Modern `Xwayland` pairs X11 windows with `wl_surface`s via **`xwayland-shell-v1`
 
 ### 3.3 X11 Window Identity, IPC Parity & i3 Test Suite Unlock
 
-To pass Sway's criteria engine and unlock the 242-file i3 X11 test suite, `src/xwayland/xwm.blood` reads and updates the following X11 properties via `xcb-icccm` / `xcb-ewmh` on map and `XCB_PROPERTY_NOTIFY`:
+To pass Sway's criteria engine and unlock the 242-file i3 X11 test suite, `src/xwayland/xwm.blood` reads and updates the following X11 properties on map and `XCB_PROPERTY_NOTIFY`. It decodes them itself, from core `xcb_get_property` replies that it polls for (`xcb_poll_for_reply`), so a hung Xwayland never blocks the event loop on one. Nor does it on a request: nothing is sent or flushed while the socket is full, and an Xwayland that leaves it full for 10 seconds is killed and replaced:
 
 | X11 Property / Atom | Sway `GET_TREE` JSON Field | Sway Criteria Key | Notes |
 |---|---|---|---|

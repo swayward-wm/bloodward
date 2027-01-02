@@ -34,9 +34,13 @@ struct Instruction {
     server_request: bool = false
 }
 
-/// A visible client that has to commit before the flight can land. `serial` is known once the
+/// What shows that a client has drawn its new box. X11 has no configure serials, so there the size
+/// of the buffer has to do.
+/// ref: sway/desktop/transaction.c:transaction_notify_view_ready_by_geometry
+@derive(Copy, Eq) enum Proof { Serial(u32), Size(i32, i32) }
+/// A visible client that has to commit before the flight can land. The serial is known once the
 /// configure is out.
-@derive(Copy) struct Waiter { container: std.SlotMap.Key<Container>, serial: Option<u32> = .None }
+@derive(Copy) struct Waiter { container: std.SlotMap.Key<Container>, proof: Option<Proof> = .None }
 
 /// The one transaction in flight, frozen. It pins every node it names until `release` consumes it.
 linear struct PendingTxnToken { epoch: u64, deadline: u64, instructions: Vec<Instruction> }
@@ -121,14 +125,17 @@ priv fn first_children(t: Tree, stack: Vec<NodeRef>) -> Map<NodeRef, std.SlotMap
 /// Records the serial that a configure went out with. One from an older transaction is ignored.
 pub fn Barrier.configured(mut b: Barrier, c: Configure, serial: u32) {
     if c.epoch != b.epoch { return }
-    for w in mut b.waiters { if w.container == c.container { w.serial = .Some(serial) } }
+    for w in mut b.waiters { if w.container == c.container { w.proof = .Some(.Serial(serial)) } }
 }
 
 /// Call for every commit of a mapped surface, with the configure serial that it consumed;
 /// an ack alone proves nothing. Returns whether the barrier was waiting for this commit.
 /// ref: sway/desktop/transaction.c:transaction_notify_view_ready_by_serial
-pub fn Barrier.committed(mut b: Barrier, mut t: Tree, k: std.SlotMap.Key<Container>, serial: u32, now: u64) -> bool {
-    let .Some(i) = b.waiters.find_index { w => w.container == k && w.serial == .Some(serial) } else {
+pub fn Barrier.committed(mut b: Barrier, mut t: Tree, k: std.SlotMap.Key<Container>, serial: u32, now: u64) -> bool { b.proved(mut t, k, .Serial(serial), now) }
+/// The same for every commit of an X11 window, with the size of its buffer.
+pub fn Barrier.drew(mut b: Barrier, mut t: Tree, k: std.SlotMap.Key<Container>, width: i32, height: i32, now: u64) -> bool { b.proved(mut t, k, .Size(width, height), now) }
+priv fn Barrier.proved(mut b: Barrier, mut t: Tree, k: std.SlotMap.Key<Container>, proof: Proof, now: u64) -> bool {
+    let .Some(i) = b.waiters.find_index { w => w.container == k && w.proof == .Some(proof) } else {
         if b.waiters.any({ w => w.container == k }) && t.containers_map.get_view(k) is .Some(c) && c.view_id is .Some(view) { b.unseen.push(view) }
         return false
     }
@@ -174,13 +181,20 @@ priv fn Barrier.promote(mut b: Barrier, t: Tree, now: u64) -> PendingTxnToken {
         let .Some(c) = t.containers_map.get_view(k) else { continue }
         let .Some(view_id) = c.view_id else { continue }
         let (from, new) = (c.current.content, to.content)
-        // ref: sway/desktop/transaction.c:should_configure. Clients do not learn their position.
-        if c.destroying || !i.server_request || (from.width == new.width && from.height == new.height) { continue }
+        // X11 clients also learn their position, and only whole pixels. One that only moves has nothing
+        // new to draw, so nothing waits for it. Wayland clients do not learn their position.
+        // ref: sway/desktop/transaction.c:should_configure
+        let (old, want) = (pixels(from), pixels(new))
+        let (resized, moved) = if c.x11 is .Some(_) { ((old.width, old.height) != (want.width, want.height), (old.x, old.y) != (want.x, want.y)) } else { (from.width != new.width || from.height != new.height, false) }
+        if c.destroying || !i.server_request || !(resized || moved) { continue }
         b.configures.push(Configure { epoch: b.epoch, container: k, view_id, content: new })
-        if t.view_is_visible(k) { b.waiters.push(Waiter { container: k }) }
+        if resized && t.view_is_visible(k) { b.waiters.push(Waiter { container: k, proof: if c.x11 is .Some(_) { .Some(.Size(want.width, want.height)) } else { .None } }) }
     }
     PendingTxnToken { epoch: b.epoch, deadline: now + TXN_TIMEOUT_NS, instructions: move list }
 }
+
+/// A box as X11 sees it.
+pub fn pixels(r: FRect) -> Rect { .{ x: r.x.to_i32_sat(), y: r.y.to_i32_sat(), width: r.width.to_i32_sat(), height: r.height.to_i32_sat() } }
 
 /// ref: sway/desktop/transaction.c:transaction_apply
 priv fn Barrier.apply(mut b: Barrier, move f: PendingTxnToken, mut t: Tree) {

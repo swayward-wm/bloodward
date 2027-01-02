@@ -19,7 +19,7 @@ const FRAME_NS: u64 = 16_000_000
 /// Handles queued events, and whatever handling and flushing them queues, until none are
 /// left. The poller must never wait with events queued: a flush that hits a dead socket
 /// destroys its client and removes the fd that would have woken us.
-priv fn drain(q: u64, mut s: wayland.State, mut session: command.Session, mut barrier: tree.Barrier, mut input: backend.input.Input, mut desk: backend.outputs.State, lit: Option<Vec<u64>>, move spare: ffi.Batch) -> ffi.Batch needs { ffi.Egl, backend.input.Deliver, backend.input.Knobs, ffi.Libinput, wayland.Peer, std.sys.Clock } {
+priv fn drain(q: u64, mut s: wayland.State, mut session: command.Session, mut barrier: tree.Barrier, mut input: backend.input.Input, mut desk: backend.outputs.State, lit: Option<Vec<u64>>, move spare: ffi.Batch) -> ffi.Batch needs { ffi.Egl, ffi.Xcb, std.Unsafe, std.os.Libc, backend.input.Deliver, backend.input.Knobs, ffi.Libinput, wayland.Peer, std.sys.Clock } {
     let batch = ffi.queue_swap(q, move spare)
     while true {
         if batch.events.is_empty() {
@@ -38,27 +38,38 @@ priv fn drain(q: u64, mut s: wayland.State, mut session: command.Session, mut ba
 priv fn clock_ms() -> u32 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000 & 0xffff_ffff).to_u32() }
 
 /// Lays windows out after a batch of changes, and sends each the configure it needs.
-priv fn publish(mut s: wayland.State, mut session: command.Session, mut barrier: tree.Barrier, mut input: backend.input.Input, mut desk: backend.outputs.State, lit: Option<Vec<u64>>) needs { backend.input.Deliver, backend.input.Knobs, ffi.Libinput, wayland.Peer, std.sys.Clock } {
+priv fn publish(mut s: wayland.State, mut session: command.Session, mut barrier: tree.Barrier, mut input: backend.input.Input, mut desk: backend.outputs.State, lit: Option<Vec<u64>>) needs { ffi.Xcb, std.Unsafe, std.os.Libc, backend.input.Deliver, backend.input.Knobs, ffi.Libinput, wayland.Peer, std.sys.Clock } {
     protocols.xdg_shell.reap(mut s)
+    xwayland.xwm.sync(mut s)
     // A taskbar that asked before the lock has to ask again after it.
     Vec.drain_with(std.mem.take(mut s.toplevels.requests)) { move r => if s.lock_gate.allows_normal() { session.taskbar(move r) } }
-    for r in protocols.activation.resolve(mut s.activation, s.lock_gate, std.sys.Clock.now()) { activate(mut session, r) }
+    for r in protocols.activation.resolve(mut s.activation, s.lock_gate, std.sys.Clock.now()) { session.activate(r.view, r.grade) }
     backend.outputs.sync(mut desk, mut s, mut session, lit)
+    if !s.lock_gate.allows_normal() { s.shell.updates.retain { u => !(u.change is .Activate) } }
     session.sync(mut s.shell, mut barrier, std.sys.Clock.now())
-    protocols.xdg_shell.set_states(mut s.shell) { view => let (active, fullscreen) = session.view_state(view); .{ active, fullscreen, tiled: session.is_tiled(view), csd: session.draws_csd(view) } }
-    protocols.foreign_toplevel.sync(mut s) { view => session.view_outputs(barrier, view) }
+    for view in std.mem.take(mut session.closing) { if !xwayland.xwm.close(mut s.xwm, view) { protocols.xdg_shell.close(s.shell, view) } }
+    protocols.xdg_shell.set_states(mut s.shell) { view => flags_of(session, view) }
+    xwayland.xwm.set_states(mut s.xwm) { view => .{ urgent: session.is_urgent(view), ..flags_of(session, view) } }
+    protocols.foreign_toplevel.sync(mut s, { view => flags_of(session, view) }, { view => session.view_outputs(barrier, view) })
     // A client that waits for a frame callback would not answer a configure before the next frame.
     // ref: sway/desktop/transaction.c:transaction_commit, sway/desktop/xdg_shell.c:handle_commit
-    for view in std.mem.take(mut barrier.unseen) { protocols.xdg_shell.frame_done(mut s, view, clock_ms()) }
-    for c in std.mem.take(mut barrier.configures) {
-        protocols.xdg_shell.frame_done(mut s, c.view_id, clock_ms())
+    for view in std.mem.take(mut barrier.unseen) { wayland.view_frame_done(mut s, view, clock_ms()) }
+    // An X11 window that draws its new size already lets the transaction land, and the next one start.
+    while !barrier.configures.is_empty() { for c in std.mem.take(mut barrier.configures) {
+        wayland.view_frame_done(mut s, c.view_id, clock_ms())
+        if xwayland.xwm.configure(mut s, c.view_id, c.content) is .Some((width, height)) { let _ = barrier.drew(mut session.tree, c.container, width, height, std.sys.Clock.now()) }
         if protocols.xdg_shell.resize(mut s, c.view_id, c.content.width.to_i32(), c.content.height.to_i32()) is .Some(serial) { barrier.configured(c, serial) }
-    }
+    } }
     protocols.xdg_shell.flush_configures(mut s)
     backend.outputs.place_surfaces(mut s, session, barrier)
     input.refresh(mut s, mut session, barrier, clock_ms())
     settle(mut s, session, barrier, lit)
     input.warp(mut s, mut session, barrier, clock_ms())
+    xwayland.xwm.settle(mut s, session, barrier)
+}
+priv fn flags_of(session: command.Session, view: u64) -> protocols.xdg_shell.ToplevelFlags {
+    let (active, fullscreen) = session.view_state(view)
+    .{ active, fullscreen, tiled: session.is_tiled(view), csd: session.draws_csd(view) }
 }
 
 /// What the desktop protocols make of the outputs and the focus, now that both are settled.
@@ -77,14 +88,6 @@ priv fn settle(mut s: wayland.State, session: command.Session, barrier: tree.Bar
     protocols.shortcuts_inhibit.sync(mut s) { view => !(session.views.lookup(view) is .Some(k) && session.tree.containers_map.get_view(k) is .Some(c) && c.options.shortcuts == .Disable) }
     let hold = protocols.idle.inhibited(s) { view => !session.view_outputs(barrier, view).is_empty() }
     protocols.idle.sync(mut s.idle, hold, std.sys.Clock.now())
-}
-
-/// A window asks for the focus. The user's settings decide what it gets.
-/// ref: sway/tree/view.c:view_request_activate, view_request_urgent
-priv fn activate(mut session: command.Session, r: protocols.activation.Request) needs { backend.input.Deliver } {
-    let .Some(k) = session.views.lookup(r.view) else { return }
-    let focus = match session.settings.options.focus_on_activation { .None => return, .Urgent => false, .Focus => true, .Smart => session.tree.view_is_visible(k) }
-    if focus && r.grade == .Focus { session.taskbar(.{ view: r.view, action: .Activate }) } else { session.tree.set_urgent(k, true) }
 }
 
 /// The DRM snapshot owns physical mode selection. Preserve existing output numbers
@@ -191,7 +194,7 @@ priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayl
     defer std.os.close_quiet(move children)
     let xwl = xwayland.Server.open(session.settings.xwayland, mut poller)
     defer xwl.close()
-    xwl.turn(mut s.xwl_shell, ready, std.sys.Clock.now(), mut poller)
+    xwl.turn(mut s, ready, std.sys.Clock.now(), mut poller)
     session.start_config()
     let more = ipc_server.turn(mut session, mut poller, FD_IPC, ready)?
     while session.running {
@@ -211,7 +214,7 @@ priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayl
         timers.set(SLOT_FLIP_RETRY, match backend { .Drm(d) => d.retry_deadline(), .Headless => .None })
         timers.set(SLOT_KEY_REPEAT, input.router.deadline())
         timers.set(SLOT_IDLE, protocols.idle.deadline(s.idle))
-        timers.set(SLOT_XWAYLAND, xwl.deadline())
+        timers.set(SLOT_XWAYLAND, xwl.deadline(s.xwm))
         let wants_frame = match backend { .Drm(d) => d.wants_frame(s), .Headless => wayland.compositor.wants_frame(s) }
         if timers.due_of(SLOT_FRAME) is .None && wants_frame {
             timers.set(SLOT_FRAME, .Some(std.sys.Clock.now() + FRAME_NS))
@@ -226,7 +229,7 @@ priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayl
         let _ = timers.take_fired(SLOT_IDLE)
         let _ = timers.take_fired(SLOT_XWAYLAND)
         xwl.reap_children(children.borrow(), ready)
-        xwl.turn(mut s.xwl_shell, ready, std.sys.Clock.now(), mut poller)
+        xwl.turn(mut s, ready, std.sys.Clock.now(), mut poller)
         if timers.take_fired(SLOT_KEY_REPEAT) { input.router.repeat_due(s, mut session, std.sys.Clock.now()) }
         if ready.any({ e => e.token.raw == FD_WAYLAND }) { let _ = wl.Shim.dispatch() }
         if timers.take_fired(SLOT_FRAME) {

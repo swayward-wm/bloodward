@@ -25,7 +25,7 @@ pub enum Action {
     /// Where the client draws the window's entry, on its own `surface`. Empty means nowhere.
     SetRectangle { surface: u64, x: i32, y: i32, width: i32, height: i32 }
 }
-/// `view` is the window's xdg_surface, as in `xdg_shell.Update`.
+/// `view` is the same as in `xdg_shell.Update`.
 pub struct Request { pub view: u64, pub action: Action }
 
 @derive(Copy)
@@ -137,9 +137,9 @@ fn wire_states(focus: Focus, shown: Presentation, version: i32) -> Vec<u8> {
 
 /// Tells clients what changed since the last call. `outputs` answers the numbers of the outputs
 /// that show a view.
-/// Call after `xdg_shell.set_states`, which settles the focus and fullscreen state.
+/// `state` answers what the tree made of an X11 window. The others have it from `xdg_shell.set_states`, so call this after that.
 /// ref: sway/tree/view.c:handle_outputs_update
-pub fn sync(mut s: bloodward.wayland.State, outputs: u64 -> Vec<u64>) needs { bloodward.wl.Shim } {
+pub fn sync(mut s: bloodward.wayland.State, state: u64 -> bloodward.protocols.xdg_shell.ToplevelFlags, outputs: u64 -> Vec<u64>) needs { bloodward.wl.Shim } {
     let next: Vec<Window> = []
     for x in s.shell.surfaces {
         if !(x.state is .Mapped(_)) || x.popup is .Some(_) { continue }
@@ -149,6 +149,14 @@ pub fn sync(mut s: bloodward.wayland.State, outputs: u64 -> Vec<u64>) needs { bl
             focus: if x.flags.active { .Activated } else { .Inactive }
             presentation: if x.flags.fullscreen { .Fullscreen } else { .Normal }
             parent: if parent is .Some(i) { .Some(s.shell.surfaces[i].raw) } else { .None }
+        } })
+    }
+    // ref: sway/sway/tree/view.c:view_map. The class stands in for the app_id that X11 has not.
+    for x in bloodward.xwayland.xwm.entries(s.xwm) {
+        let flags = state(x.view)
+        next.push(Window { view: x.view, facts: Facts {
+            title: .Some(x.title.clone()), app_id: x.class.clone(), outputs: outputs(x.view), parent: x.parent
+            focus: if flags.active { .Activated } else { .Inactive }, presentation: if flags.fullscreen { .Fullscreen } else { .Normal }
         } })
     }
     for w in s.toplevels.windows {
@@ -254,7 +262,7 @@ test "foreign toplevel requests reach open windows only" {
         gone(mut s, bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1, 1)
         gone(mut s, bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1, 2)
         assert s.toplevels.managers.is_empty() && s.toplevels.windows[0].handles.len() == 1
-        sync(mut s) { _ => [] } // the shell has no such window
+        sync(mut s, { _ => .{} }, { _ => [] }) // the shell has no such window
         on_handle(mut s, 9, .{ raw: 3 }, .Close)
         assert s.toplevels.windows.is_empty() && s.toplevels.requests.len() == 1
     }
@@ -279,12 +287,12 @@ test "foreign toplevel text that is set but empty reaches old and new clients" {
     provide { bloodward.wl.Shim } {
         let s = bloodward.wayland.State.new(false)
         s.shell.surfaces.push(.{ raw: 5, wl: 6, base: 7, role: 8, state: .Mapped(.Idle) })
-        sync(mut s) { _ => [] }
+        sync(mut s, { _ => .{} }, { _ => [] })
         let unset = s.toplevels.windows[0].facts.clone()
         assert notices(.None, unset) == [.States(.Inactive, .Normal), .Parent(.None)]
         bloodward.protocols.xdg_shell.on_toplevel(mut s, 9, .{ raw: 8 }, .SetTitle { title: "" })
         bloodward.protocols.xdg_shell.on_toplevel(mut s, 9, .{ raw: 8 }, .SetAppId { app_id: "" })
-        sync(mut s) { _ => [] }
+        sync(mut s, { _ => .{} }, { _ => [] })
         let empty = s.toplevels.windows[0].facts.clone()
         assert notices(.Some(unset), empty) == [.Title(""), .AppId("")]
         assert notices(.None, empty) == [.Title(""), .AppId(""), .States(.Inactive, .Normal), .Parent(.None)]

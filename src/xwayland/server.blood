@@ -13,6 +13,8 @@ const DISPLAY_PIPE: u64 = 23
 const WM: u64 = 24
 const SOCK_DIR: str = "/tmp/.X11-unix"
 const START_TIMEOUT: u64 = 10_000_000_000
+/// How long the socket of the window manager may stay full before Xwayland counts as hung.
+const STALL_TIMEOUT: u64 = 10_000_000_000
 const STABLE: u64 = 5_000_000_000
 const MAX_RETRIES: u32 = 3
 
@@ -46,17 +48,18 @@ struct Starting {
     child: std.os.Fd
     pipe: std.os.Fd
     wm: std.os.Fd
-    handshake: Option<std.sys.Thread<Option<Wm>>> = .None
+    handshake: Option<std.sys.Thread<Option<xwm.Wm>>> = .None
     line: Vec<u8> = []
     until: u64
 }
 
 struct Ready {
     child: std.os.Fd
-    wm: Wm
+    wm: xwm.Wm
     since: u64
     lost: Option<u64> = .None
-    again: bool = false
+    /// When to give up on an Xwayland that does not read. Set while we wait for room in the socket.
+    stuck: Option<u64> = .None
 }
 
 enum XwlState {
@@ -295,76 +298,10 @@ priv fn Starting.register(p: Starting, mut poller: std.sys.Poller) needs { std.s
     register(mut poller, p.pipe.borrow(), DISPLAY_PIPE)?
 }
 
-priv fn check_request(c: bloodward.ffi.XcbConnection, cookie: bloodward.ffi.XcbCookie) needs { bloodward.ffi.Xcb } fails { StartError } {
-    if bloodward.ffi.Xcb.request_check(c, move cookie) is .Some(error) {
-        bloodward.ffi.Xcb.free(error)
-        fail StartError.WmSetup
-    }
-}
-
-priv fn intern(c: bloodward.ffi.XcbConnection, name: std.ffi.CStr) -> u32 needs { bloodward.ffi.Xcb } fails { StartError } {
-    let request = bloodward.ffi.Xcb.intern_atom(c, 0, name.len().to_u16(), name)
-    let .Some(reply) = bloodward.ffi.Xcb.intern_atom_reply(c, move request, .None) else { fail StartError.WmSetup }
-    bloodward.ffi.Xcb.reply_atom(reply)
-}
-
-@derive(Copy) struct Wm { conn: bloodward.ffi.XcbConnection, root: u32, serial: u32, legacy: u32 }
-
-priv fn Wm.drain(wm: Wm, mut shell_state: shell.State) -> bool needs { bloodward.ffi.Xcb, std.Unsafe } {
-    // XCB may already have queued events while reading the setup replies.
-    // Limit the work in a turn so an event flood cannot starve other clients.
-    for _ in 0..256 {
-        let .Some(event) = bloodward.ffi.Xcb.poll_for_event(wm.conn) else { return false }
-        defer bloodward.ffi.Xcb.free(event)
-        let e = std.ffi.Ptr.from_raw<bloodward.ffi.XcbEvent>(event.raw()).read()
-        match e.response_type & 0x7f {
-            16 => shell_state.window_created(e.second), // CreateNotify
-            17 => shell_state.window_gone(e.second, true), // DestroyNotify
-            18 => shell_state.window_gone(e.second, false), // UnmapNotify
-            19 => shell_state.window_mapped(e.second), // MapNotify; granting MapRequest is p4-xwm
-            21 => if e.words[0] == wm.root { shell_state.window_created(e.second) } else { shell_state.window_gone(e.second, true) },
-            33 if e.detail == 32 && e.second == wm.serial => shell_state.window_offer(e.first, .Serial(shell.serial(e.words[0], e.words[1]))),
-            33 if e.detail == 32 && e.second == wm.legacy => shell_state.window_offer(e.first, .Legacy(e.words[0])),
-            _ => {},
-        }
-    }
-    true
-}
-
-priv fn connect_wm(move fd: std.os.Fd, mode: Mode) -> Wm needs { bloodward.ffi.Xcb } fails { StartError } {
-    let c = bloodward.ffi.Xcb.connect_to_fd(std.os.into_raw(move fd), .None)
-    errdefer bloodward.ffi.Xcb.disconnect(c)
-    if bloodward.ffi.Xcb.connection_error(c) != 0 { fail StartError.WmSetup }
-    let .Some(setup) = bloodward.ffi.Xcb.get_setup(c) else { fail StartError.WmSetup }
-    let root = bloodward.ffi.Xcb.setup_root(setup)
-    if root == 0 { fail StartError.WmSetup }
-    check_request(c, bloodward.ffi.Xcb.change_window_attributes_checked(c, root, 1 << 11, [(1 << 20) | (1 << 19)]))?
-    for atom in [c"WM_PROTOCOLS", c"WM_DELETE_WINDOW", c"UTF8_STRING", c"_NET_WM_NAME"] {
-        let _ = intern(c, atom)?
-    }
-    let (serial, legacy) = (intern(c, c"WL_SURFACE_SERIAL")?, intern(c, c"WL_SURFACE_ID")?)
-    // ref: wlroots/xwayland/xwm.c:xwm_create. In lazy mode the WM must not
-    // count as an active client, or -terminate never fires.
-    if mode == .Lazy && bloodward.ffi.Xcb.xfixes_present(c) != 0 {
-        let cookie = bloodward.ffi.Xcb.xfixes_query_version(c, 6, 0)
-        let .Some(reply) = bloodward.ffi.Xcb.xfixes_query_version_reply(c, move cookie, .None) else { fail StartError.WmSetup }
-        if bloodward.ffi.Xcb.xfixes_reply_major(reply) >= 6 {
-            check_request(c, bloodward.ffi.Xcb.xfixes_set_client_disconnect_mode_checked(c, bloodward.ffi.XCB_XFIXES_CLIENT_DISCONNECT_FLAGS_TERMINATE))?
-        }
-    }
-    // ref: xserver/hw/xwayland/xwayland.c:wm_selection_callback. The displayfd
-    // tells us to connect the WM, but Xwayland only accepts clients after WM_S0.
-    let owner = bloodward.ffi.Xcb.generate_id(c)
-    check_request(c, bloodward.ffi.Xcb.create_window_checked(c, 0, owner, root, 0, 0, 1, 1, 0, 2, 0, 0, []))? // InputOnly
-    check_request(c, bloodward.ffi.Xcb.set_selection_owner_checked(c, owner, intern(c, c"WM_S0")?, 0))?
-    if bloodward.ffi.Xcb.connection_error(c) != 0 { fail StartError.WmSetup }
-    Wm { conn: c, root, serial, legacy }
-}
-
-priv fn handshake_worker(move arg: (std.os.Fd, std.os.Fd, Mode)) -> Option<Wm> needs { bloodward.ffi.Xcb, std.os.Libc } {
+priv fn handshake_worker(move arg: (std.os.Fd, std.os.Fd, Mode)) -> Option<xwm.Wm> needs { bloodward.ffi.Xcb, std.os.Libc } {
     let (fd, done, mode) = move arg
     defer std.os.close_quiet(move done) // HUP tells the loop there is no more XCB work to wait for
-    try connect_wm(move fd, mode)
+    try xwm.connect(move fd, mode)
 }
 
 priv fn Starting.begin_wm(mut p: Starting, mode: Mode, mut poller: std.sys.Poller) needs { std.sys.Threads, bloodward.ffi.Xcb, std.os.Libc, std.sys.ProcSys, std.sys.Poll } fails { std.os.Errno, std.sys.IoError } {
@@ -508,8 +445,9 @@ pub fn Server.close(move s: Server) needs { Platform, bloodward.ffi.Xcb, bloodwa
     }
 }
 
-pub fn Server.deadline(s: Server) -> Option<u64> {
-    match s.state { .Starting { process, .. } => .Some(process.until), .Recovering { until, .. } => .Some(until), .Ready { process, .. } => if process.again { .Some(0) } else { process.lost }, _ => .None }
+/// The window manager may have more to read, or a full socket to wait for, whatever the poller says.
+pub fn Server.deadline(s: Server, x: xwm.State) -> Option<u64> {
+    match s.state { .Starting { process, .. } => .Some(process.until), .Recovering { until, .. } => .Some(until), .Ready { process, .. } => if process.lost.is_some() { process.lost } else if x.stuck != process.stuck.is_some() || x.behind && !x.stuck { .Some(0) } else { process.stuck }, _ => .None }
 }
 
 priv fn retry(mut failures: u32, move d: Display, now: u64) -> XwlState needs { Platform, std.os.Libc, std.sys.Stdio } {
@@ -531,7 +469,7 @@ priv fn recover(mut failures: u32, move d: Display, now: u64, exit: Option<std.s
     retry(mut failures, move d, now)
 }
 
-priv fn launch(mut failures: u32, mut shell_state: shell.State, move d: Display, mode: Mode, now: u64, mut poller: std.sys.Poller) -> XwlState needs { Platform, bloodward.wl.Shim, bloodward.ffi.Xcb, std.os.Libc, std.sys.Unix, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.sys.Poll } {
+priv fn launch(mut failures: u32, mut w: bloodward.wayland.State, move d: Display, mode: Mode, now: u64, mut poller: std.sys.Poller) -> XwlState needs { Platform, bloodward.wl.Shim, bloodward.ffi.Xcb, std.os.Libc, std.sys.Unix, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.sys.Poll } {
     let started = try {
         let p = start(d, mode, now)?
         errdefer { p.close(); bloodward.wl.Shim.xwayland_drop() }
@@ -539,28 +477,29 @@ priv fn launch(mut failures: u32, mut shell_state: shell.State, move d: Display,
         move p
     } catch { StartError.Spawn(code) => { std.sys.Stdio.eprintln("bloodward: cannot spawn Xwayland (errno $code)"); return retry(mut failures, move d, now) },
         _ => { std.sys.Stdio.eprintln("bloodward: could not set up Xwayland process"); return retry(mut failures, move d, now) } }
-    shell_state.activate(started.client)
+    w.xwl_shell.activate(started.client)
     .Starting { display: move d, process: move started }
 }
 
-priv fn drop_client(mut shell_state: shell.State) needs { bloodward.wl.Shim } {
+priv fn drop_client(mut w: bloodward.wayland.State) needs { bloodward.wl.Shim } {
     bloodward.wl.Shim.xwayland_drop()
-    shell_state.activate(0)
+    w.xwl_shell.activate(0)
+    xwm.reset(mut w)
 }
 
-pub fn Server.turn(mut s: Server, mut shell_state: shell.State, events: [std.sys.PollEvent], now: u64, mut poller: std.sys.Poller) needs { std.sys.Threads, Platform, bloodward.ffi.Xcb, bloodward.wl.Shim, std.Unsafe, std.os.Libc, std.sys.Unix, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.sys.Poll } {
+pub fn Server.turn(mut s: Server, mut w: bloodward.wayland.State, events: [std.sys.PollEvent], now: u64, mut poller: std.sys.Poller) needs { std.sys.Threads, Platform, bloodward.ffi.Xcb, bloodward.wl.Shim, std.Unsafe, std.os.Libc, std.sys.Unix, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.sys.Poll } {
     let state = move s.state
     let exit = std.mem.take(mut s.exit)
     s.state = match move state {
         .Disabled => .Disabled,
         .Lazy(d) => {
             if !has_event(events, LISTENER) && !has_event(events, ABSTRACT) { .Lazy(move d) }
-            else if (try unlisten(d, mut poller)).is_ok() { launch(mut s.failures, mut shell_state, move d, s.mode, now, mut poller) }
+            else if (try unlisten(d, mut poller)).is_ok() { launch(mut s.failures, mut w, move d, s.mode, now, mut poller) }
             else { d.close(); clear_env(); .Disabled }
         },
         .Recovering { display, until } => {
             if now < until { .Recovering { display: move display, until } }
-            else if s.mode == .Force { launch(mut s.failures, mut shell_state, move display, s.mode, now, mut poller) }
+            else if s.mode == .Force { launch(mut s.failures, mut w, move display, s.mode, now, mut poller) }
             else if (try listen(display, mut poller)).is_ok() { .Lazy(move display) }
             else { display.close(); clear_env(); .Disabled }
         },
@@ -582,32 +521,39 @@ pub fn Server.turn(mut s: Server, mut shell_state: shell.State, events: [std.sys
                 .Invalid => {
                     std.sys.Stdio.eprintln("bloodward: Xwayland failed to become ready on :${display.number}")
                     process.close()
-                    drop_client(mut shell_state)
+                    drop_client(mut w)
                     retry(mut s.failures, move display, now)
                 },
                 .Complete => try {
                     let p = process.finish(now, mut poller)?
-                    p.again = p.wm.drain(mut shell_state)
+                    xwm.start(mut w, p.wm)
+                    let _ = xwm.pump(mut w)
                     std.sys.Stdio.eprintln("bloodward: Xwayland ready on :${display.number}")
                     .Ready { display: move display, process: move p }
-                } catch { _ => { drop_client(mut shell_state); std.sys.Stdio.eprintln("bloodward: Xwayland WM setup failed"); retry(mut s.failures, move display, now) } },
+                } catch { _ => { drop_client(mut w); std.sys.Stdio.eprintln("bloodward: Xwayland WM setup failed"); retry(mut s.failures, move display, now) } },
             }
         },
         .Ready { display, process } => {
-            if (has_event(events, WM) || process.again) && process.lost.is_none() {
+            if (has_event(events, WM) || w.xwm.behind || process.stuck.is_some()) && process.lost.is_none() {
                 let fd = bloodward.ffi.Xcb.get_file_descriptor(process.wm.conn)
-                process.again = process.wm.drain(mut shell_state)
+                let _ = xwm.pump(mut w)
                 if bloodward.ffi.Xcb.connection_error(process.wm.conn) != 0 {
                     try { std.sys.Poll.deregister(mut poller, fd)? } catch { e => std.sys.Stdio.eprintln("bloodward: cannot stop polling Xwayland WM: $e") }
-                    process.again = false
+                    w.xwm.behind = false
                     // EOF can precede waitid status during a clean shutdown.
                     process.lost = .Some(now + 1_000_000_000)
+                } else if w.xwm.stuck != process.stuck.is_some() {
+                    // Events wait as well then, so do not let them wake us.
+                    try { std.sys.Poll.modify(mut poller, fd, .{ raw: WM }, std.sys.Interest.of(if w.xwm.stuck { .Writable } else { .Readable }))? } catch { e => std.sys.Stdio.eprintln("bloodward: cannot change polling of Xwayland WM: $e") }
+                    process.stuck = if w.xwm.stuck { .Some(now + STALL_TIMEOUT) } else { .None }
                 }
             }
-            if exit.is_some() || (process.lost ?? std.u64.MAX) <= now {
+            let hung = process.lost.is_none() && (process.stuck ?? std.u64.MAX) <= now
+            if hung { std.sys.Stdio.eprintln("bloodward: Xwayland hangs on :${display.number}") }
+            if hung || exit.is_some() || (process.lost ?? std.u64.MAX) <= now {
                 if now - process.since >= STABLE { s.failures = 0 }
                 process.close()
-                drop_client(mut shell_state)
+                drop_client(mut w)
                 recover(mut s.failures, move display, now, exit)
             } else { .Ready { display: move display, process: move process } }
         },

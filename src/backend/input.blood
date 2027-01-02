@@ -391,7 +391,7 @@ priv fn pick_button(all: [bloodward.command.Binding], buttons: Vec<u32>, press: 
         let (.Keysym(k) | .Keycode(k)) = candidate.kind else { continue }
         let .Pointer { titlebar, body } = k.target else { continue }
         let here = match under {
-            .Nothing | .Lock(_) | .Layer { .. } => false
+            .Nothing | .Lock(_) | .Layer { .. } | .Menu(_) => false
             .Workspace(_) => titlebar && body == .Window
             .Window { part, .. } => match part { .Titlebar => titlebar, .Border => body != .None, .Contents => body == .Window }
         }
@@ -467,15 +467,17 @@ priv fn announce(mut session: bloodward.command.Session, b: bloodward.command.Bi
     Lock(Spot)
     /// A panel, or something that hangs on it.
     Layer { root: bloodward.wl.WlSurface, spot: Spot }
+    /// An X11 menu or the like, which no container holds.
+    Menu(Spot)
     Workspace(std.SlotMap.Key<bloodward.tree.Workspace>)
     Window { container: std.SlotMap.Key<bloodward.tree.Container>, part: Part, spot: Option<Spot> }
 }
-priv fn Under.spot(u: Under) -> Option<Spot> { match u { .Lock(spot) | .Layer { spot, .. } => .Some(spot), .Window { spot, .. } => spot, .Workspace(_) | .Nothing => .None } }
+priv fn Under.spot(u: Under) -> Option<Spot> { match u { .Lock(spot) | .Menu(spot) | .Layer { spot, .. } => .Some(spot), .Window { spot, .. } => spot, .Workspace(_) | .Nothing => .None } }
 fn Under.node(u: Under) -> Option<bloodward.tree.NodeRef> {
     match u {
         .Window { container, .. } => .Some(.Container(container)),
         .Workspace(ws) => .Some(.Workspace(ws)),
-        .Nothing | .Lock(_) | .Layer { .. } => .None,
+        .Nothing | .Lock(_) | .Layer { .. } | .Menu(_) => .None,
     }
 }
 priv fn Under.window(u: Under) -> Option<std.SlotMap.Key<bloodward.tree.Container>> { if u is .Window { container, .. } { .Some(container) } else { .None } }
@@ -512,6 +514,8 @@ priv fn look(s: bloodward.wayland.State, session: bloodward.command.Session, bar
         if layer_popup_under(s, popups, o.number, over, p) is .Some(hit) { return hit }
         if popup_under(s, session, barrier, popups, p) is .Some(hit) { return hit }
         if layer_popup_under(s, popups, o.number, below, p) is .Some(hit) { return hit }
+        if layer_under(s, o.number, [.Overlay], p) is .Some(hit) { return hit }
+        if menu_under(s, p) is .Some(hit) { return hit }
         if layer_under(s, o.number, over, p) is .Some(hit) { return hit }
         if barrier.fullscreen_global is .Some(root) { return window_under(s, session, barrier, root, p) ?? .Nothing }
         let .Some(key) = shown.active_workspace else { return layer_under(s, o.number, below, p) ?? .Nothing }
@@ -529,6 +533,12 @@ priv fn layer_under(s: bloodward.wayland.State, output: u64, kinds: Vec<bloodwar
         let all = bloodward.protocols.layer_shell.mapped(s.layer_shell, output, kind)
         while all.try_pop() is .Some(i) { if spot_in(s, i.wl, p.x - i.rect.x.to_f64(), p.y - i.rect.y.to_f64()) is .Some(spot) { return .Some(.Layer { root: .{ raw: i.wl }, spot }) } }
     }
+    .None
+}
+/// X11 menus are above fullscreen windows too. ref: sway/sway/tree/root.c:root_create
+priv fn menu_under(s: bloodward.wayland.State, p: bloodward.command.Pointer) -> Option<Under> {
+    let all = bloodward.xwayland.xwm.menus(s)
+    while all.try_pop() is .Some(m) { if spot_in(s, m.surface, p.x - m.box.x.to_f64(), p.y - m.box.y.to_f64()) is .Some(spot) { return .Some(.Menu(spot)) } }
     .None
 }
 priv fn layer_popup_under(s: bloodward.wayland.State, children: Map<u64, Vec<bloodward.protocols.xdg_shell.PopupSurface>>, output: u64, kinds: Vec<bloodward.protocols.layer_shell.Layer>, p: bloodward.command.Pointer) -> Option<Under> {
@@ -560,7 +570,7 @@ priv fn window_under(s: bloodward.wayland.State, session: bloodward.command.Sess
     let cur = c.current
     let .Some(view) = c.view_id else { return child_under(s, session, barrier, .Container(k), cur.layout, cur.geom, cur.children, p) }
     if !inside(cur.geom, p) { return .None }
-    let .Some((root, left, top)) = bloodward.protocols.xdg_shell.render_origin(s.shell, view) else { return .None }
+    let .Some((root, left, top)) = bloodward.wayland.view_origin(s, view) else { return .None }
     let spot: Option<Spot> = if inside(cur.content, p) { spot_in(s, root, p.x - cur.content.x + left.to_f64(), p.y - cur.content.y + top.to_f64()) } else { .None }
     // ref: sway/input/seatop_default.c:find_edge
     let (g, t) = (cur.geom, cur.border_thickness.to_f64())
@@ -604,7 +614,7 @@ priv fn wanted(s: bloodward.wayland.State, session: bloodward.command.Session, b
         if panel is .Some(_) { return panel }
         let .Some(.Container(k)) = session.tree.seat_focus(session.tree.default_seat) else { return .None }
         let .Some(c) = session.tree.containers_map.get_view(k) else { return .None }
-        return if c.view_id is .Some(view) && bloodward.protocols.xdg_shell.render_origin(s.shell, view) is .Some((raw, _, _)) { .Some(.{ raw }) } else { .None }
+        return if c.view_id is .Some(view) && bloodward.wayland.view_origin(s, view) is .Some((raw, _, _)) { .Some(.{ raw }) } else { .None }
     }
     let all: Vec<bloodward.wl.WlSurface> = []
     for n in s.lock_gate.surfaces.keys_view() { if bloodward.protocols.xdg_output.current(s, n) is .Some(_) && s.lock_gate.surfaces.lookup(n) is .Some(w) { all.push(w) } }
@@ -682,7 +692,7 @@ pub struct Router {
     gesture: Gesture = .Idle
     /// The surface that `follow` last gave the keyboard.
     followed: Option<bloodward.wl.WlSurface> = .None
-    /// The panel that the user went to, until the focus moves in the tree. `tree_focus` tells when.
+    /// The panel that the user went to, or the X11 menu that took the keyboard, until the focus moves in the tree. `tree_focus` tells when.
     panel: Option<bloodward.wl.WlSurface> = .None
     tree_focus: Option<bloodward.tree.NodeRef> = .None
 }
@@ -826,7 +836,10 @@ priv fn Router.travel(mut r: Router, mut s: bloodward.wayland.State, mut session
                 if bloodward.protocols.layer_shell.can_focus(s.layer_shell, root.raw) { r.visit(s, under) }
                 else { for k in session.tree.outputs { if session.tree.outputs_map.get_view(k) is .Some(o) && inside(floats(o.rect), session.pointer) && o.active_workspace is .Some(ws) { under = .Workspace(ws) } } }
             }
+            // An X11 menu keeps the keyboard until the focus moves in the tree, which `follow` sees.
+            let menu = r.panel.filter({ p => bloodward.xwayland.xwm.takes_keys(s.xwm, p.raw) })
             r.focus_on_motion(mut session, under)
+            if menu is .Some(_) { r.panel = menu }
         }
     } else {
         r.move_seat_op(mut s, mut session)
@@ -903,6 +916,7 @@ priv fn Router.click(mut r: Router, mut s: bloodward.wayland.State, mut session:
 priv fn Router.visit(mut r: Router, s: bloodward.wayland.State, under: Under) {
     match under {
         .Layer { root, .. } => if bloodward.protocols.layer_shell.can_focus(s.layer_shell, root.raw) { r.panel = .Some(root) },
+        .Menu(spot) => if bloodward.xwayland.xwm.takes_keys(s.xwm, spot.surface.raw) { r.panel = .Some(spot.surface) },
         .Window { .. } | .Workspace(_) => r.panel = .None,
         .Nothing | .Lock(_) => (),
     }
@@ -921,7 +935,7 @@ fn Router.warp(mut r: Router, mut s: bloodward.wayland.State, mut session: blood
 /// A click on a group's tab focuses what had the focus in the group last.
 fn focus_under(mut session: bloodward.command.Session, under: Under) needs { std.sys.Stdio } {
     let node: bloodward.tree.NodeRef = match under {
-        .Nothing | .Lock(_) | .Layer { .. } => return
+        .Nothing | .Lock(_) | .Layer { .. } | .Menu(_) => return
         .Workspace(k) => .Workspace(k)
         .Window { container, .. } => {
             let .Some(seat) = session.tree.seats_map.get_view(session.tree.default_seat) else { return }
@@ -991,7 +1005,8 @@ fn Router.follow(mut r: Router, mut s: bloodward.wayland.State, session: bloodwa
     let here = focus_of(session)
     if here != r.tree_focus { r.tree_focus = here; r.panel = .None }
     if std.mem.replace(mut s.layer_shell.fresh, .None) is .Some(new) && (bloodward.protocols.layer_shell.on_top(s.layer_shell, new.raw) || !(r.panel is .Some(old) && bloodward.protocols.layer_shell.on_top(s.layer_shell, old.raw))) { r.panel = .Some(new) }
-    if r.panel is .Some(p) && (!bloodward.protocols.layer_shell.can_focus(s.layer_shell, p.raw) || hidden(s, session, barrier, p.raw)) { r.panel = .None }
+    if std.mem.replace(mut s.xwm.fresh, .None) is .Some(menu) { r.panel = .Some(menu) }
+    if r.panel is .Some(p) && !bloodward.xwayland.xwm.takes_keys(s.xwm, p.raw) && (!bloodward.protocols.layer_shell.can_focus(s.layer_shell, p.raw) || hidden(s, session, barrier, p.raw)) { r.panel = .None }
     let want = wanted(s, session, barrier, r.panel)
     if want == r.followed && (want is .None || s.seat.focus.is_some()) { return }
     r.followed = want

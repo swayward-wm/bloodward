@@ -38,7 +38,7 @@ priv fn sim_fault(s: Sim, b: bloodward.tree.Barrier, now: u64) -> Option<str> {
     if s.t.check_invariants() is .Some(why) { return .Some(why) }
     if !s.t.outputs.is_empty() && s.t.focused_workspace() is .None && s.t.fullscreen_global is .None { return .Some("focus on nothing") }
     if (b.deadline() is .None) != b.waiters.is_empty() || (b.deadline() is .Some(d) && (d < now || d > now + bloodward.tree.TXN_TIMEOUT_NS)) { return .Some("deadline") }
-    for w in b.waiters { if !s.t.is_live_container(w.container) || w.serial is .None || w.serial != s.asked.lookup(w.container) { return .Some("waiter") } }
+    for w in b.waiters { if !s.t.is_live_container(w.container) || !(w.proof is .Some(.Serial(n)) && s.asked.lookup(w.container) == .Some(n)) { return .Some("waiter") } }
     // What is on screen is one whole tree, never half of an old one.
     for (k, o) in b.outputs.entries() { for w in o.workspaces { if !(s.t.workspaces_map.get_view(w) is .Some(x) && x.current.output == .Some(k)) { return .Some("torn output") } } }
     for w in s.t.workspaces_map.keys_view() { if s.t.workspaces_map.get_view(w) is .Some(x) { for list in [x.current.tiling.clone(), x.current.floating.clone()] { for k in list { if !(s.t.containers_map.get_view(k) is .Some(c) && c.current.workspace == .Some(w) && c.current.parent is .None) { return .Some("torn workspace") } } } } }
@@ -77,7 +77,7 @@ priv fn sim_wait(mut s: Sim, mut d: std.Tape, mut hits: verify.ReachTracker, mut
     loop {
         let (at, first) = (until + 1, Option<u64>.None); for i in 0..s.replies.len() { if s.replies[i].due < at { at = s.replies[i].due; first = .Some(i) } }
         let (due, now) = (b.deadline() ?? std.u64.MAX, std.sys.Clock.now()); let (early, tie) = (due < at || (due == at && d.pick(2) == 0), due == at); let next = if early { due } else { at }; if next > until { break .None }
-        std.sim.Env.advance_ns(next - now); let waits = first is .Some(i) && b.waiters.any({ w => w.container == s.replies[i].win && w.serial == .Some(s.replies[i].serial) })
+        std.sim.Env.advance_ns(next - now); let waits = first is .Some(i) && b.waiters.any({ w => w.container == s.replies[i].win && w.proof == .Some(.Serial(s.replies[i].serial)) })
         let _ = hits.sometimes(if early { "deadline first" } else { "reply first" }, tie && waits); let shown = (b.applied, sim_shown(s.t, b))
         if early { b.expire(mut s.t, next - 1); if b.deadline() != .Some(due) { break .Some("early timeout") }; b.expire(mut s.t, next); let _ = hits.sometimes("timeout", true) }
         else if first is .Some(i) { let r = s.replies[i]; let _ = s.replies.try_remove(i); if b.committed(mut s.t, r.win, r.serial, next) != waits { break .Some("answer") }; let _ = hits.sometimes(if waits { "valid reply" } else { "stale reply" }, true) }

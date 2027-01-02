@@ -39,6 +39,7 @@ pub struct State {
     pub xdg_decoration: bloodward.protocols.xdg_decoration.State
     pub xdg_output: bloodward.protocols.xdg_output.State
     pub xwl_shell: bloodward.xwayland.shell.State
+    pub xwm: bloodward.xwayland.xwm.State
 }
 
 pub fn State.new(trace: bool) -> State {
@@ -70,7 +71,7 @@ pub fn State.new(trace: bool) -> State {
         viewporter: bloodward.protocols.viewporter.State.new()
         xdg_decoration: bloodward.protocols.xdg_decoration.State.new()
         xdg_output: bloodward.protocols.xdg_output.State.new()
-        xwl_shell: .{}
+        xwl_shell: .{}, xwm: .{}
     }
 }
 
@@ -119,6 +120,18 @@ pub fn start(mut s: State, outputs: Option<str>) needs { bloodward.wl.Shim, xkb.
     bloodward.protocols.xdg_output.advertise(mut s)
     bloodward.xwayland.shell.advertise()
 }
+
+/// What to draw for a window, whichever shell it came from: its surface, and where the window starts in that.
+pub fn view_origin(s: State, view: u64) -> Option<(u64, i32, i32)> {
+    if bloodward.xwayland.xwm.surface_of(s.xwm, view) is .Some(surface) { .Some((surface, 0, 0)) } else { bloodward.protocols.xdg_shell.render_origin(s.shell, view) }
+}
+/// The smallest and the largest content that the client of a window takes. 0 is no limit.
+pub fn size_limits(s: State, view: Option<u64>) -> ((i32, i32), (i32, i32)) {
+    if view is .Some(v) && bloodward.xwayland.xwm.window_of(v) is .Some(_) { bloodward.xwayland.xwm.size_limits(s.xwm, v) } else { bloodward.protocols.xdg_shell.size_limits(s.shell, view) }
+}
+/// Answers a window's frame callbacks ahead of the next frame.
+/// ref: sway/tree/view.c:view_send_frame_done
+pub fn view_frame_done(mut s: State, view: u64, ms: u32) needs { bloodward.wl.Shim } { if view_origin(s, view) is .Some((surface, _, _)) { compositor.frame_done(mut s, surface, ms) } }
 
 /// Posts a protocol error and hangs up. `target` may be any object of `client`; if it is
 /// already gone there is no one to tell, and no EV_CLIENT_GONE would clear `dead`.

@@ -7,7 +7,7 @@ namespace bloodward.xwayland.shell
     surface: u64 = 0
     eligible: bool = false
     buffered: bool = false
-    pub visible: bool = false // p4-xwm maps this pair without waiting for another commit
+    pub visible: bool = false // `xwm.sync` maps this pair without waiting for another commit
 }
 pub fn Link.endpoint(l: Link, side: Side) -> u64 { if side == .Window { l.window } else { l.surface } }
 pub fn Link.ready(l: Link, side: Side) -> bool { if side == .Window { l.eligible } else { l.buffered } }
@@ -146,6 +146,16 @@ pub fn State.commit(mut s: State, client: u64, raw: u64, buffered: bool) {
         }
         let _ = s.roles.modify(raw) { it => it.committed = true }
     } else { s.pair.ready(.Surface, raw, buffered) }
+}
+
+/// The surface that a window shows, once both sides are ready for that.
+pub fn State.shown_through(s: State, window: u32) -> Option<u64> {
+    let row = s.pair.lookup(s.pair.key_of(.Window, window.to_u64()) ?? return .None)
+    if row.visible { .Some(row.surface) } else { .None }
+}
+pub fn State.window_at(s: State, surface: u64) -> Option<u32> {
+    let window = s.pair.lookup(s.pair.key_of(.Surface, surface) ?? return .None).window
+    if window != 0 { .Some(window.to_u32()) } else { .None }
 }
 
 pub fn State.window_created(mut s: State, window: u32) { if !s.windows.contains(window) { s.windows.insert(window, false) } }

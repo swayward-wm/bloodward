@@ -714,8 +714,9 @@ pub fn Tree.set_title_format(mut t: Tree, k: std.SlotMap.Key<Container>, format:
 /// ref: sway/tree/container.c:parse_title_format, container_build_representation
 pub fn Tree.title_text(t: Tree, k: std.SlotMap.Key<Container>) -> str {
     let .Some(c) = t.containers_map.get_view(k) else { return "" }
+    let x11 = c.x11.clone() ?? X11Window { id: 0 }
     let (view, out, rest) = (c.view_id is .Some(_), "", c.title_format.clone() ?? "%title")
-    let fields: Vec<(str, str)> = [("%title", c.title.clone()), ("%app_id", c.app_id.clone()), ("%class", ""), ("%instance", ""), ("%shell", "xdg_shell"), ("%sandbox_engine", ""), ("%sandbox_app_id", ""), ("%sandbox_instance_id", "")]
+    let fields: Vec<(str, str)> = [("%title", c.title.clone()), ("%app_id", c.app_id.clone()), ("%class", x11.class.clone() ?? ""), ("%instance", x11.instance.clone() ?? ""), ("%shell", c.shell_name()), ("%sandbox_engine", ""), ("%sandbox_app_id", ""), ("%sandbox_instance_id", "")]
     if !view { fields = [("%title", group_text(t, c.pending.layout, c.pending.children))] }
     while rest.len() > 0 {
         let at = rest.find("%") catch { std.NotFound {} => rest.len() }
@@ -734,7 +735,7 @@ priv fn group_text(t: Tree, layout: Layout, kids: Vec<std.SlotMap.Key<Container>
     let parts: Vec<str> = []
     for k in kids {
         let .Some(c) = t.containers_map.get_view(k) else { continue }
-        let name: Option<str> = if c.view_id is .None { c.representation.clone() } else if c.app_id.is_empty() { .None } else { .Some(c.app_id.clone()) }
+        let name: Option<str> = if c.view_id is .None { c.representation.clone() } else if c.x11 is .Some(x) { x.class.clone() } else if c.app_id.is_empty() { .None } else { .Some(c.app_id.clone()) }
         parts.push(name ?? "(null)")
     }
     let kind = match layout { .Horiz => "H", .Vert => "V", .Tabbed => "T", .Stacked => "S", .None => "D" }

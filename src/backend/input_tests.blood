@@ -320,6 +320,48 @@ test "lock_input delivers keys, pointer and touch to the lock client only" {
     }
 }
 
+test "lock_input X11 windows and menus have no pointer, no keyboard, no X11 focus and no picture under a lock" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, XkbState, std.os.Libc, std.sys.Host, bloodward.ffi.Pango, std.Unsafe } {
+        let q = bloodward.ffi.queue_new()
+        defer std.hot.box_drop<bloodward.ffi.Batch>(q)
+        assert bloodward.wl.Shim.open(q) >= 0
+        defer bloodward.wl.Shim.close()
+        let s = bloodward.wayland.State.new(false)
+        for (raw, client) in [(1u64, 7u64), (2, 8), (3, 7)] { bloodward.wayland.compositor.on_compositor(mut s, client, .{ raw: 90 }, .CreateSurface { id: .{ raw } }) }
+        s.lock_gate.surfaces.insert(1, .{ raw: 2 })
+        let d = desk(move s, .{ raw: 1 })?
+        defer d.close()
+        // The focused window is an X11 one, and an X11 menu hangs over all but the top left.
+        let (view, k) = (bloodward.xwayland.xwm.view_of(5), d.session.views.lookup(WINDOW) ?? fail bloodward.tree.TreeError.NotFound {})
+        d.s.shell.surfaces.clear()
+        d.session.views.insert(view, k)
+        d.session.tree.containers_map.update(k) { mut c => c.view_id = .Some(view); c.x11 = .Some(.{ id: 5 }) }?
+        d.s.xwm.windows.insert(5, .{ ownership: .Managed, stage: .Shown { surface: 1 }, box: .{}, facts: .{ id: 5 } })
+        d.s.xwm.windows.insert(6, .{ ownership: .Unmanaged, stage: .Shown { surface: 3 }, box: .{ x: 100, y: 100, width: 50, height: 50 }, facts: .{ id: 6 } })
+        d.s.xwm.menus = [6]
+        d.s.xwm.fresh = .Some(.{ raw: 3 })
+        bloodward.wayland.seat.set_capabilities(mut d.s, bloodward.wl.WL_SEAT_CAPABILITY_POINTER | bloodward.wl.WL_SEAT_CAPABILITY_KEYBOARD)
+        let (name, clip) = (d.session.physical_outputs[0].name.clone(), bloodward.tree.Rect { width: 1920, height: 1080 })
+        for phase in [bloodward.wayland.LockPhase.Open, .Arming, .Open, .Locked, .Abandoned, .Open] {
+            d.s.lock_gate.phase = phase
+            d.router.follow(mut d.s, d.session, d.barrier)
+            let keys = d.s.seat.focus.map({ move f => f.surface.raw })
+            let pointed: Vec<Option<u64>> = []
+            for (x, y) in [(50.0f64, 60.0f64), (120.0, 120.0)] { let _ = d.feed(.Place { x, y }); pointed.push(d.s.pointer.focus.map({ move f => f.surface.raw })) }
+            let drawn: Vec<u64> = []
+            for item in bloodward.render.compose(d.s, d.session, d.barrier, 1, name, 1.0, clip, .{ arrow: .Unavailable }).draws { if item is .Surface(_, img) { drawn.push(img.surface) } }
+            let aim = bloodward.xwayland.xwm.goal(d.s, d.session)
+            assert bloodward.xwayland.xwm.menus(d.s).is_empty() == (phase != .Open)
+            if phase == .Open { assert keys == .Some(3) && pointed == [Option.Some(1u64), .Some(3)] && drawn == [1u64, 3] && aim == .Window(5) }
+            else { assert keys == .Some(2) && pointed == [Option.Some(2u64), .Some(2)] && !drawn.contains(1) && !drawn.contains(3) && aim == .Locked }
+        }
+        // The menu closes, and its window has the keyboard back.
+        d.s.xwm.menus.clear()
+        d.router.follow(mut d.s, d.session, d.barrier)
+        assert d.s.seat.focus is .Some(f) && f.surface.raw == 1
+    }
+}
+
 test "input bindings match keys as Sway does" {
     provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, XkbState, std.os.Libc, std.sys.Host, bloodward.ffi.Pango, std.Unsafe } {
         let q = bloodward.ffi.queue_new()

@@ -148,6 +148,7 @@ priv fn commit(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlS
     bloodward.protocols.pointer_constraints.on_commit(mut s.pointer_constraints, me.raw)
     bloodward.protocols.xdg_shell.on_commit(mut s, client, me.raw, size)
     s.xwl_shell.commit(client, me.raw, size.is_some())
+    bloodward.xwayland.xwm.on_commit(mut s, me.raw, size)
 }
 
 /// Whether the buffer and the scale in force after this commit divide evenly.

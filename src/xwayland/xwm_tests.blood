@@ -1,0 +1,285 @@
+namespace bloodward.xwayland.xwm
+
+priv fn sample(ownership: Ownership) -> Window { .{ ownership, box: .{ x: 1, y: 2, width: 30, height: 40 }, facts: .{ id: 5 } } }
+
+test "xwm properties say what a window is" {
+    let w = sample(.Managed)
+    for (raw, instance, class) in [("xterm\0XTerm\0", Option.Some("xterm"), Option.Some("XTerm")), ("only", .None, .Some("only")), ("a\0", .Some("a"), .None), ("", .None, .None)] {
+        w.learn(.WmClass, std.bytes.of_str(raw), [])
+        assert w.facts.instance == instance && w.facts.class == class
+    }
+    w.learn(.WmName, std.bytes.of_str("old"), [])
+    w.learn(.NetWmName, std.bytes.of_str("new"), [])
+    assert w.title() == "new"
+    w.learn(.NetWmName, [], [])
+    assert w.title() == "old"
+    // Smallest 9x9 and largest 9x99, or a base size with no largest, or a list that is too short.
+    let hints = Vec.filled(18, 0u32)
+    for (i, v) in [(0u64, 48u32), (5, 9), (6, 9), (7, 9), (8, 99), (15, 4), (16, 3)] { hints[i] = v }
+    w.learn(.WmNormalHints, bytes_of(hints), [])
+    assert w.limits == ((9, 9), (9, 99)) && w.kind(.None) == .Fixed && w.kind(.Some(7)) == .Dialog { parent: view_of(7) }
+    hints[0] = 256
+    w.learn(.WmNormalHints, bytes_of(hints), [])
+    assert w.limits == ((4, 3), (0, 0)) && w.kind(.None) == .Normal
+    w.learn(.WmNormalHints, bytes_of([48]), [])
+    assert w.limits == no_limits()
+    w.learn(.NetWmState, [], [.Modal])
+    assert w.kind(.None) == .Fixed
+    w.learn(.WmHints, bytes_of([257, 0]), [])
+    assert w.focus == .Taken && w.urgent
+    w.learn(.WmHints, [], [])
+    assert w.focus == .Given && !w.urgent
+    for (flags, decorations, csd) in [(2u32, 0u32, true), (2, 1, false), (2, 2, true), (2, 10, false), (0, 0, false)] {
+        w.frame = .{}
+        w.learn(.MotifWmHints, bytes_of([flags, 0, decorations, 0, 0]), [])
+        assert w.frame.csd == csd
+    }
+    assert w.wants_keys()
+    w.learn(.NetWmWindowType, [], [.Type(.Tooltip), .Type(.Other)])
+    assert !w.wants_keys() && w.facts.types == [bloodward.tree.WindowType.Tooltip, .Other]
+    assert window_of(view_of(5)) == .Some(5) && window_of(0x7fff_ffff_0000_0005) is .None
+    assert rect_of(0xfffe_ffff, 0x0028_ffff) == .{ x: -1, y: -2, width: 65535, height: 40 }
+}
+
+test "xwm a dialog belongs to a window that is there, and never to itself" {
+    let x = State {}
+    for (id, of) in [(1u32, 2u32), (2, 3), (3, 1), (4, 1), (5, 9), (6, 6)] {
+        x.windows.insert(id, sample(.Managed))
+        let _ = x.windows.modify(id) { w => w.facts.transient_for = .Some(of) }
+    }
+    for (id, want) in [(1u32, Option<u32>.None), (2, .None), (3, .None), (4, .Some(1)), (5, .None), (6, .None)] { assert x.parent_of(id) == want }
+}
+
+test "xwm shows a window once its surface, its buffer and its properties are all there" {
+    provide { bloodward.wl.Shim } {
+        // Either side may come first, and so may the answers.
+        for order in [[0u8, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let s = bloodward.wayland.State.new(false)
+            s.xwl_shell.activate(7)
+            s.xwl_shell.modern = true
+            s.xwl_shell.window_created(5)
+            s.xwl_shell.window_mapped(5)
+            s.xwm.windows.insert(5, .{ stage: .Mapping { until: 2 }, ..sample(.Managed) })
+            s.xwl_shell.roles.insert(70, .{ object: 71, serial: 9 })
+            let _ = s.xwl_shell.drafts.insert(9)
+            for step in order {
+                sync(mut s)
+                assert s.shell.updates.is_empty() && surface_of(s.xwm, view_of(5)) is .None
+                match step { 0 => s.xwl_shell.window_offer(5, .Serial(9)), 1 => s.xwl_shell.commit(7, 70, true), _ => s.xwm.answered = 2 }
+            }
+            sync(mut s); sync(mut s)
+            assert s.shell.updates.len() == 1 && s.shell.updates[0].view == view_of(5) && s.shell.updates[0].change is .Map { from: .X11 { width: 30, height: 40, .. }, .. }
+            assert surface_of(s.xwm, view_of(5)) == .Some(70) && s.xwm.clients == [5u32]
+            on_commit(mut s, 70, .Some((8, 9)))
+            assert s.shell.updates.len() == 2 && s.shell.updates[1].change is .Drew { width: 8, height: 9 }
+            // The surface goes before the window does.
+            s.xwl_shell.surface_gone(70)
+            sync(mut s); sync(mut s)
+            assert s.shell.updates.len() == 3 && s.shell.updates[2].change is .Unmap && s.xwm.clients.is_empty()
+        }
+    }
+}
+
+test "xwm a window that X11 takes back leaves the tree, whoever manages it" {
+    let s = bloodward.wayland.State.new(false)
+    for (id, ownership) in [(5u32, Ownership.Managed), (6, .Unmanaged)] {
+        s.xwm.windows.insert(id, sample(ownership))
+        show(mut s, id, id.to_u64() + 65)
+    }
+    assert s.shell.updates.len() == 1 && menus(s).len() == 1 && s.xwm.fresh == .Some(.{ raw: 71 }) && takes_keys(s.xwm, 71) && !takes_keys(s.xwm, 70)
+    // It becomes unmanaged on screen: off the tree at once, and back as a menu with the next `sync`.
+    own(mut s, 5, .Unmanaged)
+    assert s.shell.updates.len() == 2 && s.shell.updates[1].change is .Unmap && s.xwm.clients.is_empty()
+    assert s.xwm.windows.get_view(5) is .Some(w) && w.stage == .Mapping { until: 0 }
+    gone(mut s, 6)
+    assert menus(s).is_empty() && s.shell.updates.len() == 2
+    own(mut s, 5, .Managed)
+    show(mut s, 5, 70)
+    reset(mut s)
+    assert s.shell.updates.len() == 4 && s.shell.updates[3].change is .Unmap && s.xwm.windows.is_empty()
+}
+
+// ---- on the wire: the test is the X server
+
+/// Two managed windows, 5 and 7, in a real tree, and the other end of the socket that libxcb writes to.
+priv struct Wire { s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, wm: Wm, server: std.os.Fd, heard: u32 = 0 }
+const CONFIGURE_WINDOW: u32 = 12
+const CHANGE_PROPERTY: u32 = 18
+const SET_FOCUS: u32 = 42
+const NO_OPERATION: u32 = 127
+
+/// Answers the setup of a connection. libxcb takes an answer that comes before its question for an event, so this needs a thread.
+priv fn greet(move fd: std.os.Fd) -> (std.os.Fd, bool) needs { std.os.Libc } {
+    let setup = [0u8; 12]
+    let asked = std.os.term_poll(fd.borrow().raw_fd(), std.os.POLLIN, 5000) == 1 && (try std.os.Libc.read(fd.borrow().raw_fd(), mut setup)) == .Ok(12)
+    // No vendor, no formats and no screens, and requests of up to 256 KiB.
+    let told = asked && (try std.os.write_all(fd, bytes_of([1 | 11 << 16, 8 << 16, 1, 1 << 21, (1 << 21) - 1, 0, 0xffff_0000, 0, 0, 0]))).is_ok()
+    (move fd, told)
+}
+priv fn wire() -> Wire needs { std.sys.Threads, bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.ffi.Xcb, std.os.Libc, std.Unsafe, std.sys.Unix, bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } fails { std.sys.IoError, std.Malformed, bloodward.tree.TreeError } {
+    let (server, client) = std.sys.Unix.pair_nonblocking()?
+    let greeter = match move std.sys.Thread.spawn(move server, greet) {
+        .Ok(t) => move t,
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, error } = move e; std.os.close_quiet(move arg); std.os.close_quiet(move client); fail error },
+    }
+    let conn = bloodward.ffi.Xcb.connect_to_fd(std.os.into_raw(move client), .None)
+    errdefer bloodward.ffi.Xcb.disconnect(conn)
+    let (server, told) = std.sys.Thread.join(move greeter)
+    errdefer std.os.close_quiet(move server)
+    if !told { fail std.sys.IoError { kind: .Invalid, path: "X11 setup" } }
+    let ids = [0u32; 44]
+    for i in 0..ids.len() { ids[i] = 100 + i.to_u32() }
+    let wm = Wm { conn, root: 1, owner: 2, ids }
+    let outputs: Vec<bloodward.wayland.output.Output> = [bloodward.backend.drm.create_headless(1)]
+    let w = Wire { s: bloodward.wayland.State.new(false), session: bloodward.command.Session.open(.None, mut outputs)?, barrier: bloodward.tree.Barrier.new(), wm, server: move server }
+    start(mut w.s, wm)
+    for window in [5u32, 7] { w.maps(window, .Managed) }
+    let _ = w.turn()
+    move w
+}
+priv fn Wire.close(move w: Wire) needs { bloodward.ffi.Xcb, std.os.Libc } {
+    bloodward.ffi.Xcb.disconnect(w.wm.conn)
+    std.os.close_quiet(move w.server)
+    w.barrier.close(mut w.session.tree)
+}
+/// X11 events, in one write.
+priv fn Wire.says(mut w: Wire, events: [[u32; 8]]) needs { bloodward.ffi.Xcb, std.os.Libc, std.Unsafe } fails { std.os.Errno } {
+    let words: Vec<u32> = []
+    for e in events { for i in 0..8u64 { words.push(if i == 0 { e[0] | (w.heard & 0xffff) << 16 } else { e[i] }) } }
+    std.os.write_all(w.server, bytes_of(words))?
+    let _ = pump(mut w.s)
+}
+/// A window of this client comes on screen, on top of all.
+priv fn Wire.maps(mut w: Wire, window: u32, ownership: Ownership) needs { bloodward.ffi.Xcb, std.os.Libc } {
+    created(mut w.s, w.wm, window, .{ x: 10, y: 20, width: 30, height: 40 }, ownership)
+    show(mut w.s, window, 60 + window.to_u64())
+}
+/// What the event loop does after each batch, as far as X11 is concerned.
+priv fn publish(mut s: bloodward.wayland.State, mut session: bloodward.command.Session, mut barrier: bloodward.tree.Barrier) needs { bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.ffi.Xcb, std.os.Libc, std.Unsafe, bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
+    session.sync(mut s.shell, mut barrier, 0)
+    barrier.expire(mut session.tree, std.u64.MAX)
+    set_states(mut s.xwm) { view =>
+        let (active, fullscreen) = session.view_state(view)
+        .{ active, fullscreen, tiled: session.is_tiled(view), urgent: session.is_urgent(view) }
+    }
+    settle(mut s, session, barrier)
+}
+/// Answers what the X server hears of that.
+priv fn Wire.turn(mut w: Wire) -> Vec<Vec<u32>> needs { bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.ffi.Xcb, std.os.Libc, std.Unsafe, bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } { publish(mut w.s, mut w.session, mut w.barrier); w.hears() }
+priv fn Wire.hears(mut w: Wire) -> Vec<Vec<u32>> needs { std.os.Libc } {
+    let (bytes, buf) = (Vec.new<u8>(), Vec.filled(65536, 0u8))
+    while (try std.os.Libc.read(w.server.borrow().raw_fd(), mut buf)) is .Ok(n) && n > 0 { for b in buf[0..n.to_u64()] { bytes.push(b) } }
+    let (words, out, at) = (words_of(bytes), Vec.new<Vec<u32>>(), 0u64)
+    while at < words.len() {
+        let end = at + (words[at] >> 16).to_u64()
+        if words[at] & 0xff != NO_OPERATION { out.push(words[at..end].to_vec()); w.heard += 1 }
+        at = end
+    }
+    out
+}
+/// The windows that got the X11 focus.
+priv fn focused(heard: Vec<Vec<u32>>) -> Vec<u32> { heard.filter({ r => r[0] & 0xff == SET_FOCUS }).map({ r => r[1] }) }
+/// The last `_NET_WM_STATE` that a window got.
+priv fn Wire.states(w: Wire, heard: Vec<Vec<u32>>, window: u32) -> Option<Vec<Atom>> {
+    let out: Option<Vec<Atom>> = .None
+    for r in heard { if r[0] & 0xff == CHANGE_PROPERTY && r[1] == window && w.wm.atom(r[2]) == .Some(.NetWmState) { let atoms: Vec<Atom> = []; for id in r[6..r.len()] { if w.wm.atom(id) is .Some(a) { atoms.push(a) } }; out = .Some(move atoms) } }
+    out
+}
+priv fn Wire.fullscreen(w: Wire, window: u32) -> bool { let (_, on) = w.session.view_state(view_of(window)); on }
+
+test "xwm gives the X11 focus back when a menu that had it goes" {
+    provide { bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.ffi.Xcb, bloodward.wayland.xkb.Xkb, bloodward.ffi.Pango, std.os.Libc, std.sys.Host, std.sys.Threads.Live, std.Unsafe } {
+        let w = wire()?
+        defer w.close()
+        assert w.s.xwm.goal == .Window(7)
+        // It unmaps, or is destroyed at once. And a menu that is quick has the focus before we can hear of it.
+        for (kind, heard) in [(18u32, true), (17, true), (18, false), (17, false)] {
+            w.maps(6, .Unmanaged)
+            if heard { w.says([[9 | 3 << 8, 6, 0, 0, 0, 0, 0, 0]])? }
+            assert focused(w.turn()).is_empty() && w.s.xwm.stray == (if heard { Option.Some(6u32) } else { .None })
+            w.says([[kind, 1, 6, 0, 0, 0, 0, 0]])?
+            assert focused(w.turn()) == [7u32] && w.s.xwm.goal == .Window(7)
+            assert focused(w.turn()).is_empty()
+            if kind == 18 { w.says([[17, 1, 6, 0, 0, 0, 0, 0]])?; assert focused(w.turn()).is_empty() }
+        }
+        // A tooltip that goes leaves the focus with the menu below it.
+        for window in [6u32, 8] { w.maps(window, .Unmanaged) }
+        w.says([[9 | 3 << 8, 6, 0, 0, 0, 0, 0, 0], [18, 1, 8, 0, 0, 0, 0, 0]])?
+        assert focused(w.turn()).is_empty() && w.s.xwm.stray == .Some(6)
+    }
+}
+
+test "xwm menus are in the order that X11 stacks them" {
+    provide { bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.ffi.Xcb, bloodward.wayland.xkb.Xkb, bloodward.ffi.Pango, std.os.Libc, std.sys.Host, std.sys.Threads.Live, std.Unsafe } {
+        let w = wire()?
+        defer w.close()
+        for window in [6u32, 8, 9] { w.maps(window, .Unmanaged) }
+        let _ = w.turn()
+        // A ConfigureNotify says which window is right below: a menu, a managed window, or one that never showed.
+        created(mut w.s, w.wm, 10, .{}, .Unmanaged)
+        for (window, below, want) in [(6u32, 9u32, [68u64, 69, 66]), (9, 7, [69, 68, 66]), (8, 10, [69, 66, 68]), (9, 9999, [66, 68, 69])] {
+            w.says([[22, 1, window, below, 10 | 20 << 16, 30 | 40 << 16, 1 << 16, 0]])?
+            assert menus(w.s).map({ m => m.surface }) == want.to_vec() && w.s.xwm.order.len() == 6
+            assert !w.turn().any({ r => r[0] & 0xff == CONFIGURE_WINDOW })
+        }
+        // The scene has every menu above the managed windows. One that goes below them gets them stacked below it again.
+        w.says([[22, 1, 8, 0, 10 | 20 << 16, 30 | 40 << 16, 1 << 16, 0]])?
+        assert menus(w.s).map({ m => m.surface }) == [68u64, 66, 69]
+        let moved = w.turn().filter({ r => r[0] & 0xff == CONFIGURE_WINDOW })
+        assert moved.map({ r => r[1] }) == [5u32, 7] && moved[0][2] & 0xffff == 64 && moved[0][3] == 1
+        w.says([[17, 1, 6, 0, 0, 0, 0, 0]])?
+        assert menus(w.s).map({ m => m.surface }) == [68u64, 69] && !w.s.xwm.order.contains(6)
+    }
+}
+
+test "xwm follows each _NET_WM_STATE message, and says what came of it" {
+    provide { bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.ffi.Xcb, bloodward.wayland.xkb.Xkb, bloodward.ffi.Pango, std.os.Libc, std.sys.Host, std.sys.Threads.Live, std.Unsafe } {
+        let w = wire()?
+        defer w.close()
+        let (kind, full, urgent) = (w.wm.id(.NetWmState), w.wm.id(.Fullscreen), w.wm.id(.DemandsAttention))
+        // Each case is the messages of one write: what to do, and to which two states.
+        for (messages, want) in [
+            (([2u32, 0, 0], [2u32, 0, 0]), false), (([3, 0, 0], [0xffff_ffff, 0, 0]), false), (([2, 1, 0], [3, 0, 0]), true), (([2, 0, 0], [2, 0, 0]), true)
+            (([1, 0, 0], [2, 0, 0]), false), (([2, 0, 0], [0, 0, 0]), false), (([0, 0, 0], [2, 0, 0]), true), (([2, 1, 1], [3, 0, 0]), true), (([0, 0, 0], [0, 0, 0]), false)
+        ] {
+            let (a, b) = messages
+            w.says([[33 | 32 << 8, 7, kind, a[0], full, if a[2] == 1 { full } else { 0 }, 0, 0], [33 | 32 << 8, 7, kind, b[0], full, 0, 0, 0]])?
+            let states = w.states(w.turn(), 7)
+            assert w.fullscreen(7) == want
+            if states is .Some(x) { assert x.contains(.Fullscreen) == want }
+        }
+        // The window without the focus wants attention, and is told that it has it until then.
+        for (action, want) in [(1u32, true), (7, true), (2, false), (2, true), (0, false), (1, true)] {
+            w.says([[33 | 32 << 8, 5, kind, action, urgent, 0, 0, 0]])?
+            let states = w.states(w.turn(), 5)
+            assert w.session.is_urgent(view_of(5)) == want && states.is_some() == (action != 7)
+            if states is .Some(x) { assert x.contains(.DemandsAttention) == want }
+        }
+        let _ = w.session.run("[id=5] focus")
+        assert w.states(w.turn(), 5) is .Some(x) && !x.contains(.DemandsAttention) && x.contains(.Focused)
+    }
+}
+
+@timeout(ms: 20000)
+test "xwm never waits for an Xwayland that does not read, and then sends it all" {
+    provide { bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.ffi.Xcb, bloodward.wayland.xkb.Xkb, bloodward.ffi.Pango, std.os.Libc, std.sys.Host, std.sys.Threads.Live, std.Unsafe } {
+        let w = wire()?
+        defer w.close()
+        // Fill the socket with requests that do nothing.
+        let (fd, junk) = (bloodward.ffi.Xcb.get_file_descriptor(w.wm.conn), bytes_of(Vec.filled(1024, NO_OPERATION | 1 << 16)))
+        while (try std.os.Libc.write(fd, junk)).is_ok() {}
+        // Much more than libxcb would hold back, but for the places that count.
+        for i in 0..2000i32 { place(mut w.s.xwm, 5, .{ x: i, y: 3, width: 100, height: 100 }); place(mut w.s.xwm, 7, .{ x: i, y: 4, width: 100, height: 100 }); assert close(mut w.s.xwm, view_of(5)) }
+        let _ = w.session.run("[id=5] focus")
+        publish(mut w.s, mut w.session, mut w.barrier)
+        assert w.s.xwm.stuck && w.s.xwm.behind && w.s.xwm.goal == .Window(7) && w.s.xwm.late.len() == 3
+        // An event waits too, as it may need an answer.
+        std.os.write_all(w.server, bytes_of([17, 1, 7, 0, 0, 0, 0, 0]))?
+        assert !pump(mut w.s) && w.s.xwm.windows.contains(7)
+        assert w.hears().is_empty()
+        let heard = w.turn()
+        assert !w.s.xwm.stuck && w.s.xwm.late.is_empty() && focused(heard) == [5u32] && !w.s.xwm.windows.contains(7)
+        let places = heard.filter({ r => r[0] & 0xff == CONFIGURE_WINDOW && r[2] & 0xffff == 31 })
+        assert places.map({ r => r[1] }) == [5u32, 7] && places[0][3] == 1999 && heard.any({ r => r[0] & 0xff == 113 && r[1] == 5 })
+    }
+}

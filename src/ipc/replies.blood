@@ -214,6 +214,7 @@ priv struct Node {
     rect: bloodward.tree.Rect, deco: bloodward.tree.Rect = .{}, window: bloodward.tree.Rect = .{}, geometry: bloodward.tree.Rect = .{}
     name: Option<str> = .None, floating_nodes: Vec<std.SlotMap.Key<bloodward.tree.Container>> = [], focus: Vec<u64> = []
     fullscreen: bloodward.tree.FullscreenMode = .None, sticky: bool = false, scratchpad: bool = false
+    x11: Option<u32> = .None
 }
 
 priv fn put_rect(mut w: std.json.Writer, name: str, r: bloodward.tree.Rect) {
@@ -249,7 +250,7 @@ priv fn begin(mut w: std.json.Writer, t: bloodward.tree.Tree, deco: Decoration, 
     put_rect(mut w, "window_rect", n.window)
     put_rect(mut w, "geometry", n.geometry)
     put_nullable(mut w, "name", n.name)
-    w.field_null("window")
+    if n.x11 is .Some(id) { w.field_u64("window", id.to_u64()) } else { w.field_null("window") }
     w.field_array("nodes") { mut w => nodes(mut w) }
     w.field_array("floating_nodes") { mut w => for k in n.floating_nodes { container(mut w, t, deco, k) } }
     w.field("focus", n.focus)
@@ -534,6 +535,7 @@ priv fn container(mut w: std.json.Writer, t: bloodward.tree.Tree, decor: Decorat
         name: if view && title is .Current { .Some(c.title.clone()) } else { .None }
         focus: if view { [] } else { t.direct_child_focus(t.default_seat, .Container(k)) }
         fullscreen: c.pending.fullscreen_mode, sticky: c.is_sticky, scratchpad: c.scratchpad
+        x11: if c.x11 is .Some(x) { .Some(x.id) } else { .None }
     }
     begin(mut w, t, decor, node) { mut w => for kid in c.pending.children { container(mut w, t, decor, kid) } }
     if view { put_view(mut w, t, k, c) }
@@ -559,7 +561,7 @@ priv fn put_view(mut w: std.json.Writer, t: bloodward.tree.Tree, k: std.SlotMap.
     w.field_bool("visible", visible)
     w.field_i64("max_render_time", c.options.max_render_time.to_i64())
     w.field_bool("allow_tearing", c.options.tearing == .Allow)
-    w.field_str("shell", "xdg_shell")
+    w.field_str("shell", c.shell_name())
     let (inhibitor, inhibits) = match c.options.idle {
         .None => ("none", false), .Open => ("open", true), .Visible => ("visible", visible), .Focus => ("focus", is_focused(t, .Container(k)))
         .Fullscreen => ("fullscreen", visible && t.in_fullscreen(k))
@@ -571,6 +573,14 @@ priv fn put_view(mut w: std.json.Writer, t: bloodward.tree.Tree, k: std.SlotMap.
         w.field_str("user", inhibitor)
         w.field_str("application", "none")
     }
+    if c.x11 is .Some(x) { w.field_object("window_properties") { mut w =>
+        if x.class is .Some(v) { w.field_str("class", v) }
+        if x.instance is .Some(v) { w.field_str("instance", v) }
+        if !c.title.is_empty() { w.field_str("title", c.title) }
+        if x.transient_for is .Some(id) { w.field_u64("transient_for", id.to_u64()) } else { w.field_null("transient_for") } // always there in i3's output
+        if x.role is .Some(v) { w.field_str("window_role", v) }
+        if !x.types.is_empty() { w.field_str("window_type", x.types[0].ipc_name()) }
+    } }
 }
 
 /// `capabilities` counts attached devices, which all belong to the first seat. Headless has none,

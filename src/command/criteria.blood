@@ -279,7 +279,8 @@ pub fn criteria_targets(c: Criteria, t: bloodward.tree.Tree, seat: std.SlotMap.K
         let ws: Option<str> = if n.pending.workspace is .Some(w) && t.workspaces_map.get_view(w) is .Some(workspace) { .Some(workspace.name.clone()) } else { .None }
         let view: Option<CriteriaView> = if n.view_id.is_some() {
             .Some(metadata.lookup(n.id) ?? CriteriaView {
-                title: .Some(n.title.clone()), app_id: .Some(n.app_id.clone()),
+                title: .Some(n.title.clone()), app_id: .Some(n.app_id.clone()), shell: n.shell_name()
+                x11: n.x11.clone().map({ move x => CriteriaX11 { id: x.id.to_u64(), class: x.class.clone(), instance: x.instance.clone(), window_role: x.role.clone(), window_types: x.types.map({ t => t.ipc_name() }) } })
                 pid: if n.pid > 0 { n.pid.to_u64() } else { 0 }, urgent_at: if n.urgent { .Some(n.urgent_order) } else { .None },
             })
         } else { .None }

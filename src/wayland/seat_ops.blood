@@ -171,7 +171,7 @@ fn Router.move_seat_op(mut r: Router, mut s: bloodward.wayland.State, mut sessio
         .MoveFloating(f) => session.tree.floating_move_to(mut session.arranger, g.window, f.box.x + dx, f.box.y + dy) catch {
             e => { r.cancel_seat_op(mut s); std.sys.Stdio.eprintln("bloodward: cannot move floating window: $e") }
         },
-        .ResizeFloating(f, edges) => resize_float(mut session, s.shell, f, edges, dx, dy),
+        .ResizeFloating(f, edges) => resize_float(mut session, s, f, edges, dx, dy),
         .ResizeTiling(z) => {
             if z.x is .Some(a) { resize_tile(mut session, a, dx) }
             if z.y is .Some(a) { resize_tile(mut session, a, dy) }
@@ -192,14 +192,14 @@ fn Router.release_seat_op(mut r: Router, mut s: bloodward.wayland.State, mut ses
 
 // Floating geometry keeps the opposite edges anchored, even when clamped. All deltas are from
 // the press, so stopping against a size limit cannot build up rounding error.
-priv fn resize_float(mut session: bloodward.command.Session, shell: bloodward.protocols.xdg_shell.State, f: FloatGrip, edges: Edges, dx: f64, dy: f64) {
+priv fn resize_float(mut session: bloodward.command.Session, s: bloodward.wayland.State, f: FloatGrip, edges: Edges, dx: f64, dy: f64) {
     let t = session.tree
     let p = t.policy
     let k = f.grip.window
     let .Some(c) = t.containers_map.get_view(k) else { return }
     let (frame, content) = (c.pending.geom, c.pending.content)
     let (extra_w, extra_h): (f64, f64) = if c.view_id.is_some() { (frame.width - content.width, frame.height - content.height) } else { (0.0, 0.0) }
-    let ((min_w, min_h), (max_w, max_h)) = bloodward.protocols.xdg_shell.size_limits(shell, c.view_id)
+    let ((min_w, min_h), (max_w, max_h)) = bloodward.wayland.size_limits(s, c.view_id)
     let width = float_limits(p.floating_min_width, p.floating_max_width, t.rect.width, 75.0, min_w, max_w)
     let height = float_limits(p.floating_min_height, p.floating_max_height, t.rect.height, 50.0, min_h, max_h)
     let (x, w) = stretch_float(f.box.x, f.box.width, edges.x, dx, extra_w, width)
@@ -291,7 +291,7 @@ priv fn drop_at(t: bloodward.tree.Tree, source: std.SlotMap.Key<bloodward.tree.C
     let (target, part) = match hit {
         .Workspace(ws) => return .Some(.Workspace(ws)),
         .Window { container, part, .. } => (container, part),
-        .Nothing | .Lock(_) | .Layer { .. } => return .None,
+        .Nothing | .Lock(_) | .Layer { .. } | .Menu(_) => return .None,
     }
     if !t.is_live_container(target) || t.in_fullscreen(target) || floating_root(t, target).is_some() { return .None }
     let .Some(c) = t.containers_map.get_view(target) else { return .None }

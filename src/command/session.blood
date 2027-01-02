@@ -39,7 +39,7 @@ pub struct Session {
     pub devices: Vec<bloodward.ipc.InputDevice> = []
     applied_rules: Map<u64, Vec<u64>> = Map.new<u64, Vec<u64>>()
     /// Windows that `kill` has to ask to close.
-    closing: Vec<u64> = []
+    pub closing: Vec<u64> = []
     urgencies: Vec<Urgency> = []
     pending_reloads: Vec<SessionConfig> = []
     pointer: Pointer = .{}
@@ -149,12 +149,14 @@ pub fn Session.start_config(mut s: Session) needs { bloodward.wayland.xkb.Xkb, s
 /// Follows what windows did since the last call, then hands every change in the tree to the barrier.
 pub fn Session.sync(mut s: Session, mut shell: bloodward.protocols.xdg_shell.State, mut b: bloodward.tree.Barrier, now: u64) needs { bloodward.wayland.xkb.Xkb, bloodward.wl.Shim, bloodward.wayland.Peer, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
     for u in std.mem.take(mut shell.updates) {
-        let pid = if u.change is .Map { client, .. } { bloodward.wayland.pid_of(client, u.view) } else { 0 }
-        let size = natural_size(shell, u.view)
+        let (pid, size) = match u.change {
+            .Map { from: .Wayland { client }, .. } => (bloodward.wayland.pid_of(client, u.view), natural_size(shell, u.view)),
+            .Map { from: .X11 { pid, width, height, .. }, .. } => (pid, (width, height)),
+            _ => (0i32, (0i32, 0i32)),
+        }
         if u.change is .Resized { width, height } { if s.client_resized(u.view, width, height, mut b, now) { bloodward.protocols.xdg_shell.keep_size(mut shell, u.view, (width, height)) } }
         try { s.follow(u, pid, size, mut b, now)? } catch { e => std.sys.Stdio.eprintln("bloodward: cannot update a window: $e") }
     }
-    for view in std.mem.take(mut s.closing) { for x in shell.surfaces { if x.raw == view && x.role != 0 { bloodward.wl.XdgToplevel { raw: x.role }.send_close() } } }
     s.settle(now)
     b.commit_dirty(mut s.tree, now, true)
 }
@@ -209,7 +211,7 @@ priv fn Session.take_changes(mut s: Session, now: u64) {
 }
 
 fn Session.follow(mut s: Session, u: bloodward.protocols.xdg_shell.Update, pid: i32, size: (i32, i32), mut b: bloodward.tree.Barrier, now: u64) needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } fails { bloodward.tree.TreeError } {
-    if u.change is .Map { title, app_id, kind, fullscreen, output, frame, .. } { s.map(u.view, pid, size, title, app_id, fullscreen, output, kind, frame)?; return }
+    if u.change is .Map { title, app_id, kind, fullscreen, output, frame, from } { s.map(u.view, pid, size, title, app_id, fullscreen, output, kind, frame, if from is .X11 { facts, .. } { .Some(facts.clone()) } else { .None })?; return }
     let .Some(k) = s.views.lookup(u.view) else { return }
     match u.change {
         .Unmap => { let _ = s.views.remove(u.view); s.unmap(k)? },
@@ -234,8 +236,26 @@ fn Session.follow(mut s: Session, u: bloodward.protocols.xdg_shell.Update, pid: 
             s.tree.fullscreen_enable(mut s.arranger, .Container(root), false)?
         },
         .Commit(serial) => { let _ = b.committed(mut s.tree, k, serial, now) },
+        .Drew { width, height } => { let _ = b.drew(mut s.tree, k, width, height, now) },
+        .Wants { width, height } => s.tree.floating_request_size(s.arranger, k, width, height),
+        .X11(facts) => {
+            s.tree.containers_map.update(k) { mut c => c.x11 = .Some(facts.clone()) } catch { std.NotFound {} => fail bloodward.tree.TreeError.NotFound {} }
+            s.apply_view_rules(k)
+        },
+        // A window that is urgent for a while yet stays so until then.
+        // ref: sway/desktop/xwayland.c:handle_set_hints
+        .Urgent(on) => if s.tree.containers_map.get_view(k) is .Some(c) && (on || !c.urgent_timer) && c.options.urgent_requests == .Allow { s.tree.set_urgent(k, on) },
+        .Activate => s.activate(u.view, .Focus),
         .Map { .. } | .Resized { .. } => (),
     }
+}
+
+/// A window asks for the focus. The user's settings decide what it gets.
+/// ref: sway/tree/view.c:view_request_activate, view_request_urgent
+pub fn Session.activate(mut s: Session, view: u64, grade: bloodward.protocols.activation.Grade) needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
+    let .Some(k) = s.views.lookup(view) else { return }
+    let focus = match s.settings.options.focus_on_activation { .None => return, .Urgent => false, .Focus => true, .Smart => s.tree.view_is_visible(k) }
+    if focus && grade == .Focus { s.taskbar(.{ view, action: .Activate }) } else { s.tree.set_urgent(k, true) }
 }
 
 /// The workspace that the named output shows.
@@ -260,12 +280,12 @@ priv fn Session.move_to(mut s: Session, k: std.SlotMap.Key<bloodward.tree.Contai
 /// Puts a new window after the focused one and focuses it, unless a fullscreen window is in the
 /// way. One that asks to be fullscreen on `output` goes there instead.
 /// ref: sway/tree/view.c:view_map
-fn Session.map(mut s: Session, view: u64, pid: i32, size: (i32, i32), title: str, app_id: str, fullscreen: bool, output: Option<str>, kind: bloodward.protocols.xdg_shell.Kind = .Normal, frame: bloodward.protocols.xdg_shell.Frame = .{}) needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } fails { bloodward.tree.TreeError } {
+fn Session.map(mut s: Session, view: u64, pid: i32, size: (i32, i32), title: str, app_id: str, fullscreen: bool, output: Option<str>, kind: bloodward.protocols.xdg_shell.Kind = .Normal, frame: bloodward.protocols.xdg_shell.Frame = .{}, x11: Option<bloodward.tree.X11Window> = .None) needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } fails { bloodward.tree.TreeError } {
     let k = s.tree.create_view(view, title, app_id)?
     s.views.insert(view, k)
     let (border, width) = if kind == .Normal { s.settings.border } else { s.settings.floating_border }
     s.tree.containers_map.update(k) { mut c =>
-        c.pid = pid
+        c.pid = pid; c.x11 = x11.clone()
         c.using_csd = frame.csd; c.can_csd = frame.negotiable
         c.natural_width = size.0; c.natural_height = size.1
         c.pending.border = border; c.pending.border_thickness = width
@@ -452,6 +472,8 @@ pub fn Session.view_state(s: Session, view: u64) -> (bool, bool) {
     }
     (active, s.tree.containers_map.get_view(k) is .Some(c) && c.pending.fullscreen_mode != .None)
 }
+
+pub fn Session.is_urgent(s: Session, view: u64) -> bool { s.views.lookup(view) is .Some(k) && s.tree.containers_map.get_view(k) is .Some(c) && c.urgent }
 
 /// Whether the client is to draw its own frame.
 pub fn Session.draws_csd(s: Session, view: u64) -> bool { s.views.lookup(view) is .Some(k) && s.tree.containers_map.get_view(k) is .Some(c) && c.can_csd && c.told_csd }

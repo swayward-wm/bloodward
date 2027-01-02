@@ -4,9 +4,11 @@ namespace bloodward.protocols.xdg_shell
 @derive(Copy, Eq) pub enum Kind { Normal, Fixed, Dialog { parent: u64 } }
 /// `csd`: the client wants to draw its own frame. `negotiable`: it has an object to be told otherwise.
 @derive(Copy, Eq) pub struct Frame { pub csd: bool = false, pub negotiable: bool = false }
-/// What a mapped toplevel did, for the tree to follow. `view` is its xdg_surface.
+/// Whose window it is. An X11 window has told its process and its size itself.
+pub enum Origin { Wayland { client: u64 }, X11 { pid: i32, width: i32, height: i32, facts: bloodward.tree.X11Window } }
+/// What a mapped window did, for the tree to follow. `view` is its xdg_surface, or `xwm.view_of` an X11 window.
 pub enum Change {
-    Map { client: u64, title: str, app_id: str, kind: Kind, fullscreen: bool, output: Option<str>, frame: Frame }
+    Map { from: Origin, title: str, app_id: str, kind: Kind, fullscreen: bool, output: Option<str>, frame: Frame }
     Unmap
     Csd(bool)
     Negotiable(bool)
@@ -20,6 +22,13 @@ pub enum Change {
     Resized { width: i32, height: i32 }
     /// A commit, and the last configure serial that the client has answered.
     Commit(u32)
+    /// What only X11 windows do: change what they say of themselves, commit a buffer of this size, ask
+    /// for a size, ask for attention, or ask for the focus.
+    X11(bloodward.tree.X11Window)
+    Drew { width: i32, height: i32 }
+    Wants { width: i32, height: i32 }
+    Urgent(bool)
+    Activate
 }
 pub struct Update { pub view: u64, pub change: Change }
 
@@ -49,8 +58,9 @@ enum SurfaceState {
     Mapped(ConfigureSchedule)
 }
 
+/// `urgent` is for X11 windows only. A Wayland client hears nothing of it, so there it has to stay false.
 @derive(Copy, Eq)
-pub struct ToplevelFlags { pub active: bool = false, pub fullscreen: bool = false, pub tiled: bool = false, pub csd: bool = false }
+pub struct ToplevelFlags { pub active: bool = false, pub fullscreen: bool = false, pub tiled: bool = false, pub csd: bool = false, pub urgent: bool = false }
 
 struct Surface {
     raw: u64
@@ -412,7 +422,7 @@ pub fn on_commit(mut s: bloodward.wayland.State, client: u64, surface: u64, buff
         },
         .Map => {
             let x = s.shell.surfaces[i]
-            s.shell.tell(i, .Map { client, title: x.title.clone() ?? "", app_id: x.app_id.clone() ?? "", kind: s.shell.kind(i), fullscreen: x.flags.fullscreen, output: x.fullscreen_output.clone(), frame })
+            s.shell.tell(i, .Map { from: .Wayland { client }, title: x.title.clone() ?? "", app_id: x.app_id.clone() ?? "", kind: s.shell.kind(i), fullscreen: x.flags.fullscreen, output: x.fullscreen_output.clone(), frame })
             s.shell.note_size(i, buffer)
         },
         .MappedCommit => {
@@ -484,11 +494,7 @@ pub fn popup_children(s: State) -> Map<u64, Vec<PopupSurface>> {
     children
 }
 
-/// Answers a window's frame callbacks ahead of the next frame.
-/// ref: sway/tree/view.c:view_send_frame_done
-pub fn frame_done(mut s: bloodward.wayland.State, view: u64, ms: u32) needs { bloodward.wl.Shim } {
-    if s.shell.surfaces.find_index({ x => x.raw == view }) is .Some(i) { bloodward.wayland.compositor.frame_done(mut s, s.shell.surfaces[i].wl, ms) }
-}
+pub fn close(shell: State, view: u64) needs { bloodward.wl.Shim } { for x in shell.surfaces { if x.raw == view && x.role != 0 { bloodward.wl.XdgToplevel { raw: x.role }.send_close() } } }
 
 /// Takes on the size that a window chose itself, for the configures to come.
 /// ref: sway/desktop/xdg_shell.c:handle_commit (wlr_xdg_toplevel_set_size)

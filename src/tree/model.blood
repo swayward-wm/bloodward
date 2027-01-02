@@ -78,8 +78,21 @@ pub struct Workspace {
     pub focused: bool = false, pub border: Border = .Normal, pub border_thickness: i32 = 2,
     pub border_top: bool = true, pub border_bottom: bool = true, pub border_left: bool = true, pub border_right: bool = true,
 }
+/// ref: sway/ipc-json.c:ipc_json_xwindow_type_description
+@derive(Copy, Eq) pub enum WindowType { Normal, Dialog, Utility, Toolbar, Splash, Menu, DropdownMenu, PopupMenu, Tooltip, Notification, Desktop, Combo, Dnd, Other }
+pub fn WindowType.ipc_name(t: WindowType) -> str {
+    match t {
+        .Normal => "normal", .Dialog => "dialog", .Utility => "utility", .Toolbar => "toolbar", .Splash => "splash", .Menu => "menu", .DropdownMenu => "dropdown_menu",
+        .PopupMenu => "popup_menu", .Tooltip => "tooltip", .Notification => "notification", .Desktop | .Combo | .Dnd | .Other => "unknown",
+    }
+}
+/// What an X11 window says of itself. Only Xwayland views have one.
+@derive(Eq) pub struct X11Window {
+    pub id: u32, pub class: Option<str> = .None, pub instance: Option<str> = .None, pub role: Option<str> = .None
+    pub types: Vec<WindowType> = [], pub transient_for: Option<u32> = .None
+}
 pub struct Container {
-    pub id: u64, pub view_id: Option<u64> = .None, pub title: str = "", pub title_format: Option<str> = .None, pub app_id: str = "", pub pid: i32 = 0,
+    pub id: u64, pub view_id: Option<u64> = .None, pub title: str = "", pub title_format: Option<str> = .None, pub app_id: str = "", pub pid: i32 = 0, pub x11: Option<X11Window> = .None,
     pub dialog_of: Option<std.SlotMap.Key<Container>> = .None,
     /// A group's title, as of the last `describe`.
     pub representation: Option<str> = .None,
@@ -223,6 +236,7 @@ pub fn Tree.create_view(mut t: Tree, view_id: u64, title: str, app_id: str) -> s
     let k = t.containers_map.insert(Container { id, view_id: .Some(view_id), title: title.clone(), app_id: app_id.clone() })
     t.id_to_node.insert(id, .Container(k)); t.seat_append_all(.Container(k)); k
 }
+pub fn Container.shell_name(c: Container) -> str { if c.x11 is .Some(_) { "xwayland" } else { "xdg_shell" } }
 pub fn Tree.create_group(mut t: Tree, layout: Layout) -> std.SlotMap.Key<Container> fails { TreeError } {
     let id = t.alloc_id()?
     let k = t.containers_map.insert(Container { id, pending: ContainerState { layout } })

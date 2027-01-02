@@ -335,6 +335,8 @@ fn compose(s: bloodward.wayland.State, session: bloodward.command.Session, barri
                 }
             }
             if show_bottom { draw_shell_layer(mut pass, s, out, .Top, mut popups, screen) }
+            // ref: sway/sway/tree/root.c:root_create (layers.unmanaged)
+            for m in bloodward.xwayland.xwm.menus(s) { add_layers(mut pass, s, m.surface, m.box.x.to_f64(), m.box.y.to_f64(), screen) }
             draw_shell_layer(mut pass, s, out, .Overlay, mut popups, screen)
             popups.draw(mut pass, s, screen)
             pass.pointer = pass.draws.len()
@@ -365,7 +367,7 @@ fn draw_containers(mut pass: ScenePass, mut popups: PopupLayer, mut todo: Vec<Vi
         let k = node.key
         let .Some(c) = session.tree.containers_map.get_view(k) else { continue }
         if c.view_id is .Some(view) {
-            let .Some((wl, left, top)) = bloodward.protocols.xdg_shell.render_origin(s.shell, view) else { continue }
+            let .Some((wl, left, top)) = bloodward.wayland.view_origin(s, view) else { continue }
             if c.current.fullscreen_mode == .None { decoration(mut pass, c, session, screen, node.title) }
             let content = c.current.content
             add_layers(mut pass, s, wl, content.x - left.to_f64(), content.y - top.to_f64(), screen)

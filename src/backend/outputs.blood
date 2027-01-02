@@ -84,8 +84,13 @@ priv fn head(o: bloodward.wayland.output.Output, box: Option<bloodward.tree.Rect
 pub fn place_surfaces(mut s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier) needs { bloodward.wl.Shim } {
     let popups = bloodward.protocols.xdg_shell.popup_children(s.shell)
     for k in session.views.keys_view() {
-        let .Some((root, _, _)) = bloodward.protocols.xdg_shell.render_origin(s.shell, k) else { continue }
+        let .Some((root, _, _)) = bloodward.wayland.view_origin(s, k) else { continue }
         place(mut s, session, popups, k, root, session.view_outputs(barrier, k))
+    }
+    for m in bloodward.xwayland.xwm.menus(s) {
+        let on: Vec<u64> = []
+        for o in session.physical_outputs { if session.output_box(o.name) is .Some(r) && bloodward.render.intersect(r, m.box) is .Some(_) { on.push(o.number) } }
+        fit(mut s, session, m.surface, on)
     }
     for o in session.physical_outputs {
         for kind in [bloodward.protocols.layer_shell.Layer.Background, .Bottom, .Top, .Overlay] {

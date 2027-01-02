@@ -186,7 +186,7 @@ The tables below are the authority; the graph is drawn from them.
 | `p1-layout-txn` | `symbols` and `libs` for Pango, PangoCairo, Cairo and GObject | 6 |
 | `p2-cmd-registry` | `regex` in `deps` | 4 |
 | `p3-ffi` | `symbols` and `libs` for libseat, libudev, libinput, libdrm, GBM, EGL, GLESv2, libdisplay-info and Xcursor. `p3-gate` dropped `mmap` and `munmap`, which nothing used | 20 |
-| `p4-xwl-core` | `symbols` and `libs` for XCB, its ICCCM, EWMH and errors helpers | 6 |
+| `p4-xwl-core` | `symbols` and `libs` for XCB, its ICCCM, EWMH and errors helpers; `p4-xwm` adds `xcb-composite` | 6 |
 
 ### 3.1 Phase 0: toolchain and FFI spike
 
@@ -396,7 +396,7 @@ passing.
 | Unit | Spec | After | Files | Prod | Other |
 |---|---|---|---|---:|---:|
 | `p4-xwl-core` | 03 `p4-xwayland-core` | `p3-gate` | `src/ffi/xcb.blood` (286), extend `src/ffi/shim.c` (14 + 3 from unused Phase 3 shim allowance), `src/xwayland/{server,shell}.blood` (800), `package.blood` (6), `flake.nix`, `tests/xwayland.py`, `tests/verify/xwl_pairing_tests.blood` (100), `benches/xwl.blood` (30) | 1,106 | 130 |
-| `p4-xwm` | 03 `p4-xwayland-core` | `p4-xwl-core` | `src/xwayland/xwm.blood` (1,150), extend `src/tree/transaction.blood` with geometry readiness (50) and `tests/verify/transaction_tests.blood` with Xwayland views once they exist (20) | 1,200 | 20 |
+| `p4-xwm` | 03 `p4-xwayland-core` | `p4-xwl-core` | `src/xwayland/xwm.blood` (1,150), extend `src/tree/transaction.blood` with geometry readiness (50) and `tests/verify/transaction_tests.blood` with Xwayland views once they exist (20). Wires X11 views into the session, IPC, criteria, input, renderer and taskbars | 1,200 | 20 |
 | `p4-xwl-props` | 03 `p4-xwayland-ipc-clip` | `p4-xwm` | `src/xwayland/{properties,clipboard}.blood` | 800 | 0 |
 | `p4-i3-suite` | 03 §3.3 | `p4-xwl-props` | oracle repo: `contrib/i3-suite-run` (with `--candidate`), `i3/adapters/bloodward/` | 0 | 0 |
 | `p4-gate` | 03 §4 | `p4-i3-suite` | oracle repo: `pins.toml`, committed `bloodward` snapshots; full ladder and launch checklist (§7) | 0 | 0 |
@@ -410,6 +410,8 @@ blood build bloodward.main --release -o build/bloodward
 python3 tests/xwayland.py build/bloodward            # headless lifecycle
 # p4-xwm: xeyes and xterm map; X11 focus goes through the seat's focus setter; an override-redirect menu opens in place
 blood test -k transaction                          # extend with Xwayland views in p4-xwm
+python3 tests/xwayland.py build/bw-asan windows    # X11 clients in the tree: layout, focus, dialogs, menus, kill
+python3 tests/xwayland.py build/bw-asan stalled    # an Xwayland that stops reading blocks nothing, and is replaced
 # p4-xwl-props: window_properties match Sway; copy and paste both ways
 # p4-i3-suite: rung O3 (§5.2)
 # p4-gate
