@@ -16,9 +16,14 @@ with tempfile.TemporaryDirectory() as temp:
     for key in ("WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY", "SWAYSOCK", "I3SOCK"):
         env.pop(key, None)
     paths = [root / "xdg/bloodward/config", root / ".sway/config", root / "xdg/sway/config"]
-    for path in paths:
+    for path in paths[:2]:
         path.parent.mkdir(parents=True)
         path.write_text("# config fixture\n")
+    stowed = root / "dotfiles/sway/config"
+    stowed.parent.mkdir(parents=True)
+    stowed.write_text("# stowed sway config\n")
+    paths[2].parent.mkdir(parents=True)
+    paths[2].symlink_to("../../dotfiles/sway/config")
     explicit = root / "explicit"
     explicit.write_text("# explicit config\n")
     (root / "bloodward").symlink_to(binary)

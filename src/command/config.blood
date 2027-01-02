@@ -294,9 +294,9 @@ priv fn discover_config(home: str, xdg: str) -> Option<str> needs { std.sys.Fs }
     for (dir, tail) in [(config.clone(), "bloodward"), (home.clone(), ".sway"), (config.clone(), "sway"), (home.clone(), ".i3"), (config.clone(), "i3"), ("/etc", "sway"), ("/etc", "i3")] {
         if dir.is_empty() { continue }
         let path = "$dir/$tail/config"
-        if (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind is .File {
+        if (try std.sys.Fs.resolve(path)) is .Ok(real) && (try std.sys.Fs.stat(real)) is .Ok(st) && st.kind is .File {
             let opened = try {
-                let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+                let fd = std.sys.Fs.open(real, .ReadNonBlock)?
                 std.sys.Fs.close_quiet(move fd)
             }
             if opened.is_ok() { return .Some(path) }
