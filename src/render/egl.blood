@@ -1,0 +1,162 @@
+namespace bloodward.render
+
+@derive(Copy, Eq, Show)
+pub enum RenderError { Display, Config, Context, Window, Current, Shader, Swap, Front, Framebuffer, Texture, Dmabuf, Unsupported }
+
+const INVALID_MODIFIER: u64 = 0x00ffffffffffffff
+
+@derive(Copy, Eq) enum AgeQuery { Unavailable, BufferAge }
+@derive(Copy, Eq) enum ImageImport { Unavailable, Implicit, Modifiers }
+
+/// Owned EGL context. GBM is borrowed from the DRM device and outlives it.
+pub struct EglContext {
+    priv display: bloodward.ffi.EglDisplay
+    priv config: bloodward.ffi.EglConfig
+    priv format: u32
+    priv ctx: bloodward.ffi.EglContext
+    priv age: AgeQuery
+    priv import: ImageImport
+}
+
+fn extensions(raw: Option<std.ffi.CStr>) -> str {
+    let .Some(s) = raw else { return "" }
+    (try s.to_str()).ok() ?? ""
+}
+
+fn has_extension(list: str, name: str) -> bool {
+    for token in std.text.split(list, " ") { if token == name { return true } }
+    false
+}
+
+const WINDOW_BIT: i32 = 4
+const PBUFFER_BIT: i32 = 1
+const PLATFORM_SURFACELESS_MESA: u32 = 0x31dd
+
+pub fn EglContext.open(device: bloodward.ffi.GbmDevice) -> EglContext needs { bloodward.ffi.Egl } fails { RenderError } {
+    open_egl(bloodward.ffi.EGL_PLATFORM_GBM_KHR, .Some(device), WINDOW_BIT)?
+}
+
+fn open_egl(platform: u32, device: Option<bloodward.ffi.GbmDevice>, surface_type: i32) -> EglContext needs { bloodward.ffi.Egl } fails { RenderError } {
+    let d = bloodward.ffi.Egl.platform_display(platform, device, .None) ?? fail RenderError.Display
+    let (major, minor) = (0i32, 0i32)
+    if bloodward.ffi.Egl.initialize(d, mut major, mut minor) == 0 { fail RenderError.Display }
+    errdefer { let _ = bloodward.ffi.Egl.terminate(d) }
+    if major < 1 || (major == 1 && minor < 5) || bloodward.ffi.Egl.bind_api(bloodward.ffi.EGL_OPENGL_ES_API) == 0 { fail RenderError.Context }
+    let (config, format) = choose_config(d, surface_type)?
+    let ctx = bloodward.ffi.Egl.context(d, .Some(config), .None, .Some([bloodward.ffi.EGL_CONTEXT_CLIENT_VERSION, 2, bloodward.ffi.EGL_NONE])) ?? fail RenderError.Context
+    let ext = extensions(bloodward.ffi.Egl.query_string(.Some(d), bloodward.ffi.EGL_EXTENSIONS))
+    // EGL_KHR_image_base is core since 1.5; no KHR entry point is necessary.
+    let import: ImageImport = if !has_extension(ext, "EGL_EXT_image_dma_buf_import") { ImageImport.Unavailable }
+        else if has_extension(ext, "EGL_EXT_image_dma_buf_import_modifiers") { .Modifiers } else { .Implicit }
+    let age: AgeQuery = if has_extension(ext, "EGL_EXT_buffer_age") { AgeQuery.BufferAge } else { .Unavailable }
+    .{ display: d, config, format, ctx, age, import }
+}
+
+fn choose_config(d: bloodward.ffi.EglDisplay, surface_type: i32) -> (bloodward.ffi.EglConfig, u32) needs { bloodward.ffi.Egl } fails { RenderError } {
+    let attrs = [bloodward.ffi.EGL_SURFACE_TYPE, surface_type, bloodward.ffi.EGL_RENDERABLE_TYPE, bloodward.ffi.EGL_OPENGL_ES2_BIT,
+        bloodward.ffi.EGL_RED_SIZE, 8, bloodward.ffi.EGL_GREEN_SIZE, 8, bloodward.ffi.EGL_BLUE_SIZE, 8, bloodward.ffi.EGL_NONE]
+    let count = 0i32
+    if bloodward.ffi.Egl.choose_config(d, .Some(attrs), mut .None, 0, mut count) == 0 || count <= 0 { fail RenderError.Config }
+    let configs = Vec.with_capacity<u64>(count.to_u64())
+    for _ in 0..count { configs.push(0) }
+    if bloodward.ffi.Egl.choose_config(d, .Some(attrs), mut .Some(configs.view_of_mut()), count, mut count) == 0 { fail RenderError.Config }
+    let argb: Option<bloodward.ffi.EglConfig> = .None
+    for raw in configs {
+        let .Some(c) = bloodward.ffi.EglConfig.from_raw(raw) else { continue }
+        if surface_type == PBUFFER_BIT { return (c, 0) }
+        let visual = 0i32
+        if bloodward.ffi.Egl.config_attrib(d, c, bloodward.ffi.EGL_NATIVE_VISUAL_ID, mut visual) == 0 { continue }
+        if visual.to_u32() == bloodward.ffi.DRM_FORMAT_XRGB8888 { return (c, bloodward.ffi.DRM_FORMAT_XRGB8888) }
+        if visual.to_u32() == bloodward.ffi.DRM_FORMAT_ARGB8888 { argb = .Some(c) }
+    }
+    (argb ?? fail RenderError.Config, bloodward.ffi.DRM_FORMAT_ARGB8888)
+}
+
+pub fn EglContext.close(move e: EglContext) needs { bloodward.ffi.Egl } {
+    e.unbind()
+    let _ = bloodward.ffi.Egl.destroy_context(e.display, e.ctx)
+    let _ = bloodward.ffi.Egl.terminate(e.display)
+}
+
+fn EglContext.bind(e: EglContext, surface: bloodward.ffi.EglSurface) needs { bloodward.ffi.Egl } fails { RenderError } {
+    if bloodward.ffi.Egl.make_current(e.display, .Some(surface), .Some(surface), .Some(e.ctx)) == 0 { fail RenderError.Current }
+}
+
+fn EglContext.unbind(e: EglContext) needs { bloodward.ffi.Egl } {
+    let _ = bloodward.ffi.Egl.make_current(e.display, .None, .None, .None)
+}
+
+/// Owns a GBM swapchain, its EGL window and one KMS FB for each BO GBM allocates.
+pub struct Swapchain {
+    priv window: bloodward.ffi.GbmSurface
+    priv surface: bloodward.ffi.EglSurface
+    priv fb: Map<bloodward.ffi.GbmBo, u32> = Map.new()
+}
+
+/// A front buffer locked by GBM. Kept until KMS has switched to its replacement.
+pub struct Front { priv bo: bloodward.ffi.GbmBo, pub fb_id: u32 }
+
+pub fn Swapchain.open(e: EglContext, device: bloodward.ffi.GbmDevice, size: bloodward.tree.Rect) -> Swapchain needs { bloodward.ffi.Gbm, bloodward.ffi.Egl } fails { RenderError } {
+    let flags = bloodward.ffi.GBM_BO_USE_SCANOUT | bloodward.ffi.GBM_BO_USE_RENDERING
+    // hw-quirk: prefer a shared linear format until the primary plane's IN_FORMATS
+    // intersection is available. Older GBM drivers cannot allocate explicit modifiers.
+    let (w, h, format) = (size.width.to_u32(), size.height.to_u32(), e.format)
+    let window = bloodward.ffi.Gbm.surface_modifiers(device, w, h, format, [0u64], 1, flags)
+        ?? bloodward.ffi.Gbm.surface(device, w, h, format, flags) ?? fail RenderError.Window
+    errdefer bloodward.ffi.Gbm.destroy_surface(window)
+    let surface = bloodward.ffi.Egl.window_surface(e.display, e.config, window, .None) ?? fail RenderError.Window
+    .{ window, surface }
+}
+
+pub fn Swapchain.close(move s: Swapchain, e: EglContext, fd: i32) needs { bloodward.ffi.Gbm, bloodward.ffi.Egl, bloodward.ffi.Libdrm } {
+    e.unbind()
+    for fb in s.fb.values_view() { let _ = bloodward.ffi.Libdrm.rm_fb(fd, fb) }
+    let _ = bloodward.ffi.Egl.destroy_surface(e.display, s.surface)
+    bloodward.ffi.Gbm.destroy_surface(s.window)
+}
+
+pub fn Swapchain.release(s: Swapchain, move front: Front) needs { bloodward.ffi.Gbm } { bloodward.ffi.Gbm.release(s.window, front.bo) }
+
+fn Swapchain.bind(s: Swapchain, e: EglContext) needs { bloodward.ffi.Egl } fails { RenderError } {
+    e.bind(s.surface)?
+    let _ = bloodward.ffi.Egl.swap_interval(e.display, 0)
+}
+
+fn Swapchain.buffer_age(s: Swapchain, e: EglContext) -> i32 needs { bloodward.ffi.Egl } {
+    let age = 0i32
+    if e.age == .BufferAge && bloodward.ffi.Egl.query_surface(e.display, s.surface, bloodward.ffi.EGL_BUFFER_AGE_EXT, mut age) != 0 { age } else { 0 }
+}
+
+fn Swapchain.swap(mut s: Swapchain, e: EglContext, fd: i32) -> Front needs { bloodward.ffi.Gbm, bloodward.ffi.Egl, bloodward.ffi.Libdrm } fails { RenderError } {
+    if bloodward.ffi.Egl.swap(e.display, s.surface) == 0 { fail RenderError.Swap }
+    let bo = bloodward.ffi.Gbm.lock_front(s.window) ?? fail RenderError.Front
+    errdefer bloodward.ffi.Gbm.release(s.window, bo)
+    if s.fb.lookup(bo) is .Some(id) { return .{ bo, fb_id: id } }
+    let id = import_fb(bo, fd)?
+    s.fb.insert(bo, id)
+    .{ bo, fb_id: id }
+}
+
+fn import_fb(bo: bloodward.ffi.GbmBo, fd: i32) -> u32 needs { bloodward.ffi.Libdrm, bloodward.ffi.Gbm } fails { RenderError } {
+    let count = bloodward.ffi.Gbm.plane_count(bo)
+    if count < 1 || count > 4 { fail RenderError.Framebuffer }
+    let (handles, strides, offsets) = ([0u32; 4], [0u32; 4], [0u32; 4])
+    for i in 0..count.to_u64() {
+        handles[i] = bloodward.ffi.Gbm.handle(bo, i.to_i32())
+        strides[i] = bloodward.ffi.Gbm.stride(bo, i.to_i32())
+        offsets[i] = bloodward.ffi.Gbm.offset(bo, i.to_i32())
+    }
+    let (w, h, fmt) = (bloodward.ffi.Gbm.width(bo), bloodward.ffi.Gbm.height(bo), bloodward.ffi.Gbm.format(bo))
+    let modifier = bloodward.ffi.Gbm.modifier(bo)
+    let id = 0u32
+    if modifier != INVALID_MODIFIER {
+        let mods = [0u64; 4]
+        for i in 0..count.to_u64() { mods[i] = modifier }
+        if bloodward.ffi.Libdrm.add_fb_modifiers(fd, w, h, fmt, handles, strides, offsets, mods, mut id, bloodward.ffi.DRM_MODE_FB_MODIFIERS) == 0 { return id }
+        // hw-quirk: kernel/driver may lack ADDFB2_MODIFIERS. Only linear is
+        // safe to retry without the explicit modifier.
+        if modifier != 0 { fail RenderError.Framebuffer }
+    }
+    if bloodward.ffi.Libdrm.add_fb(fd, w, h, fmt, handles, strides, offsets, mut id, 0) != 0 { fail RenderError.Framebuffer }
+    id
+}

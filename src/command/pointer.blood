@@ -2,6 +2,8 @@
 // ref: sway/input/seat.c, sway/input/cursor.c (88869399), wlroots/types/wlr_cursor.c (c1d38536)
 namespace bloodward.command
 
+pub fn Session.pointer_position(s: Session) -> (f64, f64) { (s.pointer.x, s.pointer.y) }
+
 /// A point in layout coordinates. Like wlroots' cursor, it starts at the origin, not in the middle.
 @derive(Copy, Eq) struct Pointer { x: f64 = 0.0, y: f64 = 0.0 }
 

@@ -102,11 +102,17 @@ Minimalism benchmark: `oxwc/lib/owl` implements `libseat` + DRM/GBM + EGL/GLES2 
   - Per-output `DamageRing` (up to 16 disjoint `Rect`s; coalesce to bounding box if overflow) tracking the last **3 frames'** damage (triple-buffer safe via `EGL_EXT_buffer_age`, falling back to full-output damage only if `buffer_age == 0 || buffer_age > 3` so `buffer_age == 3` retains damage tracking).
   - If `output.damage.is_empty()` and no pending screencopy/modeset, **skip rendering completely** (zero GPU work, zero DRM commits); if any surface on that output still has pending `wl_surface.frame` callbacks, schedule a one-shot refresh-interval timer via `std.sys.TimerHeap` to flush them (arming no timer when none are pending, preserving 0 idle wakeups).
   - Render order per output (strict Sway 1.12 Z-order, `sway/tree/root.c:47-53`):
-    1. If session locked (`ext-session-lock-v1`): render lock surface (or solid `#000000` before a lock surface commits; solid `#FF0000` red if the lock client died without unlocking) + cursor **only**; never render normal windows or layer surfaces.
+    1. If session locked (`ext-session-lock-v1`): render only the output's lock surface over black, or solid `#990000` if the lock was abandoned. Never draw the normal scene or its cursor. Submit the lock generation with the flip; count it as presented only on that flip's DRM completion.
     2. Otherwise: output wallpaper/solid color → `shell_background` → `shell_bottom` → `tiling` (tiled workspace containers: borders + titlebars + client surface trees) → `floating` → `shell_top` → `fullscreen` → `fullscreen_global` → `unmanaged` (Xwayland override-redirect) → `shell_overlay` → popups (with their parent layer) → software cursor. (Note: `fullscreen` and `fullscreen_global` render *above* `shell_top` so bars do not cover fullscreen windows.)
   - Clip GL draws with `glScissor` per damage rect; pass damage rects to `FB_DAMAGE_CLIPS` on atomic DRM when supported.
   // ref: owl/src/render.c:owl_render_frame
   // ref: sway/sway/desktop/output.c:output_configure_scene
+
+`p3-render` provides the physical-output painter and EGL dma-buf import API.
+The shell/buffer unit still owns dma-buf negotiation and the layer-shell globals;
+Xwayland layers arrive with Xwayland. The current primary-plane swapchain
+tries linear explicitly, then the driver's default layout. Color repair uses
+EGL buffer age; KMS damage clips are not yet submitted.
 
 ### 1.4 Input Pipeline (`libinput` + `libxkbcommon` + `libXcursor`)
 

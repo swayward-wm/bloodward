@@ -1,0 +1,535 @@
+namespace bloodward.render
+
+@derive(Copy, Eq)
+pub enum FrameTag { Normal, Lock(u64) }
+
+priv fn select_pass(gate: bloodward.wayland.LockGate, out: u64) -> PassKind {
+    match gate.phase {
+        .Open => .Normal,
+        .Arming | .Locked => .Lock(gate.lock_gen, gate.surfaces.lookup(out)),
+        .Abandoned => .Abandoned(gate.lock_gen),
+    }
+}
+
+@derive(Copy, Eq)
+priv enum PassKind { Normal, Lock(u64, Option<bloodward.wl.WlSurface>), Abandoned(u64) }
+
+pub fn presented(mut gate: bloodward.wayland.LockGate, out: u64, tag: FrameTag) {
+    gate.presented_lock_gen.insert(out, match tag { .Normal => .None, .Lock(gen) => .Some(gen) })
+}
+
+test "lock_render selects only the output's lock image, black, or abandoned red" {
+    let gate = bloodward.wayland.LockGate.new()
+    let lock = bloodward.wl.WlSurface { raw: 42 }
+    gate.surfaces.insert(3, lock)
+    assert select_pass(gate, 3) == .Normal
+    gate.lock_gen = 7
+    gate.phase = .Arming
+    assert select_pass(gate, 3) == .Lock(7, .Some(lock))
+    assert select_pass(gate, 4) == .Lock(7, .None)
+    gate.phase = .Locked
+    assert select_pass(gate, 3) == .Lock(7, .Some(lock))
+    gate.phase = .Abandoned
+    assert select_pass(gate, 3) == .Abandoned(7)
+}
+
+test "lock_render normal and stale completed flips cannot cover a new generation" {
+    let gate = bloodward.wayland.LockGate.new()
+    gate.phase = .Arming
+    gate.lock_gen = 7
+    assert !gate.is_covered(3)
+    presented(mut gate, 3, .Normal)
+    assert gate.presented_lock_gen.lookup(3) == .Some(.None) && !gate.is_covered(3)
+    presented(mut gate, 3, .Lock(6))
+    assert gate.presented_lock_gen.lookup(3) == .Some(.Some(6)) && !gate.is_covered(3)
+    presented(mut gate, 3, .Lock(7))
+    assert gate.is_covered(3) && !gate.is_covered(4)
+    gate.phase = .Open
+    presented(mut gate, 3, .Normal)
+    assert gate.presented_lock_gen.lookup(3) == .Some(.None)
+}
+
+@derive(Copy, Eq) pub enum TextureKind { Rgba, Rgbx, External }
+@derive(Copy, Eq) pub struct Texture { priv id: u32, priv kind: TextureKind }
+
+fn Texture.target(t: Texture) -> u32 {
+    if t.kind == .External { bloodward.ffi.GL_TEXTURE_EXTERNAL_OES } else { bloodward.ffi.GL_TEXTURE_2D }
+}
+fn Texture.create(kind: TextureKind) -> Texture needs { bloodward.ffi.Gles2 } fails { RenderError } {
+    let id = 0u32
+    bloodward.ffi.Gles2.gen_texture(1, mut id)
+    if id == 0 { fail RenderError.Texture }
+    let t = Texture { id, kind }
+    t.bind()
+    let target = t.target()
+    bloodward.ffi.Gles2.texture_param(target, bloodward.ffi.GL_TEXTURE_MIN_FILTER, bloodward.ffi.GL_LINEAR)
+    bloodward.ffi.Gles2.texture_param(target, bloodward.ffi.GL_TEXTURE_MAG_FILTER, bloodward.ffi.GL_LINEAR)
+    bloodward.ffi.Gles2.texture_param(target, bloodward.ffi.GL_TEXTURE_WRAP_S, bloodward.ffi.GL_CLAMP_TO_EDGE)
+    bloodward.ffi.Gles2.texture_param(target, bloodward.ffi.GL_TEXTURE_WRAP_T, bloodward.ffi.GL_CLAMP_TO_EDGE)
+    t
+}
+fn Texture.bind(t: Texture) needs { bloodward.ffi.Gles2 } {
+    bloodward.ffi.Gles2.active_texture(bloodward.ffi.GL_TEXTURE0)
+    bloodward.ffi.Gles2.bind_texture(t.target(), t.id)
+}
+fn Texture.destroy(t: Texture) needs { bloodward.ffi.Gles2 } { bloodward.ffi.Gles2.delete_texture(1, [t.id]) }
+
+const VERTEX: std.ffi.CStr = c"attribute vec2 xy; uniform mat3 project; uniform mat3 transform; varying mediump vec2 uv; void main() { gl_Position=vec4((project*vec3(xy,1.)).xy,0.,1.); uv=(transform*vec3(xy,1.)).xy; }"
+const SOLID: std.ffi.CStr = c"precision mediump float; uniform vec4 color; void main() { gl_FragColor=color; }"
+const TEXTURE: std.ffi.CStr = c"precision mediump float; varying mediump vec2 uv; uniform sampler2D image; uniform float opaque; void main() { vec4 c=texture2D(image,uv); gl_FragColor=vec4(c.rgb,mix(c.a,1.,opaque)); }"
+const EXTERNAL: std.ffi.CStr = c"#extension GL_OES_EGL_image_external : require
+precision mediump float; varying mediump vec2 uv; uniform samplerExternalOES image; void main() { gl_FragColor=texture2D(image,uv); }"
+
+fn shader(kind: u32, src: std.ffi.CStr) -> u32 needs { bloodward.ffi.Gles2 } fails { RenderError } {
+    let id = bloodward.ffi.Gles2.create_shader(kind)
+    if id == 0 { fail RenderError.Shader }
+    errdefer bloodward.ffi.Gles2.delete_shader(id)
+    bloodward.ffi.Gles2.shader_source(id, src)
+    bloodward.ffi.Gles2.compile(id)
+    let ok = 0i32
+    bloodward.ffi.Gles2.shader_param(id, bloodward.ffi.GL_COMPILE_STATUS, mut ok)
+    if ok == 0 { fail RenderError.Shader }
+    id
+}
+
+@derive(Copy)
+struct Program { id: u32, xy: u32, project: i32, uv: i32, image: i32, color: i32, opaque: i32 }
+fn Program.make(fragment: std.ffi.CStr) -> Program needs { bloodward.ffi.Gles2 } fails { RenderError } {
+    let vert = shader(bloodward.ffi.GL_VERTEX_SHADER, VERTEX)?
+    defer bloodward.ffi.Gles2.delete_shader(vert)
+    let frag = shader(bloodward.ffi.GL_FRAGMENT_SHADER, fragment)?
+    defer bloodward.ffi.Gles2.delete_shader(frag)
+    let id = bloodward.ffi.Gles2.create_program()
+    if id == 0 { fail RenderError.Shader }
+    errdefer bloodward.ffi.Gles2.delete_program(id)
+    bloodward.ffi.Gles2.attach_shader(id, vert)
+    bloodward.ffi.Gles2.attach_shader(id, frag)
+    bloodward.ffi.Gles2.link(id)
+    let ok = 0i32
+    bloodward.ffi.Gles2.program_param(id, bloodward.ffi.GL_LINK_STATUS, mut ok)
+    if ok == 0 { fail RenderError.Shader }
+    .{ id, xy: bloodward.ffi.Gles2.attrib(id, c"xy").to_u32(), project: bloodward.ffi.Gles2.uniform(id, c"project"),
+        uv: bloodward.ffi.Gles2.uniform(id, c"transform"), image: bloodward.ffi.Gles2.uniform(id, c"image"),
+        color: bloodward.ffi.Gles2.uniform(id, c"color"), opaque: bloodward.ffi.Gles2.uniform(id, c"opaque") }
+}
+
+/// GPU resources are owned by one EGL context. Destroying that context frees all
+/// remaining objects (also when a GPU has been removed and cannot be made current).
+pub struct Painter {
+    priv solid: Program, priv rgba: Program, priv external: Option<Program>, priv quad: u32, priv upload: PixelUpload,
+    priv images: Map<u64, CachedImage> = Map.new(), priv titles: Map<u64, CachedTitle> = Map.new(),
+    priv cursor: CursorImage,
+}
+
+fn Painter.open() -> Painter needs { bloodward.ffi.Gles2, bloodward.ffi.Xcursor, std.Unsafe, std.sys.Env } fails { RenderError } {
+    let ext = extensions(bloodward.ffi.Gles2.string(bloodward.ffi.GL_EXTENSIONS))
+    let solid = Program.make(SOLID)?
+    errdefer bloodward.ffi.Gles2.delete_program(solid.id)
+    let rgba = Program.make(TEXTURE)?
+    errdefer bloodward.ffi.Gles2.delete_program(rgba.id)
+    let external: Option<Program> = if has_extension(ext, "GL_OES_EGL_image_external") { .Some(Program.make(EXTERNAL)?) } else { .None }
+    errdefer { if external is .Some(p) { bloodward.ffi.Gles2.delete_program(p.id) } }
+    let quad = 0u32
+    bloodward.ffi.Gles2.gen_buffer(1, mut quad)
+    if quad == 0 { fail RenderError.Shader }
+    errdefer bloodward.ffi.Gles2.delete_buffer(1, [quad])
+    bloodward.ffi.Gles2.bind_buffer(bloodward.ffi.GL_ARRAY_BUFFER, quad)
+    bloodward.ffi.Gles2.buffer_data(bloodward.ffi.GL_ARRAY_BUFFER, 32, [0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0], bloodward.ffi.GL_STATIC_DRAW)
+    if bloodward.ffi.Gles2.error() != 0 { fail RenderError.Shader }
+    .{ solid, rgba, external, quad, upload: pixel_upload(ext), cursor: load_cursor() }
+}
+
+fn projection(view: bloodward.tree.Rect, r: bloodward.tree.Rect) -> [f32; 9] {
+    let (x, y) = (2.0f32 / view.width.to_f32(), -2.0f32 / view.height.to_f32())
+    [r.width.to_f32()*x, 0.0, 0.0, 0.0, r.height.to_f32()*y, 0.0, r.x.to_f32()*x-1.0, r.y.to_f32()*y+1.0, 1.0]
+}
+
+// ref: wlroots/render/gles2/pass.c:set_tex_matrix
+// Inverse of buffer -> surface (coordinates in both are top-left, y down).
+fn uv_transform(t: i32) -> [f32; 9] {
+    match t {
+        1 => [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0],
+        2 => [-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 1.0, 1.0],
+        3 => [0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 1.0],
+        4 => [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+        5 => [0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        6 => [1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 1.0],
+        7 => [0.0, -1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        _ => [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+    }
+}
+
+fn scissor(view: bloodward.tree.Rect, r: bloodward.tree.Rect) needs { bloodward.ffi.Gles2 } {
+    bloodward.ffi.Gles2.scissor(r.x, view.height - r.y - r.height, r.width, r.height)
+}
+fn Program.start(p: Program, view: bloodward.tree.Rect, r: bloodward.tree.Rect) needs { bloodward.ffi.Gles2 } {
+    bloodward.ffi.Gles2.use_program(p.id)
+    bloodward.ffi.Gles2.uniform_matrix3(p.project, 1, 0, projection(view, r))
+}
+fn Program.draw(p: Program) needs { bloodward.ffi.Gles2 } {
+    bloodward.ffi.Gles2.attrib_pointer(p.xy, 2, bloodward.ffi.GL_FLOAT, 0, 0, 0)
+    bloodward.ffi.Gles2.enable_attrib(p.xy)
+    bloodward.ffi.Gles2.draw_arrays(bloodward.ffi.GL_TRIANGLE_STRIP, 0, 4)
+    bloodward.ffi.Gles2.disable_attrib(p.xy)
+}
+
+fn color_channels(rgba: u32) -> (f32, f32, f32, f32) {
+    (((rgba >> 24) & 255).to_f32() / 255.0, ((rgba >> 16) & 255).to_f32() / 255.0,
+        ((rgba >> 8) & 255).to_f32() / 255.0, (rgba & 255).to_f32() / 255.0)
+}
+fn Painter.fill(g: Painter, view: bloodward.tree.Rect, r: bloodward.tree.Rect, rgba: u32) needs { bloodward.ffi.Gles2 } {
+    let (red, green, blue, alpha) = color_channels(rgba)
+    g.solid.start(view, r)
+    bloodward.ffi.Gles2.uniform_rgba(g.solid.color, red*alpha, green*alpha, blue*alpha, alpha)
+    g.solid.draw()
+}
+fn Painter.draw_texture(g: Painter, view: bloodward.tree.Rect, r: bloodward.tree.Rect, tex: Texture, transform: i32) needs { bloodward.ffi.Gles2 } {
+    let p = match tex.kind {
+        .External => { let .Some(p) = g.external else { return }; p },
+        .Rgba | .Rgbx => g.rgba,
+    }
+    p.start(view, r)
+    tex.bind()
+    bloodward.ffi.Gles2.uniform_i(p.image, 0)
+    bloodward.ffi.Gles2.uniform_f(p.opaque, if tex.kind == .Rgbx { 1.0 } else { 0.0 })
+    bloodward.ffi.Gles2.uniform_matrix3(p.uv, 1, 0, uv_transform(transform))
+    p.draw()
+}
+
+@derive(Copy, Eq)
+struct SurfaceImage { surface: u64, buffer: u64, storage: u64, revision: u64, transform: i32 }
+@derive(Copy)
+struct CachedImage { texture: Texture, storage: u64, revision: u64 }
+
+@derive(Eq)
+enum Draw {
+    Fill(bloodward.tree.Rect, u32)
+    Surface(bloodward.tree.Rect, SurfaceImage)
+    Title(bloodward.tree.Rect, u64, TitleStyle)
+    Cursor(bloodward.tree.Rect, Texture)
+}
+fn Draw.area(item: Draw) -> bloodward.tree.Rect {
+    match item { .Fill(r, _) | .Surface(r, _) | .Title(r, _, _) | .Cursor(r, _) => r }
+}
+
+struct ScenePass {
+    tag: FrameTag,
+    priv color: u32,
+    priv draws: Vec<Draw> = [],
+}
+
+fn ScenePass.add(mut p: ScenePass, move d: Draw, clip: bloodward.tree.Rect) {
+    if intersect(clip, d.area()).is_some() { p.draws.push(move d) }
+}
+
+@derive(Copy)
+struct Screen { clip: bloodward.tree.Rect, origin: bloodward.tree.Rect, scale: i32 }
+fn Screen.rect(s: Screen, r: bloodward.tree.FRect) -> bloodward.tree.Rect {
+    let scale = s.scale.to_f64()
+    let (lx, ly) = ((r.x - s.origin.x.to_f64()) * scale, (r.y - s.origin.y.to_f64()) * scale)
+    let (x, y) = (lx.round().to_i32(), ly.round().to_i32())
+    let (end_x, end_y) = ((lx + r.width * scale).round().to_i32(), (ly + r.height * scale).round().to_i32())
+    .{ x, y, width: end_x.saturating_sub(x), height: end_y.saturating_sub(y) }
+}
+fn float_rect(r: bloodward.tree.Rect) -> bloodward.tree.FRect {
+    .{ x: r.x.to_f64(), y: r.y.to_f64(), width: r.width.to_f64(), height: r.height.to_f64() }
+}
+
+fn add_surface(mut pass: ScenePass, s: bloodward.wayland.State, surface: u64, x: f64, y: f64, screen: Screen) {
+    let .Some((b, preferred)) = bloodward.wayland.compositor.shown(s.surfaces, surface) else { return }
+    let (bw, bh) = (b.width.to_f64(), b.height.to_f64())
+    let (w, h) = if preferred.transform % 2 == 0 { (bw, bh) } else { (bh, bw) }
+    let r = screen.rect(.{ x, y, width: w/preferred.scale.to_f64(), height: h/preferred.scale.to_f64() })
+    let (storage, revision) = bloodward.wayland.compositor.pixel_epochs(s.surfaces, surface)
+    pass.add(.Surface(r, .{ surface, buffer: b.raw, storage, revision, transform: preferred.transform }), screen.clip)
+}
+
+fn add_layers(mut pass: ScenePass, s: bloodward.wayland.State, root: u64, x: f64, y: f64, screen: Screen) {
+    for part in bloodward.wayland.subcompositor.layers(s, root) {
+        add_surface(mut pass, s, part.surface, x + part.x.to_f64(), y + part.y.to_f64(), screen)
+    }
+}
+
+struct PopupLayer {
+    children: Map<u64, Vec<bloodward.protocols.xdg_shell.PopupSurface>>,
+    roots: Vec<(u64, f64, f64)> = [],
+}
+
+// Sway puts xdg popups above the window trees. Track only roots visited by
+// this output's scene walk, so hidden tabs/workspaces cannot show popups.
+// ref: sway/sway/desktop/xdg_shell.c:handle_new_popup
+fn PopupLayer.draw(p: PopupLayer, mut pass: ScenePass, s: bloodward.wayland.State, screen: Screen) {
+    let todo: Vec<(bloodward.protocols.xdg_shell.PopupSurface, f64, f64)> = []
+    for (view, x, y) in p.roots {
+        p.queue(mut todo, view, x, y)
+        while todo.try_pop() is .Some((popup, left, top)) {
+            if bloodward.wayland.compositor.shown(s.surfaces, popup.wl).is_none() { continue }
+            let (x, y) = (left + popup.x.to_f64(), top + popup.y.to_f64())
+            add_layers(mut pass, s, popup.wl, x - popup.left.to_f64(), y - popup.top.to_f64(), screen)
+            p.queue(mut todo, popup.view, x, y)
+        }
+    }
+}
+
+fn PopupLayer.queue(p: PopupLayer, mut todo: Vec<(bloodward.protocols.xdg_shell.PopupSurface, f64, f64)>, parent: u64, x: f64, y: f64) {
+    let .Some(children) = p.children.get_view(parent) else { return }
+    for i in 0..children.len() { todo.push((children[children.len() - 1 - i], x, y)) }
+}
+
+// ref: sway/sway/desktop/output.c:output_configure_scene
+fn compose(s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, out: u64, name: str, scale: i32, clip: bloodward.tree.Rect, cursor: CursorImage) -> ScenePass {
+    match select_pass(s.lock_gate, out) {
+        .Lock(gen, surface) => {
+            let pass = ScenePass { tag: .Lock(gen), color: 0x000000ff }
+            if surface is .Some(lock) { add_layers(mut pass, s, lock.raw, 0.0, 0.0, .{ clip, origin: .{}, scale }) }
+            pass
+        },
+        // sway-quirk: abandonment gets a distinct red screen, never the old lock image.
+        .Abandoned(gen) => .{ tag: .Lock(gen), color: 0x990000ff },
+        .Normal => {
+            let pass = ScenePass { tag: .Normal, color: 0x000000ff }
+            let .Some(k) = session.tree.output_find_by_name(name) else { return pass }
+            let .Some(output) = barrier.outputs.get_view(k) else { return pass }
+            let screen = Screen { clip, origin: output.rect, scale }
+            let popups = PopupLayer { children: bloodward.protocols.xdg_shell.popup_children(s.shell) }
+            if barrier.fullscreen_global is .Some(root) {
+                container_items(mut pass, mut popups, s, session, barrier, root, screen)
+            } else if output.active_workspace is .Some(key) && session.tree.workspaces_map.get_view(key) is .Some(ws) {
+                if ws.current.fullscreen is .Some(root) {
+                    container_items(mut pass, mut popups, s, session, barrier, root, screen)
+                } else {
+                    let todo: Vec<VisitContainer> = []
+                    queue_children(mut pass, mut todo, session, barrier, .Workspace(key), ws.current.layout, float_rect(ws.current.rect), ws.current.tiling, screen)
+                    draw_containers(mut pass, mut popups, mut todo, s, session, barrier, screen)
+                    for root in ws.current.floating { container_items(mut pass, mut popups, s, session, barrier, root, screen) }
+                }
+            }
+            popups.draw(mut pass, s, screen)
+            cursor_items(mut pass, cursor, s, session.pointer_position(), screen)
+            pass
+        },
+    }
+}
+
+@derive(Copy, Eq) enum TitlebarMode { Individual, Shared }
+@derive(Copy) struct VisitContainer { key: std.SlotMap.Key<bloodward.tree.Container>, title: TitlebarMode }
+
+fn container_items(mut pass: ScenePass, mut popups: PopupLayer, s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, root: std.SlotMap.Key<bloodward.tree.Container>, screen: Screen) {
+    let todo: Vec<VisitContainer> = [.{ key: root, title: .Individual }]
+    draw_containers(mut pass, mut popups, mut todo, s, session, barrier, screen)
+}
+
+fn draw_containers(mut pass: ScenePass, mut popups: PopupLayer, mut todo: Vec<VisitContainer>, s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, screen: Screen) {
+    while todo.try_pop() is .Some(node) {
+        let k = node.key
+        let .Some(c) = session.tree.containers_map.get_view(k) else { continue }
+        if c.view_id is .Some(view) {
+            let .Some((wl, left, top)) = bloodward.protocols.xdg_shell.render_origin(s.shell, view) else { continue }
+            if c.current.fullscreen_mode == .None { decoration(mut pass, c, session, screen, node.title) }
+            let content = c.current.content
+            add_layers(mut pass, s, wl, content.x - left.to_f64(), content.y - top.to_f64(), screen)
+            if popups.children.contains(view) { popups.roots.push((view, content.x, content.y)) }
+        } else {
+            queue_children(mut pass, mut todo, session, barrier, .Container(k), c.current.layout, c.current.geom, c.current.children, screen)
+        }
+    }
+}
+
+fn queue_children(mut pass: ScenePass, mut todo: Vec<VisitContainer>, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, parent: bloodward.tree.NodeRef, layout: bloodward.tree.Layout, box: bloodward.tree.FRect, kids: Vec<std.SlotMap.Key<bloodward.tree.Container>>, screen: Screen) {
+    let count = kids.len()
+    if count == 0 { return }
+    if !(layout == .Tabbed || layout == .Stacked) || (count == 1 && session.arranger.hide_lone_tab) {
+        for i in 0..count { todo.push(.{ key: kids[count - i - 1], title: .Individual }) }
+        return
+    }
+    let active = barrier.active_children.lookup(parent) ?? kids[0]
+    let h = session.arranger.titlebar_height.to_f64()
+    for i in 0..count {
+        let .Some(c) = session.tree.containers_map.get_view(kids[i]) else { continue }
+        let tab = if layout == .Tabbed {
+            let w = box.width / count.to_f64()
+            bloodward.tree.FRect { x: box.x + w * i.to_f64(), y: box.y, width: w, height: h }
+        } else { bloodward.tree.FRect { x: box.x, y: box.y + h * i.to_f64(), width: box.width, height: h } }
+        let colors = session.settings.options.colors
+        let brush = if c.urgent { colors.urgent } else if c.current.focused { colors.focused }
+            else if kids[i] == active { colors.focused_tab_title ?? colors.focused_inactive } else { colors.unfocused }
+        title_item(mut pass, c, session, screen, screen.rect(tab), brush)
+    }
+    todo.push(.{ key: active, title: .Shared })
+}
+
+fn decoration(mut pass: ScenePass, c: bloodward.tree.Container, session: bloodward.command.Session, screen: Screen, mode: TitlebarMode) {
+    let cur = c.current
+    if cur.border == .None || cur.border == .Csd { return }
+    let colors = session.settings.options.colors
+    let brush = if c.urgent { colors.urgent } else if cur.focused { colors.focused } else { colors.unfocused }
+    let box = screen.rect(cur.geom)
+    let content = screen.rect(cur.content)
+    let bottom_y = content.y.saturating_add(content.height)
+    let right_x = content.x.saturating_add(content.width)
+    let top_h = content.y.saturating_sub(box.y)
+    if cur.border_left { pass.add(.Fill(.{ x: box.x, y: content.y, width: content.x.saturating_sub(box.x), height: content.height }, brush.child_border.rgba), screen.clip) }
+    if cur.border_right { pass.add(.Fill(.{ x: right_x, y: content.y, width: box.x.saturating_add(box.width).saturating_sub(right_x), height: content.height }, brush.child_border.rgba), screen.clip) }
+    if cur.border_bottom { pass.add(.Fill(.{ x: box.x, y: bottom_y, width: box.width, height: box.y.saturating_add(box.height).saturating_sub(bottom_y) }, brush.child_border.rgba), screen.clip) }
+    if mode == .Shared { return }
+    let top = bloodward.tree.Rect { x: box.x, y: box.y, width: box.width, height: top_h }
+    if cur.border == .Normal { title_item(mut pass, c, session, screen, top, brush) }
+    else if cur.border_top { pass.add(.Fill(top, brush.child_border.rgba), screen.clip) }
+}
+
+fn title_item(mut pass: ScenePass, c: bloodward.tree.Container, session: bloodward.command.Session, screen: Screen, top: bloodward.tree.Rect, brush: bloodward.command.BorderColors) {
+    let line = std.num.min(top.height, c.current.border_thickness * screen.scale)
+    let text = if c.representation is .Some(group) { group.clone() } else { c.title.clone() }
+    pass.add(.Fill(top, brush.background.rgba), screen.clip)
+    pass.add(.Fill(.{ x: top.x, y: top.y, width: top.width, height: line }, brush.border.rgba), screen.clip)
+    pass.add(.Title(top, c.id, .{ text, font: session.settings.font.clone(), color: brush.text.rgba, align: session.settings.options.title_align, scale: screen.scale }), screen.clip)
+}
+
+fn ScenePass.damage(p: ScenePass, previous: Option<ScenePass>, clip: bloodward.tree.Rect) -> Region {
+    let .Some(old) = previous else { return full_damage(clip) }
+    if p.tag != old.tag || p.color != old.color { return full_damage(clip) }
+    let changed = Region.new(clip)
+    let shared = std.num.min(p.draws.len(), old.draws.len())
+    for i in 0..shared {
+        if p.draws[i] == old.draws[i] { continue }
+        changed.add(p.draws[i].area()); changed.add(old.draws[i].area())
+    }
+    for i in shared..p.draws.len() { changed.add(p.draws[i].area()) }
+    for i in shared..old.draws.len() { changed.add(old.draws[i].area()) }
+    changed
+}
+
+fn Painter.surface_texture(mut g: Painter, mut s: bloodward.wayland.State, image: SurfaceImage) -> Option<Texture> needs { std.os.Libc, bloodward.ffi.Gles2 } {
+    let old = g.images.lookup(image.surface)
+    if old is .Some(c) && c.revision == image.revision { return .Some(c.texture) }
+    let previous: Option<Texture> = if old is .Some(c) && c.storage == image.storage { .Some(c.texture) } else { .None }
+    let damage = bloodward.wayland.compositor.take_damage(mut s.surfaces, image.surface)
+    let tex = shm_texture(mut s.shm, image.buffer, g.upload, previous, damage.view_of())
+    if old is .Some(c) && (previous.is_none() || tex.is_none()) { c.texture.destroy(); let _ = g.images.remove(image.surface) }
+    if tex is .Some(t) { g.images.insert(image.surface, .{ texture: t, storage: image.storage, revision: image.revision }) }
+    tex
+}
+
+fn Painter.has_garbage(g: Painter, s: bloodward.wayland.State, t: bloodward.tree.Tree) -> bool {
+    g.images.keys_view().any({ id => bloodward.wayland.compositor.shown(s.surfaces, id).is_none() }) ||
+        g.titles.keys_view().any({ id => !t.id_to_node.contains(id) })
+}
+
+fn Painter.collect(mut g: Painter, s: bloodward.wayland.State, t: bloodward.tree.Tree) needs { bloodward.ffi.Gles2 } {
+    g.images.retain { id, c =>
+        if bloodward.wayland.compositor.shown(s.surfaces, id).is_some() { true } else { c.texture.destroy(); false }
+    }
+    g.titles.retain { id, c =>
+        if t.id_to_node.contains(id) { true } else { c.texture.destroy(); false }
+    }
+}
+
+fn Painter.paint(mut g: Painter, mut s: bloodward.wayland.State, pass: ScenePass, view: bloodward.tree.Rect, damage: Region) needs { bloodward.ffi.Gles2, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, std.os.Libc, std.Unsafe } fails { RenderError } {
+    bloodward.ffi.Gles2.viewport(0, 0, view.width, view.height)
+    bloodward.ffi.Gles2.bind_buffer(bloodward.ffi.GL_ARRAY_BUFFER, g.quad)
+    bloodward.ffi.Gles2.enable(bloodward.ffi.GL_SCISSOR_TEST)
+    bloodward.ffi.Gles2.enable(bloodward.ffi.GL_BLEND)
+    bloodward.ffi.Gles2.blend_func(bloodward.ffi.GL_ONE, bloodward.ffi.GL_ONE_MINUS_SRC_ALPHA)
+    let (r, green, b, a) = color_channels(pass.color)
+    bloodward.ffi.Gles2.clear_color(r, green, b, a)
+    for dirty in damage.rectangles() {
+        scissor(view, dirty)
+        bloodward.ffi.Gles2.clear(bloodward.ffi.GL_COLOR_BUFFER_BIT)
+        for d in pass.draws {
+            if intersect(dirty, d.area()).is_none() { continue }
+            match d {
+                .Fill(area, rgba) => g.fill(view, area, rgba),
+                .Surface(area, source) => {
+                    if g.surface_texture(mut s, source) is .Some(tex) { g.draw_texture(view, area, tex, source.transform) }
+                },
+                .Title(area, id, style) => {
+                    if title_texture(mut g.titles, id, style, area) is .Some(tex) { g.draw_texture(view, area, tex, 0) }
+                },
+                .Cursor(area, tex) => g.draw_texture(view, area, tex, 0),
+            }
+        }
+    }
+    bloodward.ffi.Gles2.disable(bloodward.ffi.GL_SCISSOR_TEST)
+    if bloodward.ffi.Gles2.error() != 0 { fail RenderError.Texture }
+}
+
+pub struct Renderer { priv egl: EglContext, priv painter: Option<Painter> = .None }
+
+pub fn Renderer.open(gbm: bloodward.ffi.GbmDevice) -> Renderer needs { bloodward.ffi.Egl } fails { RenderError } {
+    .{ egl: EglContext.open(gbm)? }
+}
+pub fn Renderer.close(move r: Renderer) needs { bloodward.ffi.Egl } { r.egl.close() }
+
+/// State of each physical output between atomic updates. The DRM backend owns
+/// each submitted Front independently of the EGL back buffer.
+pub struct Target {
+    priv swapchain: Swapchain, priv clip: bloodward.tree.Rect,
+    priv damage: DamageTracker, priv previous: Option<ScenePass> = .None,
+}
+
+pub fn Target.open(r: Renderer, gbm: bloodward.ffi.GbmDevice, width: i32, height: i32) -> Target needs { bloodward.ffi.Egl, bloodward.ffi.Gbm } fails { RenderError } {
+    let clip = bloodward.tree.Rect { width, height }
+    .{ swapchain: Swapchain.open(r.egl, gbm, clip)?, clip, damage: DamageTracker.new(clip) }
+}
+pub fn Target.close(move t: Target, r: Renderer, fd: i32) needs { bloodward.ffi.Egl, bloodward.ffi.Gbm, bloodward.ffi.Libdrm } { t.swapchain.close(r.egl, fd) }
+pub fn Target.release(t: Target, move f: Front) needs { bloodward.ffi.Gbm } { t.swapchain.release(move f) }
+
+/// EGL swapped, but KMS never queued this frame. Do not use it as the scene
+/// baseline (including for frame callbacks) or trust its buffer-age history.
+pub fn Target.discard(mut t: Target, move f: Front) needs { bloodward.ffi.Gbm } {
+    t.release(move f)
+    t.previous = .None
+    t.damage = DamageTracker.new(t.clip)
+}
+
+pub struct Rendered { pub front: Front, pub tag: FrameTag }
+
+fn ScenePass.callbacks_allowed(p: ScenePass, gate: bloodward.wayland.LockGate) -> bool {
+    match (gate.phase, p.tag) {
+        (.Open, .Normal) => true,
+        (.Arming, .Lock(g)) | (.Locked, .Lock(g)) => g == gate.lock_gen,
+        _ => false,
+    }
+}
+
+pub fn Target.wants_frame(t: Target, s: bloodward.wayland.State) -> bool {
+    let .Some(p) = t.previous else { return false }
+    if !p.callbacks_allowed(s.lock_gate) { return false }
+    p.draws.any({ d => d is .Surface(_, img) && bloodward.wayland.compositor.has_frame(s.surfaces, img.surface) })
+}
+
+pub fn Target.frame_done(t: Target, mut s: bloodward.wayland.State, ms: u32) needs { bloodward.wl.Shim } {
+    let .Some(p) = t.previous else { return }
+    if !p.callbacks_allowed(s.lock_gate) { return }
+    for d in p.draws {
+        if d is .Surface(_, img) { bloodward.wayland.compositor.frame_done(mut s, img.surface, ms) }
+    }
+}
+
+pub fn Target.render(mut t: Target, mut r: Renderer, mut s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, o: bloodward.wayland.output.Output, fd: i32) -> Option<Rendered> needs { bloodward.ffi.Egl, bloodward.ffi.Gbm, bloodward.ffi.Libdrm, bloodward.ffi.Gles2, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, bloodward.ffi.Xcursor, std.sys.Env, std.os.Libc, std.Unsafe } fails { RenderError } {
+    if r.painter.is_none() {
+        t.swapchain.bind(r.egl)?
+        r.painter = .Some(Painter.open()?)
+    }
+    let .Some(g) = std.mem.replace(mut r.painter, .None) else { fail RenderError.Context }
+    let result = try {
+        let pass = compose(s, session, barrier, o.number, o.name, o.scale, t.clip, g.cursor)
+        let delta = pass.damage(t.previous, t.clip)
+        if delta.empty() {
+            if g.has_garbage(s, session.tree) { t.swapchain.bind(r.egl)?; g.collect(s, session.tree) }
+            Option<Rendered>.None
+        } else {
+            t.swapchain.bind(r.egl)?
+            g.collect(s, session.tree)
+            let repair = t.damage.repaint(delta, t.swapchain.buffer_age(r.egl))
+            g.paint(mut s, pass, t.clip, repair)?
+            let front = t.swapchain.swap(r.egl, fd)?
+            let tag = pass.tag
+            t.previous = .Some(move pass)
+            t.damage.swapped(delta)
+            Option<Rendered>.Some(Rendered { front, tag })
+        }
+    }
+    r.painter = .Some(move g)
+    result?
+}

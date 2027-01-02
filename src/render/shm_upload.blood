@@ -1,0 +1,68 @@
+namespace bloodward.render
+
+@derive(Copy, Eq) enum PixelUpload { Swizzle, Bgra, BgraRowLength }
+
+fn pixel_upload(ext: str) -> PixelUpload {
+    if !has_extension(ext, "GL_EXT_texture_format_BGRA8888") { return .Swizzle }
+    if has_extension(ext, "GL_EXT_unpack_subimage") { .BgraRowLength } else { .Bgra }
+}
+
+/// wl_shm formats are little-endian. XRGB uses the same bytes but the shader supplies alpha 1.
+/// The wl_shm borrow lasts through the final GLES copy and never escapes with_pixels.
+fn shm_texture(mut s: bloodward.wayland.shm.State, raw: u64, upload: PixelUpload, previous: Option<Texture>, damage: [bloodward.tree.Rect]) -> Option<Texture> needs { std.os.Libc, bloodward.ffi.Gles2 } {
+    bloodward.wayland.shm.with_pixels(mut s, raw) { bytes, layout =>
+        let kind: TextureKind = if layout.format == .Xrgb8888 { TextureKind.Rgbx } else { .Rgba }
+        let .Some(tex) = (try { previous ?? Texture.create(kind)? }).ok() else { return Option<Texture>.None }
+        tex.bind()
+        let full = bloodward.tree.Rect { width: layout.width, height: layout.height }
+        if previous is .None {
+            let format = if upload == .Swizzle { bloodward.ffi.GL_RGBA } else { bloodward.ffi.GL_BGRA_EXT }
+            bloodward.ffi.Gles2.texture_image(tex.target(), 0, format.to_i32(), layout.width, layout.height, 0, format, bloodward.ffi.GL_UNSIGNED_BYTE, .None)
+            upload_rect(tex, bytes, layout.stride, full, upload)
+        } else {
+            for r in damage { if intersect(full, r) is .Some(part) { upload_rect(tex, bytes, layout.stride, part, upload) } }
+        }
+        if bloodward.ffi.Gles2.error() != 0 { if previous is .None { tex.destroy() }; .None } else { .Some(tex) }
+    } ?? .None
+}
+
+fn upload_rect(tex: Texture, bytes: [u8], stride: i32, r: bloodward.tree.Rect, upload: PixelUpload) needs { bloodward.ffi.Gles2 } {
+    let row_start = r.y.to_u64() * stride.to_u64() + r.x.to_u64() * 4
+    let len = r.width.to_u64() * 4
+    if upload == .BgraRowLength && stride % 4 == 0 {
+        bloodward.ffi.Gles2.pixel_store(bloodward.ffi.GL_UNPACK_ROW_LENGTH_EXT, stride / 4)
+        defer bloodward.ffi.Gles2.pixel_store(bloodward.ffi.GL_UNPACK_ROW_LENGTH_EXT, 0)
+        bloodward.ffi.Gles2.sub_bytes(tex.target(), 0, r.x, r.y, r.width, r.height, bloodward.ffi.GL_BGRA_EXT, bloodward.ffi.GL_UNSIGNED_BYTE, bytes[row_start..bytes.len()])
+        return
+    }
+    let scratch = Vec.with_capacity<u8>(if upload == .Swizzle { len } else { 0 })
+    for y in 0..r.height {
+        let at = row_start + y.to_u64() * stride.to_u64()
+        let row = bytes[at..at + len]
+        if upload == .Swizzle {
+            scratch.clear()
+            for x in 0..r.width.to_u64() { let i = x * 4; scratch.push(row[i + 2]); scratch.push(row[i + 1]); scratch.push(row[i]); scratch.push(row[i + 3]) }
+            bloodward.ffi.Gles2.sub_bytes(tex.target(), 0, r.x, r.y + y, r.width, 1, bloodward.ffi.GL_RGBA, bloodward.ffi.GL_UNSIGNED_BYTE, scratch.view_of())
+        } else {
+            bloodward.ffi.Gles2.sub_bytes(tex.target(), 0, r.x, r.y + y, r.width, 1, bloodward.ffi.GL_BGRA_EXT, bloodward.ffi.GL_UNSIGNED_BYTE, row)
+        }
+    }
+}
+
+/// Cairo/Xcursor pixels are native-endian premultiplied ARGB32; translate to RGBA
+/// without depending on a BGRA driver extension or a particular native byte order.
+fn native_argb(pixels: std.ffi.Ptr<u32>, width: i32, height: i32, stride: i32) -> Texture needs { bloodward.ffi.Gles2, std.Unsafe } fails { RenderError } {
+    let tex = Texture.create(.Rgba)?
+    errdefer tex.destroy()
+    let rgba = Vec.with_capacity<u8>(width.to_u64() * height.to_u64() * 4)
+    for y in 0..height.to_u64() {
+        for x in 0..width.to_u64() {
+            let argb = pixels.read_at(y * stride.to_u64() + x)
+            rgba.push(((argb >> 16) & 255).to_u8()); rgba.push(((argb >> 8) & 255).to_u8())
+            rgba.push((argb & 255).to_u8()); rgba.push((argb >> 24).to_u8())
+        }
+    }
+    bloodward.ffi.Gles2.texture_bytes(tex.target(), 0, bloodward.ffi.GL_RGBA.to_i32(), width, height, 0, bloodward.ffi.GL_RGBA, bloodward.ffi.GL_UNSIGNED_BYTE, rgba.view_of())
+    if bloodward.ffi.Gles2.error() != 0 { fail RenderError.Texture }
+    tex
+}

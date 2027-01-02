@@ -9,6 +9,7 @@ const FD_UDEV: u64 = 6
 const SLOT_FRAME: u64 = 0
 const SLOT_TRANSACTION: u64 = 1
 const SLOT_URGENCY: u64 = 2
+const SLOT_FLIP_RETRY: u64 = 3
 const FRAME_NS: u64 = 16_000_000
 const SA_NOCLDWAIT: i32 = 2
 
@@ -100,7 +101,7 @@ priv fn sync_headless(mut s: wayland.State, mut session: command.Session) needs 
     }
 }
 
-priv fn sync_backend(mut backend: backend.drm.OutputBackend, mut s: wayland.State, mut session: command.Session) needs { wl.Shim, std.sys.Stdio, ffi.Libdrm, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } fails { tree.TreeError } {
+priv fn sync_backend(mut backend: backend.drm.OutputBackend, mut s: wayland.State, mut session: command.Session) needs { wl.Shim, std.sys.Stdio, ffi.Libdrm, ffi.Egl, ffi.Gbm, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } fails { tree.TreeError } {
     match std.mem.replace(mut backend, .Headless) {
         .Drm(d) => {
             let result = d.update(session.settings, mut s.lock_gate)
@@ -111,17 +112,17 @@ priv fn sync_backend(mut backend: backend.drm.OutputBackend, mut s: wayland.Stat
     }
 }
 
-priv fn service_backend(mut backend: backend.drm.OutputBackend, ready: [std.sys.PollEvent], mut gate: wayland.LockGate, mut poller: std.sys.Poller) needs { ffi.Libseat, ffi.Libdrm, ffi.Udev, backend.drm.DumbBuffer, std.sys.Poll, std.sys.Stdio } fails { backend.drm.DrmError } {
+priv fn service_backend(mut backend: backend.drm.OutputBackend, ready: [std.sys.PollEvent], mut s: wayland.State, mut poller: std.sys.Poller) needs { wl.Shim, ffi.Libseat, ffi.Libdrm, ffi.Egl, ffi.Gbm, ffi.Udev, backend.drm.DumbBuffer, std.sys.Poll, std.sys.Stdio } fails { backend.drm.DrmError } {
     let .Drm(d) = std.mem.replace(mut backend, .Headless) else { return }
     let result = try {
         // Apply seat transitions before acting on any other hardware readiness.
         if ready.find({ e => e.token.raw == FD_SEAT }) is .Some(ev) {
             if ev.error || ev.hangup { fail bloodward.backend.drm.DrmError.SeatDispatch }
-            d.dispatch_seat(mut gate)?
+            d.dispatch_seat(mut s.lock_gate)?
         }
         if ready.find({ e => e.token.raw == FD_DRM }) is .Some(ev) {
             if ev.error || ev.hangup { fail bloodward.backend.drm.DrmError.LostGpu }
-            d.dispatch_flips()
+            d.dispatch_flips(mut s)
         }
         if ready.find({ e => e.token.raw == FD_UDEV }) is .Some(ev) {
             if ev.error || ev.hangup {
@@ -129,18 +130,18 @@ priv fn service_backend(mut backend: backend.drm.OutputBackend, ready: [std.sys.
                 std.sys.Poll.deregister(mut poller, d.monitor_fd()) catch {
                     e => std.sys.Stdio.eprintln("bloodward: cannot stop polling the hotplug monitor: $e"),
                 }
-            } else { d.dispatch_udev(mut gate)? }
+            } else { d.dispatch_udev(mut s.lock_gate)? }
         }
     }
     backend = .Drm(move d)
     result?
 }
 
-priv fn close_backend(move b: backend.drm.OutputBackend) needs { ffi.Libseat, ffi.Libdrm, ffi.Gbm, ffi.Udev, backend.drm.DumbBuffer, std.os.Libc } {
+priv fn close_backend(move b: backend.drm.OutputBackend) needs { ffi.Libseat, ffi.Libdrm, ffi.Egl, ffi.Gbm, ffi.Udev, backend.drm.DumbBuffer, std.os.Libc } {
     if move b is .Drm(d) { d.close() }
 }
 
-priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayland.State, mut ipc_server: ipc.Server, mut session: command.Session, mut backend: backend.drm.OutputBackend) needs { wayland.xkb.Xkb, wl.Shim, wayland.Peer, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, ffi.Pango, ffi.Libseat, ffi.Libdrm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } fails { std.sys.IoError, backend.drm.DrmError, tree.TreeError } {
+priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayland.State, mut ipc_server: ipc.Server, mut session: command.Session, mut backend: backend.drm.OutputBackend) needs { wayland.xkb.Xkb, wl.Shim, wayland.Peer, std.os.Libc, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, ffi.Pango, ffi.Libseat, ffi.Libdrm, ffi.Egl, ffi.Gbm, ffi.Gles2, ffi.Cairo, ffi.PangoCairo, ffi.Xcursor, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } fails { std.sys.IoError, backend.drm.DrmError, tree.TreeError } {
     let poller = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poller)?
     std.sys.Poll.register(mut poller, wayland_fd, .{ raw: FD_WAYLAND }, std.sys.Interest.of(.Readable))?
@@ -161,18 +162,30 @@ priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayl
     while session.running {
         sync_backend(mut backend, mut s, mut session)?
         batch = drain(q, mut s, mut session, mut barrier, move batch)
+        let d = std.mem.replace(mut backend, .Headless)
+        if move d is .Drm(hardware) {
+            let result = try hardware.repaint(mut s, session, barrier)
+            backend = .Drm(move hardware)
+            result?
+        }
         ipc_server.publish_events(mut session, mut poller)?
         timers.set(SLOT_TRANSACTION, barrier.deadline())
         timers.set(SLOT_URGENCY, session.deadline())
-        if timers.due_of(SLOT_FRAME) is .None && wayland.compositor.wants_frame(s) {
+        timers.set(SLOT_FLIP_RETRY, match backend { .Drm(d) => d.retry_deadline(), .Headless => .None })
+        let wants_frame = match backend { .Drm(d) => d.wants_frame(s), .Headless => wayland.compositor.wants_frame(s) }
+        if timers.due_of(SLOT_FRAME) is .None && wants_frame {
             timers.set(SLOT_FRAME, .Some(std.sys.Clock.now() + FRAME_NS))
         }
         let _ = std.sys.Poll.wait_timers(mut poller, mut timers, mut ready, if more { .Some(0) } else { .None })?
         if ready.any({ e => e.token.raw == FD_SIGNAL }) { break }
-        service_backend(mut backend, ready, mut s.lock_gate, mut poller)?
+        service_backend(mut backend, ready, mut s, mut poller)?
         if ready.any({ e => e.token.raw == FD_WAYLAND }) { let _ = wl.Shim.dispatch() }
-        if timers.take_fired(SLOT_FRAME) { wayland.compositor.tick(mut s, clock_ms()) }
+        if timers.take_fired(SLOT_FRAME) {
+            match backend { .Drm(d) => d.tick(mut s, clock_ms()), .Headless => wayland.compositor.tick(mut s, clock_ms()) }
+        }
         if timers.take_fired(SLOT_TRANSACTION) { barrier.expire(mut session.tree, std.sys.Clock.now()) }
+        // The next turn's repaint checks each scanout's retry deadline.
+        let _ = timers.take_fired(SLOT_FLIP_RETRY)
         more = ipc_server.turn(mut session, mut poller, FD_IPC, ready)?
     }
 }
@@ -189,7 +202,7 @@ priv fn auto_reap(on: bool) needs { std.sys.ProcSys, std.sys.Stdio } {
     }
 }
 
-priv fn boot(listen: bool, config: Option<str>, request: backend.drm.BackendRequest) -> u8 needs { wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.ProcSys, ffi.Libseat, ffi.Libdrm, ffi.Gbm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } fails { std.sys.IoError, std.Malformed, tree.TreeError, backend.drm.DrmError } {
+priv fn boot(listen: bool, config: Option<str>, request: backend.drm.BackendRequest) -> u8 needs { wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.ProcSys, ffi.Libseat, ffi.Libdrm, ffi.Egl, ffi.Gles2, ffi.Cairo, ffi.PangoCairo, ffi.Xcursor, ffi.Gbm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } fails { std.sys.IoError, std.Malformed, tree.TreeError, backend.drm.DrmError } {
     // Opened first, so closed last: a signal at any point while the socket exists ends in bw_close.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
@@ -229,7 +242,7 @@ priv fn boot(listen: bool, config: Option<str>, request: backend.drm.BackendRequ
 }
 
 /// Answers the options that print something and quit, or starts the compositor.
-priv fn start(args: command.Args) -> u8 needs { wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.ProcSys, ffi.Libseat, ffi.Libdrm, ffi.Gbm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } fails { std.sys.IoError, std.Malformed, tree.TreeError, backend.drm.DrmError } {
+priv fn start(args: command.Args) -> u8 needs { wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.ProcSys, ffi.Libseat, ffi.Libdrm, ffi.Egl, ffi.Gles2, ffi.Cairo, ffi.PangoCairo, ffi.Xcursor, ffi.Gbm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } fails { std.sys.IoError, std.Malformed, tree.TreeError, backend.drm.DrmError } {
     if args.version { std.sys.Stdio.write_out("bloodward version ${command.VERSION}\n")?; return 0 }
     if args.get_socketpath {
         // ref: sway/main.c:main
@@ -281,7 +294,7 @@ priv fn self_test_layout(count: u64) -> Option<str> fails { tree.TreeError, tree
 }
 
 pub fn main() -> u8 {
-    provide { wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Host, std.sys.ProcSys, ffi.Libseat, ffi.Libdrm, ffi.Gbm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } {
+    provide { wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Host, std.sys.ProcSys, ffi.Libseat, ffi.Libdrm, ffi.Egl, ffi.Gles2, ffi.Cairo, ffi.PangoCairo, ffi.Xcursor, ffi.Gbm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } {
         try { start(cli.parse<command.Args>(std.os.args())?)? } catch {
             cli.Usage { message, code, .. } => {
                 if code != 0 { std.sys.Stdio.eprintln(message); return code }
@@ -292,7 +305,7 @@ pub fn main() -> u8 {
             backend.drm.DrmError.Seat | backend.drm.DrmError.SeatDispatch | backend.drm.DrmError.Inactive |
             backend.drm.DrmError.Udev | backend.drm.DrmError.NoGpu |
             backend.drm.DrmError.Resources | backend.drm.DrmError.Atomic | backend.drm.DrmError.AtomicCommit(_) |
-            backend.drm.DrmError.LostGpu => { std.sys.Stdio.eprintln("bloodward: DRM backend failed; use WLR_BACKENDS=headless for a virtual session"); 1 },
+            backend.drm.DrmError.Render(_) | backend.drm.DrmError.LostGpu => { std.sys.Stdio.eprintln("bloodward: DRM backend failed; use WLR_BACKENDS=headless for a virtual session"); 1 },
             _ => { std.sys.Stdio.eprintln("bloodward: cannot build the initial tree"); 1 },
         }
     }
@@ -341,7 +354,7 @@ test "create_output publishes the configured headless mode and scale" {
 }
 
 test "bootstrap" {
-    provide { wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Host, std.sys.ProcSys, ffi.Libseat, ffi.Libdrm, ffi.Gbm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } {
+    provide { wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Host, std.sys.ProcSys, ffi.Libseat, ffi.Libdrm, ffi.Egl, ffi.Gles2, ffi.Cairo, ffi.PangoCairo, ffi.Xcursor, ffi.Gbm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } {
         assert boot(false, .None, .Headless)? == 0
     }
 }

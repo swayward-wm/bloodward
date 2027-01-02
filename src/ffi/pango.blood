@@ -10,6 +10,7 @@ pub extern service Pango {
     fn describe(text: std.ffi.CStr) -> FontDescription = "pango_font_description_from_string"
     fn family(d: FontDescription) -> Option<std.ffi.CStr> = "pango_font_description_get_family"
     fn size(d: FontDescription) -> i32 = "pango_font_description_get_size"
+    fn set_size(d: FontDescription, size: i32) = "pango_font_description_set_size"
     fn free_description(d: FontDescription) = "pango_font_description_free"
     /// Borrowed: Pango keeps the map for the life of the thread.
     fn font_map() -> FontMap = "pango_cairo_font_map_get_default"

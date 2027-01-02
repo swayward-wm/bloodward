@@ -41,6 +41,8 @@ priv struct Surface {
     scale: i32 = 1
     /// In buffer pixels, since the renderer last took it.
     damage: Vec<bloodward.tree.Rect> = []
+    storage: u64 = 0
+    pixels: u64 = 0
     opaque: Vec<RegionOp> = []
     input: Option<Vec<RegionOp>> = .None
     ready: Vec<bloodward.wl.WlCallback> = []
@@ -49,7 +51,7 @@ priv struct Surface {
 }
 
 /// `uses` counts the commits that hold each buffer. It is released when the last one lets go.
-pub struct State { objects: Map<u64, Surface>, regions: Map<u64, Vec<RegionOp>>, uses: Map<u64, u64> }
+pub struct State { objects: Map<u64, Surface>, regions: Map<u64, Vec<RegionOp>>, uses: Map<u64, u64>, epoch: u64 = 0 }
 pub fn State.new() -> State { State { objects: Map.new(), regions: Map.new(), uses: Map.new() } }
 
 pub fn advertise() needs { bloodward.wl.Shim } { let _ = bloodward.wl.Shim.global(bloodward.wl.WL_COMPOSITOR, 6, 0) }
@@ -194,6 +196,17 @@ priv fn Surface.apply(mut surface: Surface, move delta: Delta) -> Option<bloodwa
 priv fn apply(mut s: bloodward.wayland.State, raw: u64, move delta: Delta) needs { bloodward.wl.Shim, std.os.Libc } {
     if std.mem.replace(mut delta.children, .None) is .Some(list) { bloodward.wayland.subcompositor.restack(mut s.subsurfaces, raw, list) }
     let .Some(surface) = s.surfaces.objects.remove(raw) else { return }
+    s.surfaces.epoch += 1
+    if delta.buffer is .Some(next) {
+        // Damage is relative to the last uploaded content, not the last attach.
+        // But an unmap or incompatible buffer breaks that chain, even if it
+        // happens entirely between two repaints.
+        if !(surface.buffer is .Some(a) && next is .Some(b) && a.width == b.width && a.height == b.height && a.format == b.format) {
+            surface.storage = s.surfaces.epoch
+            surface.damage.clear()
+        }
+    }
+    if delta.buffer.is_some() || !delta.buffer_damage.is_empty() || !delta.surface_damage.is_empty() { surface.pixels = s.surfaces.epoch }
     let old = surface.apply(move delta)
     s.surfaces.objects.insert(raw, move surface)
     release_use(mut s, old)
@@ -360,6 +373,8 @@ pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodw
     bloodward.wayland.seat.surface_gone(mut s, .{ raw })
 }
 
+pub fn has_frame(s: State, raw: u64) -> bool { s.objects.get_view(raw) is .Some(obj) && !obj.ready.is_empty() }
+
 pub fn wants_frame(s: bloodward.wayland.State) -> bool {
     for obj in s.surfaces.objects.values_view() { if !obj.ready.is_empty() { return true } }
     false
@@ -386,6 +401,11 @@ pub fn shown(s: State, raw: u64) -> Option<(bloodward.wayland.shm.Buffer, Prefer
     .Some((b, Preferred { scale: obj.scale, transform: obj.transform }))
 }
 
+/// Texture cache keys from the applied (not pending) surface state.
+pub fn pixel_epochs(s: State, raw: u64) -> (u64, u64) {
+    if s.objects.get_view(raw) is .Some(obj) { (obj.storage, obj.pixels) } else { (0, 0) }
+}
+
 /// How large a surface is on screen, or `.None` while it has no buffer.
 pub fn buffer_size(s: bloodward.wayland.State, surface: u64) -> Option<(i32, i32)> {
     let .Some((b, as)) = shown(s.surfaces, surface) else { return .None }
@@ -398,10 +418,10 @@ priv fn Surface.flush(mut obj: Surface) -> Option<bloodward.wayland.shm.Buffer> 
 
 test "surface commit retains an unchanged buffer and detaches on explicit null" {
     let obj = Surface { client: 1 }
-    obj.pending.buffer = .Some(.Some(.{ raw: 42, width: 16, height: 16 }))
+    obj.pending.buffer = .Some(.Some(.{ raw: 42, width: 16, height: 16, format: .Argb8888 }))
     assert obj.wait(2, std.mem.replace(mut obj.pending, Delta {})) is .None
     assert obj.buffer is .None && obj.waiting.len() == 1
-    obj.pending.buffer = .Some(.Some(.{ raw: 43, width: 16, height: 16 }))
+    obj.pending.buffer = .Some(.Some(.{ raw: 43, width: 16, height: 16, format: .Argb8888 }))
     assert obj.wait(2, std.mem.replace(mut obj.pending, Delta {})) is .Some(b) && b.raw == 42 // never shown
     if obj.waiting.try_remove(0) is .Some(Waiting { delta, .. }) { assert obj.apply(move delta) is .None }
     assert obj.buffer is .Some(b) && b.raw == 43
@@ -414,7 +434,7 @@ test "surface commit retains an unchanged buffer and detaches on explicit null" 
 test "surface damage reaches the renderer in buffer pixels and stays bounded" {
     let obj = Surface { client: 1 }
     let most = std.i32.MAX.to_i64()
-    obj.pending.buffer = .Some(.Some(.{ raw: 42, width: 16, height: 16 }))
+    obj.pending.buffer = .Some(.Some(.{ raw: 42, width: 16, height: 16, format: .Argb8888 }))
     obj.pending.scale = .Some(2)
     add_damage(mut obj.pending.surface_damage, clip(1, 1, 2, 100, most, most))
     add_damage(mut obj.pending.buffer_damage, clip(-5, 0, most, 3, most, most))
@@ -433,7 +453,7 @@ test "surface roles last and input regions count" {
         on_compositor(mut s, 9, .{ raw: 3 }, .CreateRegion { id: hole })
         assert take_role(mut s, 1, .Cursor) && take_role(mut s, 1, .Cursor) && !take_role(mut s, 1, .DragIcon)
         assert !takes_input(s, 1, 1.0, 1.0) // no buffer yet
-        let _ = s.surfaces.objects.modify(1) { obj => obj.buffer = .Some(.{ raw: 7, width: 20, height: 10 }); obj.transform = 1 }
+        let _ = s.surfaces.objects.modify(1) { obj => obj.buffer = .Some(.{ raw: 7, width: 20, height: 10, format: .Argb8888 }); obj.transform = 1 }
         assert buffer_size(s, 1) == .Some((10, 20))
         assert takes_input(s, 1, 9.5, 19.5) && !takes_input(s, 1, 10.0, 1.0)
         on_region(mut s, 9, hole, .Add { x: 0, y: 0, width: 10, height: 20 })

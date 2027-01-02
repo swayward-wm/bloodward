@@ -71,6 +71,8 @@ pub extern service Gles2 {
     fn pixel_store(name: u32, value: i32) = "glPixelStorei"
     fn texture_image(target: u32, level: i32, internal: i32, width: i32, height: i32, border: i32, format: u32, kind: u32, pixels: Option<std.ffi.Ptr<u8>>) = "glTexImage2D"
     fn texture_sub_image(target: u32, level: i32, x: i32, y: i32, width: i32, height: i32, format: u32, kind: u32, pixels: std.ffi.Ptr<u8>) = "glTexSubImage2D"
+    fn texture_bytes(target: u32, level: i32, internal: i32, width: i32, height: i32, border: i32, format: u32, kind: u32, @ptr pixels: [u8]) = "glTexImage2D"
+    fn sub_bytes(target: u32, level: i32, x: i32, y: i32, width: i32, height: i32, format: u32, kind: u32, @ptr pixels: [u8]) = "glTexSubImage2D"
     fn copy_texture_image(target: u32, level: i32, format: u32, x: i32, y: i32, width: i32, height: i32, border: i32) = "glCopyTexImage2D"
 
     fn gen_buffer(count: i32, mut buffer: u32) = "glGenBuffers" // count must be 1
@@ -96,5 +98,5 @@ pub extern service Gles2 {
     fn framebuffer_texture(target: u32, attachment: u32, texture_target: u32, texture: u32, level: i32) = "glFramebufferTexture2D"
     fn framebuffer_status(target: u32) -> u32 = "glCheckFramebufferStatus"
     fn delete_framebuffer(count: i32, @ptr fbos: [u32]) = "glDeleteFramebuffers"
-    fn read_pixels(x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, pixels: std.ffi.MutPtr<u8>) = "glReadPixels"
+    fn read_pixels(x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, @ptr mut pixels: [u8]) = "glReadPixels"
 }

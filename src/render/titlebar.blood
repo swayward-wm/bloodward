@@ -1,0 +1,90 @@
+namespace bloodward.render
+
+@derive(Eq)
+struct TitleStyle {
+    text: str, font: str, color: u32, align: bloodward.command.TitleAlign, scale: i32,
+}
+
+struct CachedTitle { style: TitleStyle, width: i32, height: i32, texture: Texture }
+
+/// Position the ellipsized layout inside the titlebar. Matches Sway's integer centering.
+pub fn title_position(width: i32, height: i32, layout_width: i32, layout_height: i32, pad: i32, align: bloodward.command.TitleAlign) -> (i32, i32) {
+    let room = std.num.max(0, width - 2 * pad - layout_width)
+    let dx = match align { .Left => 0, .Center => room / 2, .Right => room }
+    (pad + dx, (height - layout_height) / 2)
+}
+
+// ref: sway/sway/tree/container.c:container_update_title_textures
+fn rasterize(style: TitleStyle, width: i32, height: i32) -> bloodward.ffi.CairoSurface needs { bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo } fails { RenderError } {
+    let image = bloodward.ffi.Cairo.image(bloodward.ffi.CAIRO_FORMAT_ARGB32, width, height)
+    errdefer bloodward.ffi.Cairo.destroy_surface(image)
+    if bloodward.ffi.Cairo.surface_status(image) != 0 { fail RenderError.Texture }
+    let cr = bloodward.ffi.Cairo.create(image)
+    defer bloodward.ffi.Cairo.destroy(cr)
+    if bloodward.ffi.Cairo.status(cr) != 0 { fail RenderError.Texture }
+    let layout = bloodward.ffi.PangoCairo.create_layout(cr)
+    defer bloodward.ffi.PangoCairo.unref_layout(layout)
+    if !prepare_layout(layout, style) { fail RenderError.Texture }
+    let pad = 5 * style.scale
+    let max_width = std.num.max(0, width - 2 * pad)
+    bloodward.ffi.PangoCairo.width(layout, max_width * bloodward.ffi.PANGO_UNITS_PER_PIXEL)
+    bloodward.ffi.PangoCairo.ellipsize(layout, bloodward.ffi.PANGO_ELLIPSIZE_END)
+    let (w, h) = (0i32, 0i32)
+    bloodward.ffi.PangoCairo.pixels(layout, mut w, mut h)
+    let (x, y) = title_position(width, height, w, h, pad, style.align)
+    let (r, g, b, a) = color_channels(style.color)
+    bloodward.ffi.Cairo.source_rgba(cr, r.to_f64(), g.to_f64(), b.to_f64(), a.to_f64())
+    bloodward.ffi.Cairo.move_to(cr, x.to_f64(), y.to_f64())
+    bloodward.ffi.PangoCairo.show_layout(cr, layout)
+    bloodward.ffi.Cairo.flush(image)
+    if bloodward.ffi.Cairo.status(cr) != 0 || bloodward.ffi.Cairo.surface_status(image) != 0 { fail RenderError.Texture }
+    image
+}
+
+fn prepare_layout(layout: bloodward.ffi.PangoLayout, style: TitleStyle) -> bool needs { bloodward.ffi.Pango, bloodward.ffi.PangoCairo } {
+    provide { std.mem.Arena } {
+        let name = if style.font.starts_with("pango:") { style.font[6..style.font.len()] } else { style.font }
+        let .Ok(font) = try std.ffi.CStr.from_str(name) else { return false }
+        let .Ok(text) = try std.ffi.CStr.from_str(style.text) else { return false }
+        let desc = bloodward.ffi.Pango.describe(font)
+        defer bloodward.ffi.Pango.free_description(desc)
+        bloodward.ffi.Pango.set_size(desc, bloodward.ffi.Pango.size(desc) * style.scale)
+        bloodward.ffi.PangoCairo.set_font(layout, desc)
+        bloodward.ffi.PangoCairo.set_text(layout, text, -1)
+        true
+    }
+}
+
+fn title_texture(mut cache: Map<u64, CachedTitle>, id: u64, style: TitleStyle, r: bloodward.tree.Rect) -> Option<Texture> needs { bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, bloodward.ffi.Gles2, std.Unsafe } {
+    if cache.get_view(id) is .Some(entry) && entry.style == style && entry.width == r.width && entry.height == r.height { return .Some(entry.texture) }
+    if cache.remove(id) is .Some(old) { old.texture.destroy() }
+    let .Ok(tex) = try {
+        let image = rasterize(style, r.width, r.height)?
+        defer bloodward.ffi.Cairo.destroy_surface(image)
+        let pixels = bloodward.ffi.Cairo.pixels(image) ?? fail RenderError.Texture
+        native_argb(std.ffi.Ptr.from_raw<u32>(pixels.raw()), r.width, r.height, bloodward.ffi.Cairo.stride(image) / 4)?
+    } else { return .None }
+    cache.insert(id, .{ style: style.clone(), width: r.width, height: r.height, texture: tex })
+    .Some(tex)
+}
+
+test "titlebar rasterizes ellipsized text through Cairo and Pango" {
+    provide { bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, std.Unsafe } {
+        defer bloodward.ffi.release_fonts()
+        let style = TitleStyle { text: "A long title that does not fit", font: "monospace 10", color: 0xff0000ff, align: .Center, scale: 1 }
+        let img = rasterize(style, 48, 28)?
+        defer bloodward.ffi.Cairo.destroy_surface(img)
+        let .Some(pixels) = bloodward.ffi.Cairo.pixels(img) else { assert false; return }
+        let words = std.ffi.Ptr.from_raw<u32>(pixels.raw())
+        let stride = (bloodward.ffi.Cairo.stride(img) / 4).to_u64()
+        assert words.read() == 0
+        let ink = 0u64
+        for y in 0..28u64 {
+            for x in 0..48u64 {
+                let c = words.read_at(y * stride + x)
+                if c != 0 { assert (c & 0xffff) == 0 && x >= 4 && x < 44; ink += 1 }
+            }
+        }
+        assert ink > 10
+    }
+}

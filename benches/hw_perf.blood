@@ -1,0 +1,37 @@
+// CPU-only render kernels. No EGL display, fonts or window system are needed.
+namespace bloodward.render
+
+pub fn bench_damage_ring_union(mut b: std.perf.Bencher) -> u64 {
+    let screen = bloodward.tree.Rect { width: 1920, height: 1080 }
+    let rects = Vec.new<bloodward.tree.Rect>()
+    for i in 0..32i32 {
+        rects.push(.{ x: i * 47 - 4, y: 70 + i % 4, width: 56, height: 22 })
+    }
+    let history = DamageTracker.new(screen)
+    let sum = 0u64
+    while b.step() {
+        let delta = Region.new(screen)
+        for r in rects { delta.add(r) }
+        let repair = history.repaint(delta, 3)
+        history.swapped(delta)
+        sum = sum.wrapping_add(repair.rectangles().len())
+    }
+    sum
+}
+
+pub fn bench_render_list_titlebar(mut b: std.perf.Bencher) -> u64 {
+    let screen = bloodward.tree.Rect { width: 1920, height: 1080 }
+    let sum = 0u64
+    while b.step() {
+        let pass = ScenePass { tag: .Normal, color: 0x000000ff }
+        for i in 0..50i32 {
+            let width = 380 + i % 5
+            let (x, y) = title_position(width, 26, 112, 16, 5, .Center)
+            let title = bloodward.tree.Rect { x: i % 5 * 384, y: i / 5 * 108, width, height: 26 }
+            pass.add(.Fill(title, 0x285577ff), screen)
+            pass.add(.Fill(.{ x: title.x + x, y: title.y + y, width: 112, height: 16 }, 0xffffffff), screen)
+        }
+        sum = sum.wrapping_add(pass.draws.len())
+    }
+    sum
+}

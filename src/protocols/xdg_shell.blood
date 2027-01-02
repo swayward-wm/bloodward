@@ -405,6 +405,33 @@ pub fn set_states(mut shell: State, state: u64 -> ToplevelFlags) {
     }
 }
 
+/// Render origin is relative to the client's committed window geometry.
+pub fn render_origin(s: State, view: u64) -> Option<(u64, i32, i32)> {
+    let .Some(x) = s.surfaces.find({ x => x.raw == view && x.state is .Mapped(_) }) else { return .None }
+    let (left, top) = if x.geometry is .Some(g) { (g.x, g.y) } else { (0i32, 0i32) }
+    .Some((x.wl, left, top))
+}
+
+@derive(Copy)
+pub struct PopupSurface {
+    pub view: u64, pub wl: u64,
+    pub x: i32, pub y: i32, // relative to the parent's window geometry
+    pub left: i32, pub top: i32, // the popup's window geometry within its buffer
+}
+
+pub fn popup_children(s: State) -> Map<u64, Vec<PopupSurface>> {
+    let children = Map.new<u64, Vec<PopupSurface>>()
+    for x in s.surfaces {
+        let .Some(p) = x.popup else { continue }
+        if !(x.state is .Mapped(_)) || p.dismissed { continue }
+        let (left, top) = if x.geometry is .Some(g) { (g.x, g.y) } else { (0i32, 0i32) }
+        let siblings = children.remove(p.parent) ?? []
+        siblings.push(.{ view: x.raw, wl: x.wl, x: p.rect.x, y: p.rect.y, left, top })
+        let _ = children.put(p.parent, move siblings)
+    }
+    children
+}
+
 /// Answers a window's frame callbacks ahead of the next frame.
 /// ref: sway/tree/view.c:view_send_frame_done
 pub fn frame_done(mut s: bloodward.wayland.State, view: u64, ms: u32) needs { bloodward.wl.Shim } {

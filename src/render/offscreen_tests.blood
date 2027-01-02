@@ -1,0 +1,212 @@
+namespace bloodward.render
+
+fn fixture_surface(mut s: bloodward.wayland.State, raw: u64, buffer: u64) needs { bloodward.wl.Shim, std.os.Libc } {
+    let image = bloodward.wl.WlSurface { raw }
+    bloodward.wayland.compositor.on_compositor(mut s, 1, .{ raw: 2 }, .CreateSurface { id: image })
+    bloodward.wayland.compositor.on_surface(mut s, 1, image, .Attach { buffer: .Some(.{ raw: buffer }), x: 0, y: 0 })
+    bloodward.wayland.compositor.on_surface(mut s, 1, image, .Commit)
+}
+
+// Return the pbuffer current; the caller closes it before the EGL context.
+fn offscreen(e: EglContext, width: i32, height: i32) -> bloodward.ffi.EglSurface needs { bloodward.ffi.Egl } fails { RenderError } {
+    let win = bloodward.ffi.Egl.pbuffer(e.display, e.config, [bloodward.ffi.EGL_WIDTH, width, bloodward.ffi.EGL_HEIGHT, height, bloodward.ffi.EGL_NONE]) ?? fail RenderError.Window
+    errdefer { let _ = bloodward.ffi.Egl.destroy_surface(e.display, win) }
+    e.bind(win)?
+    win
+}
+
+fn pixel(view: bloodward.tree.Rect, x: i32, y: i32) -> u32 needs { bloodward.ffi.Gles2 } {
+    let rgba = [0u8; 4]
+    bloodward.ffi.Gles2.read_pixels(x, view.height - y - 1, 1, 1, bloodward.ffi.GL_RGBA, bloodward.ffi.GL_UNSIGNED_BYTE, mut rgba)
+    rgba[0].to_u32() << 24 | rgba[1].to_u32() << 16 | rgba[2].to_u32() << 8 | rgba[3].to_u32()
+}
+
+test "offscreen buffer transforms rotate and reflect all four corners" {
+    provide { bloodward.ffi.Egl, bloodward.ffi.Gles2, bloodward.ffi.Xcursor, std.sys.Host, std.Unsafe } {
+        let platforms = extensions(bloodward.ffi.Egl.query_string(.None, bloodward.ffi.EGL_EXTENSIONS))
+        if !has_extension(platforms, "EGL_MESA_platform_surfaceless") { return }
+        let egl = open_egl(PLATFORM_SURFACELESS_MESA, .None, PBUFFER_BIT)?
+        defer egl.close()
+        let win = offscreen(egl, 2, 2)?
+        defer { egl.unbind(); let _ = bloodward.ffi.Egl.destroy_surface(egl.display, win) }
+        let painter = Painter.open()?
+        let tex = Texture.create(.Rgba)?
+        defer tex.destroy()
+        bloodward.ffi.Gles2.texture_bytes(tex.target(), 0, bloodward.ffi.GL_RGBA.to_i32(), 2, 2, 0, bloodward.ffi.GL_RGBA,
+            bloodward.ffi.GL_UNSIGNED_BYTE, [255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255])
+        let view = bloodward.tree.Rect { width: 2, height: 2 }
+        bloodward.ffi.Gles2.viewport(0, 0, 2, 2)
+        let (r, g, b, w) = (0xff0000ffu32, 0x00ff00ffu32, 0x0000ffffu32, 0xffffffffu32)
+        // Top row then bottom row, in wl_output.transform order.
+        let expected = [[r, g, b, w], [b, r, w, g], [w, b, g, r], [g, w, r, b],
+                        [g, r, w, b], [r, b, g, w], [b, w, r, g], [w, g, b, r]]
+        for i in 0..8u64 {
+            painter.draw_texture(view, view, tex, i.to_i32())
+            let actual = [pixel(view, 0, 0), pixel(view, 1, 0), pixel(view, 0, 1), pixel(view, 1, 1)]
+            assert actual == expected[i]
+        }
+    }
+}
+
+test "offscreen SHM reattach preserves undamaged texels and accumulates pending damage" {
+    provide { bloodward.ffi.Egl, bloodward.ffi.Gles2, bloodward.wl.Shim, bloodward.ffi.Xcursor, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, bloodward.wayland.xkb.Xkb, std.sys.Host, std.os.Libc, std.Unsafe } {
+        let platforms = extensions(bloodward.ffi.Egl.query_string(.None, bloodward.ffi.EGL_EXTENSIONS))
+        if !has_extension(platforms, "EGL_MESA_platform_surfaceless") { return }
+        let egl = open_egl(PLATFORM_SURFACELESS_MESA, .None, PBUFFER_BIT)?
+        defer egl.close()
+        let win = offscreen(egl, 3, 1)?
+        defer { egl.unbind(); let _ = bloodward.ffi.Egl.destroy_surface(egl.display, win) }
+        let painter = Painter.open()?
+        let s = bloodward.wayland.State.new(false)
+        let fd = bloodward.wayland.xkb.Xkb.memfd_create(c"render-damage-test", 3)?
+        // Green across the initial buffer, then red / blue / red across the replacement.
+        std.os.write_raw_all(fd, [0u8, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 255, 0])?
+        std.os.write_raw_all(fd, [0u8, 0, 128, 128, 0, 0, 128, 128, 0, 0, 128, 128])?
+        let pool = bloodward.wl.WlShmPool { raw: 3 }
+        bloodward.wayland.shm.on_shm(mut s, 1, .{ raw: 2 }, .CreatePool { id: pool, fd, size: 36 })
+        defer bloodward.wayland.shm.gone(mut s, bloodward.wl.WL_SHM_POOL, pool.raw)
+        for (raw, offset, format) in [(4u64, 0i32, bloodward.wl.WL_SHM_FORMAT_XRGB8888), (5, 12, bloodward.wl.WL_SHM_FORMAT_XRGB8888), (6, 24, bloodward.wl.WL_SHM_FORMAT_ARGB8888)] {
+            bloodward.wayland.shm.on_pool(mut s, 1, pool, .CreateBuffer { id: .{ raw }, offset, width: 3, height: 1, stride: 12, format })
+        }
+        defer { for raw in [4u64, 5, 6] { bloodward.wayland.shm.gone(mut s, bloodward.wl.WL_BUFFER, raw) } }
+        fixture_surface(mut s, 7, 4)
+        defer bloodward.wayland.compositor.gone(mut s, bloodward.wl.WL_SURFACE, 7)
+        let view = bloodward.tree.Rect { width: 3, height: 1 }
+        let screen = Screen { clip: view, origin: .{}, scale: 1 }
+        let pass = ScenePass { tag: .Normal, color: 0x000000ff }
+        add_surface(mut pass, s, 7, 0.0, 0.0, screen)
+        painter.paint(mut s, pass, view, full_damage(view))?
+        assert pixel(view, 0, 0) == 0x00ff00ff && pixel(view, 2, 0) == 0x00ff00ff
+        // Two commits before the next paint; the second attach must not drop the first's damage.
+        for x in [0i32, 1] {
+            bloodward.wayland.compositor.on_surface(mut s, 1, .{ raw: 7 }, .Attach { buffer: .Some(.{ raw: 5 }), x: 0, y: 0 })
+            bloodward.wayland.compositor.on_surface(mut s, 1, .{ raw: 7 }, .DamageBuffer { x, y: 0, width: 1, height: 1 })
+            bloodward.wayland.compositor.on_surface(mut s, 1, .{ raw: 7 }, .Commit)
+        }
+        pass.draws.clear()
+        add_surface(mut pass, s, 7, 0.0, 0.0, screen)
+        painter.paint(mut s, pass, view, full_damage(view))?
+        assert pixel(view, 2, 0) == 0x00ff00ff
+        assert pixel(view, 0, 0) == 0xff0000ff && pixel(view, 1, 0) == 0x0000ffff
+        // A format change replaces the entire texture and switches its alpha handling.
+        pass.color = 0x0000ffff
+        bloodward.wayland.compositor.on_surface(mut s, 1, .{ raw: 7 }, .Attach { buffer: .Some(.{ raw: 6 }), x: 0, y: 0 })
+        bloodward.wayland.compositor.on_surface(mut s, 1, .{ raw: 7 }, .Commit)
+        pass.draws.clear()
+        add_surface(mut pass, s, 7, 0.0, 0.0, screen)
+        painter.paint(mut s, pass, view, full_damage(view))?
+        assert pixel(view, 2, 0) == 0x80007fff
+    }
+}
+
+test "mapped popup trees overlay windows at their xdg geometry offsets" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.sys.Host, std.os.Libc } {
+        let s = bloodward.wayland.State.new(false)
+        let output = bloodward.backend.drm.create_headless(1)
+        let outputs: Vec<bloodward.wayland.output.Output> = [output.clone()]
+        let session = bloodward.command.Session.open(.None, mut outputs)?
+        let out = session.tree.output_find_by_name(output.name) ?? fail RenderError.Window
+        let .Some(physical) = session.tree.outputs_map.get_view(out) else { fail RenderError.Window }
+        let ws = physical.active_workspace ?? fail RenderError.Window
+        let first = session.tree.create_view(20, "parent", "test")?
+        let second = session.tree.create_view(21, "other", "test")?
+        let _ = session.tree.add_tiling(ws, first, 0)?
+        let _ = session.tree.add_tiling(ws, second, 1)?
+        session.tree.set_focus(mut session.arranger, session.tree.default_seat, .Container(first))?
+        session.tree.arrange_root(mut session.arranger)
+        let barrier = bloodward.tree.Barrier.new()
+        defer bloodward.tree.Barrier.close(move barrier, mut session.tree)
+        barrier.commit_dirty(mut session.tree, 0, false)
+        let .Some(parent) = session.tree.containers_map.get_view(first) else { fail RenderError.Window }
+        let content = parent.current.content
+        s.shm.buffers.insert(4, .{ pool: 0, offset: 0, layout: .{ width: 1, height: 1, stride: 4, format: .Xrgb8888 }, object: .Alive })
+        for raw in 12..18u64 { fixture_surface(mut s, raw, 4) }
+        defer { for raw in 12..18u64 { bloodward.wayland.compositor.gone(mut s, bloodward.wl.WL_SURFACE, raw) } }
+        s.shell.surfaces = [
+            .{ raw: 20, wl: 12, base: 2, state: .Mapped(.Idle), geometry: .Some(.{ x: 1, y: 1, w: 1, h: 1 }) },
+            .{ raw: 21, wl: 13, base: 2, state: .Mapped(.Idle) },
+            .{ raw: 22, wl: 14, base: 2, state: .Mapped(.Idle), popup: .Some(.{ parent: 20, rect: .{ x: 20, y: 30, w: 1, h: 1 } }), geometry: .Some(.{ x: 2, y: 3, w: 1, h: 1 }) },
+            .{ raw: 23, wl: 16, base: 2, state: .Mapped(.Idle), popup: .Some(.{ parent: 22, rect: .{ x: 7, y: 9, w: 1, h: 1 } }), geometry: .Some(.{ x: 1, y: 1, w: 1, h: 1 }) },
+            .{ raw: 24, wl: 17, base: 2, state: .Configured(.Idle), popup: .Some(.{ parent: 20, rect: .{ x: 1, y: 1, w: 1, h: 1 } }) },
+        ]
+        bloodward.wayland.subcompositor.on_subcompositor(mut s, 1, .{ raw: 9 }, .GetSubsurface {
+            id: .{ raw: 10 }, surface: .{ raw: 15 }, parent: .{ raw: 14 },
+        })
+        bloodward.wayland.subcompositor.on_subsurface(mut s, 1, .{ raw: 10 }, .SetPosition { x: 4, y: 5 })
+        bloodward.wayland.compositor.on_surface(mut s, 1, .{ raw: 14 }, .Commit)
+        let view = bloodward.tree.Rect { width: output.width, height: output.height }
+        let pass = compose(s, session, barrier, 1, output.name, 1, view, .Unavailable)
+        let rendered: Vec<(u64, i32, i32)> = []
+        for item in pass.draws { if item is .Surface(r, img) { rendered.push((img.surface, r.x, r.y)) } }
+        assert rendered.len() == 5
+        assert rendered.map({ item => item.0 }).view_of() == [12u64, 13, 14, 15, 16]
+        let (x, y) = (content.x.round().to_i32(), content.y.round().to_i32())
+        assert rendered[2] == (14, x + 18, y + 27)
+        assert rendered[3] == (15, x + 22, y + 32)
+        assert rendered[4] == (16, x + 26, y + 38)
+    }
+}
+
+test "lock_render offscreen never samples normal content during lock or abandonment" {
+    provide { bloodward.ffi.Egl, bloodward.ffi.Gles2, bloodward.wl.Shim, bloodward.ffi.Xcursor, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, bloodward.wayland.xkb.Xkb, std.sys.Host, std.os.Libc, std.Unsafe } {
+        let platforms = extensions(bloodward.ffi.Egl.query_string(.None, bloodward.ffi.EGL_EXTENSIONS))
+        if !has_extension(platforms, "EGL_MESA_platform_surfaceless") { return }
+        let egl = open_egl(PLATFORM_SURFACELESS_MESA, .None, PBUFFER_BIT)?
+        defer egl.close()
+        let win = offscreen(egl, 4, 4)?
+        defer { egl.unbind(); let _ = bloodward.ffi.Egl.destroy_surface(egl.display, win) }
+        let painter = Painter.open()?
+        let s = bloodward.wayland.State.new(false)
+        let fd = bloodward.wayland.xkb.Xkb.memfd_create(c"render-lock-test", 3)?
+        std.os.write_raw_all(fd, [0u8, 255, 0, 0, 255, 0, 0, 255])?
+        let pool = bloodward.wl.WlShmPool { raw: 3 }
+        bloodward.wayland.shm.on_shm(mut s, 1, .{ raw: 2 }, .CreatePool { id: pool, fd, size: 8 })
+        defer bloodward.wayland.shm.gone(mut s, bloodward.wl.WL_SHM_POOL, pool.raw)
+        bloodward.wayland.shm.on_pool(mut s, 1, pool, .CreateBuffer { id: .{ raw: 4 }, offset: 0, width: 1, height: 1, stride: 4, format: bloodward.wl.WL_SHM_FORMAT_XRGB8888 })
+        bloodward.wayland.shm.on_pool(mut s, 1, pool, .CreateBuffer { id: .{ raw: 5 }, offset: 4, width: 1, height: 1, stride: 4, format: bloodward.wl.WL_SHM_FORMAT_ARGB8888 })
+        defer { for raw in [4u64, 5] { bloodward.wayland.shm.gone(mut s, bloodward.wl.WL_BUFFER, raw) } }
+        fixture_surface(mut s, 6, 4)
+        fixture_surface(mut s, 7, 5)
+        fixture_surface(mut s, 8, 4)
+        defer { for raw in [8u64, 7, 6] { bloodward.wayland.compositor.gone(mut s, bloodward.wl.WL_SURFACE, raw) } }
+        bloodward.wayland.subcompositor.on_subcompositor(mut s, 1, .{ raw: 9 }, .GetSubsurface {
+            id: .{ raw: 10 }, surface: .{ raw: 8 }, parent: .{ raw: 7 },
+        })
+        bloodward.wayland.subcompositor.on_subsurface(mut s, 1, .{ raw: 10 }, .SetPosition { x: 1, y: 2 })
+        bloodward.wayland.compositor.on_surface(mut s, 1, .{ raw: 7 }, .Commit)
+        s.pointer.cursor = .Image { surface: .{ raw: 6 }, x: 0, y: 0, base: (0, 0) }
+        s.lock_gate.surfaces.insert(1, .{ raw: 7 })
+        s.lock_gate.lock_gen = 9
+        let output = bloodward.backend.drm.create_headless(1)
+        let outputs: Vec<bloodward.wayland.output.Output> = [output.clone()]
+        let session = bloodward.command.Session.open(.None, mut outputs)?
+        let barrier = bloodward.tree.Barrier.new()
+        defer bloodward.tree.Barrier.close(move barrier, mut session.tree)
+        defer bloodward.ffi.release_fonts()
+        barrier.commit_dirty(mut session.tree, 0, true)
+        let view = bloodward.tree.Rect { width: 4, height: 4 }
+        let open = compose(s, session, barrier, 1, output.name, 1, view, painter.cursor)
+        assert open.tag == .Normal && open.draws.len() == 1
+        painter.paint(mut s, open, view, full_damage(view))?
+        assert pixel(view, 0, 0) == 0x00ff00ff
+        for phase in [bloodward.wayland.LockPhase.Arming, .Locked] {
+            s.lock_gate.phase = phase
+            let locked = compose(s, session, barrier, 1, output.name, 1, view, painter.cursor)
+            assert locked.tag == .Lock(9)
+            painter.paint(mut s, locked, view, full_damage(view))?
+            assert pixel(view, 0, 0) == 0x0000ffff && pixel(view, 1, 0) == 0x000000ff
+            assert pixel(view, 1, 2) == 0x00ff00ff
+            assert locked.draws.len() == 2 && locked.draws.all({ d => d is .Surface(_, img) && (img.surface == 7 || img.surface == 8) })
+            assert !s.lock_gate.is_covered(1)
+        }
+        let blank = compose(s, session, barrier, 2, output.name, 1, view, painter.cursor)
+        assert blank.tag == .Lock(9) && blank.draws.is_empty()
+        painter.paint(mut s, blank, view, full_damage(view))?
+        assert pixel(view, 0, 0) == 0x000000ff
+        s.lock_gate.phase = .Abandoned
+        let abandoned = compose(s, session, barrier, 1, output.name, 1, view, painter.cursor)
+        assert abandoned.tag == .Lock(9) && abandoned.draws.is_empty()
+        painter.paint(mut s, abandoned, view, full_damage(view))?
+        assert pixel(view, 0, 0) == 0x990000ff
+    }
+}

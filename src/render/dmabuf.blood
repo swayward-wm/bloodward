@@ -1,0 +1,90 @@
+namespace bloodward.render
+
+/// Borrowed dma-buf file descriptors. The Wayland buffer owns and closes the FDs;
+/// EGL retains the backing storage independently after a successful import.
+@derive(Copy) pub struct DmaPlane { pub fd: i32, pub offset: u32, pub stride: u32 }
+
+pub struct DmaAttributes {
+    pub width: i32, pub height: i32, pub fourcc: u32, pub modifier: Option<u64>, pub planes: Vec<DmaPlane>
+}
+
+pub linear struct DmaTexture { priv image: bloodward.ffi.EglImage, pub texture: Texture }
+
+/// The renderer's EGL context must be current for open and close.
+/// ref: wlroots/render/gles2/texture.c:gles2_texture_from_dmabuf
+pub fn DmaTexture.open(e: EglContext, a: DmaAttributes) -> DmaTexture needs { bloodward.ffi.Egl, bloodward.ffi.EglExt, bloodward.ffi.Gles2, std.Unsafe } fails { RenderError } {
+    if e.import == .Unavailable { fail RenderError.Unsupported }
+    let ext = extensions(bloodward.ffi.Gles2.string(bloodward.ffi.GL_EXTENSIONS))
+    if !has_extension(ext, "GL_OES_EGL_image") { fail RenderError.Unsupported }
+    let bind = bloodward.ffi.Egl.proc_address(c"glEGLImageTargetTexture2DOES")
+    if bind == 0 { fail RenderError.Unsupported }
+    let modifier: Option<u64> = if a.modifier == .Some(INVALID_MODIFIER) { .None } else { a.modifier }
+    let attrs = image_attributes(a, modifier, e.import)?
+    let kind = choose_target(e, a.fourcc, modifier, ext)?
+    let image = bloodward.ffi.Egl.create_image(e.display, .None, bloodward.ffi.EGL_LINUX_DMA_BUF_EXT, .None, attrs.view_of()) ?? fail RenderError.Dmabuf
+    errdefer { let _ = bloodward.ffi.Egl.destroy_image(e.display, image) }
+    let texture = Texture.create(kind)?
+    errdefer texture.destroy()
+    bloodward.ffi.EglExt.image_target_texture(bind, texture.target(), image)
+    if bloodward.ffi.Gles2.error() != 0 { fail RenderError.Dmabuf }
+    .{ image, texture }
+}
+
+pub fn DmaTexture.close(move d: DmaTexture, e: EglContext) needs { bloodward.ffi.Egl, bloodward.ffi.Gles2 } {
+    let DmaTexture { texture, image } = move d
+    texture.destroy()
+    let _ = bloodward.ffi.Egl.destroy_image(e.display, image)
+}
+
+fn choose_target(e: EglContext, fourcc: u32, modifier: Option<u64>, gl_ext: str) -> TextureKind needs { bloodward.ffi.Egl, bloodward.ffi.EglExt, std.Unsafe } fails { RenderError } {
+    let standard: TextureKind = if fourcc == bloodward.ffi.DRM_FORMAT_XRGB8888 { TextureKind.Rgbx } else { .Rgba }
+    let .Some(mod) = modifier else { return standard }
+    if e.import != .Modifiers { if mod == 0 { return standard }; fail RenderError.Unsupported }
+    let query = bloodward.ffi.Egl.proc_address(c"eglQueryDmaBufModifiersEXT")
+    if query == 0 { fail RenderError.Unsupported }
+    let n = 0i32
+    if bloodward.ffi.EglExt.modifiers(query, e.display, fourcc.to_i32(), 0, mut .None, mut .None, mut n) == 0 || n <= 0 { fail RenderError.Unsupported }
+    let (mods, ext) = (Vec.with_capacity<u64>(n.to_u64()), Vec.with_capacity<u32>(n.to_u64()))
+    for _ in 0..n { mods.push(0); ext.push(0) }
+    if bloodward.ffi.EglExt.modifiers(query, e.display, fourcc.to_i32(), n, mut .Some(mods.view_of_mut()), mut .Some(ext.view_of_mut()), mut n) == 0 { fail RenderError.Unsupported }
+    for i in 0..std.num.min(n.to_u64(), mods.len()) {
+        if mods[i] != mod { continue }
+        if ext[i] == 0 { return standard }
+        if has_extension(gl_ext, "GL_OES_EGL_image_external") { return .External }
+        break
+    }
+    fail RenderError.Unsupported
+}
+
+priv fn image_attributes(a: DmaAttributes, modifier: Option<u64>, cap: ImageImport) -> Vec<i64> fails { RenderError } {
+    if a.width <= 0 || a.height <= 0 || a.planes.is_empty() || a.planes.len() > 4 { fail RenderError.Dmabuf }
+    if cap != .Modifiers && a.planes.len() > 3 { fail RenderError.Unsupported }
+    let attrs: Vec<i64> = [bloodward.ffi.EGL_WIDTH.to_i64(), a.width.to_i64(), bloodward.ffi.EGL_HEIGHT.to_i64(), a.height.to_i64(), bloodward.ffi.EGL_LINUX_DRM_FOURCC_EXT.to_i64(), a.fourcc.to_i64()]
+    let index = 0i64
+    for plane in a.planes {
+        if plane.fd < 0 || plane.stride == 0 || plane.stride > 0x7fffffff || plane.offset > 0x7fffffff { fail RenderError.Dmabuf }
+        let key = if index == 3 { bloodward.ffi.EGL_DMA_BUF_PLANE3_FD_EXT.to_i64() } else { bloodward.ffi.EGL_DMA_BUF_PLANE0_FD_EXT.to_i64() + 3 * index }
+        attrs.push(key); attrs.push(plane.fd.to_i64())
+        attrs.push(key + 1); attrs.push(plane.offset.to_i64())
+        attrs.push(key + 2); attrs.push(plane.stride.to_i64())
+        if cap == .Modifiers && modifier is .Some(mod) {
+            let lo = bloodward.ffi.EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT.to_i64() + 2 * index
+            attrs.push(lo); attrs.push((mod & 0xffffffff).to_i64())
+            attrs.push(lo + 1); attrs.push((mod >> 32).to_i64())
+        }
+        index += 1
+    }
+    attrs.push(bloodward.ffi.EGL_NONE.to_i64())
+    attrs
+}
+
+test "dmabuf uses the noncontiguous plane-three EGL tokens and splits 64-bit modifiers" {
+    let a = DmaAttributes { width: 128, height: 64, fourcc: bloodward.ffi.DRM_FORMAT_XRGB8888,
+        modifier: .Some(0x0100000000000002), planes: [
+            DmaPlane { fd: 18, offset: 0, stride: 512 }, .{ fd: 18, offset: 256, stride: 512 },
+            .{ fd: 19, offset: 512, stride: 256 }, .{ fd: 20, offset: 768, stride: 256 },
+        ] }
+    let attrs = image_attributes(a, a.modifier, .Modifiers)?
+    assert attrs[36..47] == [0x3440i64, 20, 0x3441, 768, 0x3442, 256, 0x3449, 2, 0x344a, 0x01000000, 0x3038]
+    assert (try image_attributes(a, a.modifier, .Implicit)).is_err()
+}

@@ -16,7 +16,7 @@ priv fn Format.from_wire(code: u32) -> Option<Format> {
 @derive(Copy, Eq, Show) pub struct Layout { pub width: i32, pub height: i32, pub stride: i32, pub format: Format }
 
 @derive(Copy)
-pub struct Buffer { pub raw: u64, pub width: i32, pub height: i32 }
+pub struct Buffer { pub raw: u64, pub width: i32, pub height: i32, pub format: Format }
 
 /// Where a pool's bytes are read from. Reading a mapping whose file has shrunk raises SIGBUS, so
 /// only a file that is sealed against shrinking is mapped. Any other is copied with `pread`.
@@ -162,7 +162,7 @@ priv fn State.reap_pool(mut s: State, raw: u64) needs { std.os.Libc } {
 
 pub fn buffer(s: State, raw: u64) -> Option<Buffer> {
     let .Some(stored) = s.buffers.get_cloned(raw) else { return .None }
-    .Some(Buffer { raw, width: stored.layout.width, height: stored.layout.height })
+    .Some(Buffer { raw, width: stored.layout.width, height: stored.layout.height, format: stored.layout.format })
 }
 
 /// Lends the pixels of a buffer to `use`, from its first row to its last. `.None` if `raw` is not
