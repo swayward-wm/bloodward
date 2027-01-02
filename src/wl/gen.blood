@@ -101,10 +101,28 @@ pub const ZXDG_OUTPUT_MANAGER_V1: u32 = 96
 pub const ZXDG_OUTPUT_V1: u32 = 97
 pub const XWAYLAND_SHELL_V1: u32 = 98
 pub const XWAYLAND_SURFACE_V1: u32 = 99
+pub const EXT_FOREIGN_TOPLEVEL_LIST_V1: u32 = 100
+pub const EXT_FOREIGN_TOPLEVEL_HANDLE_V1: u32 = 101
+pub const EXT_IMAGE_CAPTURE_SOURCE_V1: u32 = 102
+pub const EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1: u32 = 103
+pub const EXT_FOREIGN_TOPLEVEL_IMAGE_CAPTURE_SOURCE_MANAGER_V1: u32 = 104
+pub const EXT_IMAGE_COPY_CAPTURE_MANAGER_V1: u32 = 105
+pub const EXT_IMAGE_COPY_CAPTURE_SESSION_V1: u32 = 106
+pub const EXT_IMAGE_COPY_CAPTURE_FRAME_V1: u32 = 107
+pub const EXT_IMAGE_COPY_CAPTURE_CURSOR_SESSION_V1: u32 = 108
+pub const ZXDG_EXPORTER_V2: u32 = 109
+pub const ZXDG_IMPORTER_V2: u32 = 110
+pub const ZXDG_EXPORTED_V2: u32 = 111
+pub const ZXDG_IMPORTED_V2: u32 = 112
+pub const WP_TEARING_CONTROL_MANAGER_V1: u32 = 113
+pub const WP_TEARING_CONTROL_V1: u32 = 114
+pub const WP_ALPHA_MODIFIER_V1: u32 = 115
+pub const WP_ALPHA_MODIFIER_SURFACE_V1: u32 = 116
+pub const XDG_TOPLEVEL_TAG_MANAGER_V1: u32 = 117
 
 /// Publishes every wl_interface to the shim. Call once, before any global.
 pub fn register() needs { Shim } {
-    let _ = Shim.proto(100)
+    let _ = Shim.proto(118)
     Shim.iface(0, c"wl_display", 1, 2, 2)
     Shim.msg(0, 0, c"sync", c"n", [2])
     Shim.msg(0, 1, c"get_registry", c"n", [1])
@@ -714,6 +732,85 @@ pub fn register() needs { Shim } {
     Shim.iface(99, c"xwayland_surface_v1", 1, 2, 0)
     Shim.msg(99, 0, c"set_serial", c"uu", [-1, -1])
     Shim.msg(99, 1, c"destroy", c"", [])
+    Shim.iface(100, c"ext_foreign_toplevel_list_v1", 1, 2, 2)
+    Shim.msg(100, 0, c"stop", c"", [])
+    Shim.msg(100, 1, c"destroy", c"", [])
+    Shim.msg(100, 2, c"toplevel", c"n", [101])
+    Shim.msg(100, 3, c"finished", c"", [])
+    Shim.iface(101, c"ext_foreign_toplevel_handle_v1", 1, 1, 5)
+    Shim.msg(101, 0, c"destroy", c"", [])
+    Shim.msg(101, 1, c"closed", c"", [])
+    Shim.msg(101, 2, c"done", c"", [])
+    Shim.msg(101, 3, c"title", c"s", [-1])
+    Shim.msg(101, 4, c"app_id", c"s", [-1])
+    Shim.msg(101, 5, c"identifier", c"s", [-1])
+    Shim.iface(102, c"ext_image_capture_source_v1", 1, 1, 0)
+    Shim.msg(102, 0, c"destroy", c"", [])
+    Shim.iface(103, c"ext_output_image_capture_source_manager_v1", 1, 2, 0)
+    Shim.msg(103, 0, c"create_source", c"no", [102, 18])
+    Shim.msg(103, 1, c"destroy", c"", [])
+    Shim.iface(104, c"ext_foreign_toplevel_image_capture_source_manager_v1", 1, 2, 0)
+    Shim.msg(104, 0, c"create_source", c"no", [102, 101])
+    Shim.msg(104, 1, c"destroy", c"", [])
+    Shim.iface(105, c"ext_image_copy_capture_manager_v1", 1, 3, 0)
+    Shim.msg(105, 0, c"create_session", c"nou", [106, 102, -1])
+    Shim.msg(105, 1, c"create_pointer_cursor_session", c"noo", [108, 102, 15])
+    Shim.msg(105, 2, c"destroy", c"", [])
+    Shim.iface(106, c"ext_image_copy_capture_session_v1", 1, 2, 6)
+    Shim.msg(106, 0, c"create_frame", c"n", [107])
+    Shim.msg(106, 1, c"destroy", c"", [])
+    Shim.msg(106, 2, c"buffer_size", c"uu", [-1, -1])
+    Shim.msg(106, 3, c"shm_format", c"u", [-1])
+    Shim.msg(106, 4, c"dmabuf_device", c"a", [-1])
+    Shim.msg(106, 5, c"dmabuf_format", c"ua", [-1, -1])
+    Shim.msg(106, 6, c"done", c"", [])
+    Shim.msg(106, 7, c"stopped", c"", [])
+    Shim.iface(107, c"ext_image_copy_capture_frame_v1", 1, 4, 5)
+    Shim.msg(107, 0, c"destroy", c"", [])
+    Shim.msg(107, 1, c"attach_buffer", c"o", [6])
+    Shim.msg(107, 2, c"damage_buffer", c"iiii", [-1, -1, -1, -1])
+    Shim.msg(107, 3, c"capture", c"", [])
+    Shim.msg(107, 4, c"transform", c"u", [-1])
+    Shim.msg(107, 5, c"damage", c"iiii", [-1, -1, -1, -1])
+    Shim.msg(107, 6, c"presentation_time", c"uuu", [-1, -1, -1])
+    Shim.msg(107, 7, c"ready", c"", [])
+    Shim.msg(107, 8, c"failed", c"u", [-1])
+    Shim.iface(108, c"ext_image_copy_capture_cursor_session_v1", 1, 2, 4)
+    Shim.msg(108, 0, c"destroy", c"", [])
+    Shim.msg(108, 1, c"get_capture_session", c"n", [106])
+    Shim.msg(108, 2, c"enter", c"", [])
+    Shim.msg(108, 3, c"leave", c"", [])
+    Shim.msg(108, 4, c"position", c"ii", [-1, -1])
+    Shim.msg(108, 5, c"hotspot", c"ii", [-1, -1])
+    Shim.iface(109, c"zxdg_exporter_v2", 1, 2, 0)
+    Shim.msg(109, 0, c"destroy", c"", [])
+    Shim.msg(109, 1, c"export_toplevel", c"no", [111, 13])
+    Shim.iface(110, c"zxdg_importer_v2", 1, 2, 0)
+    Shim.msg(110, 0, c"destroy", c"", [])
+    Shim.msg(110, 1, c"import_toplevel", c"ns", [112, -1])
+    Shim.iface(111, c"zxdg_exported_v2", 1, 1, 1)
+    Shim.msg(111, 0, c"destroy", c"", [])
+    Shim.msg(111, 1, c"handle", c"s", [-1])
+    Shim.iface(112, c"zxdg_imported_v2", 1, 2, 1)
+    Shim.msg(112, 0, c"destroy", c"", [])
+    Shim.msg(112, 1, c"set_parent_of", c"o", [13])
+    Shim.msg(112, 2, c"destroyed", c"", [])
+    Shim.iface(113, c"wp_tearing_control_manager_v1", 1, 2, 0)
+    Shim.msg(113, 0, c"destroy", c"", [])
+    Shim.msg(113, 1, c"get_tearing_control", c"no", [114, 13])
+    Shim.iface(114, c"wp_tearing_control_v1", 1, 2, 0)
+    Shim.msg(114, 0, c"set_presentation_hint", c"u", [-1])
+    Shim.msg(114, 1, c"destroy", c"", [])
+    Shim.iface(115, c"wp_alpha_modifier_v1", 1, 2, 0)
+    Shim.msg(115, 0, c"destroy", c"", [])
+    Shim.msg(115, 1, c"get_surface", c"no", [116, 13])
+    Shim.iface(116, c"wp_alpha_modifier_surface_v1", 1, 2, 0)
+    Shim.msg(116, 0, c"destroy", c"", [])
+    Shim.msg(116, 1, c"set_multiplier", c"u", [-1])
+    Shim.iface(117, c"xdg_toplevel_tag_manager_v1", 1, 3, 0)
+    Shim.msg(117, 0, c"destroy", c"", [])
+    Shim.msg(117, 1, c"set_toplevel_tag", c"os", [26, -1])
+    Shim.msg(117, 2, c"set_toplevel_description", c"os", [26, -1])
 }
 
 /// Closes the fds of a request nobody will decode.
@@ -4202,6 +4299,455 @@ pub fn XwaylandSurfaceV1.decode(op: u32, a: [u64], b: [u8]) -> XwaylandSurfaceV1
     match op {
         0 => XwaylandSurfaceV1Request.SetSerial { serial_lo: a[0].to_u32(), serial_hi: a[1].to_u32() },
         1 => XwaylandSurfaceV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExtForeignToplevelListV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ExtForeignToplevelListV1Request {
+    Stop
+    Destroy
+}
+
+pub fn ExtForeignToplevelListV1.decode(op: u32, a: [u64], b: [u8]) -> ExtForeignToplevelListV1Request fails { std.Malformed } {
+    match op {
+        0 => ExtForeignToplevelListV1Request.Stop,
+        1 => ExtForeignToplevelListV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ExtForeignToplevelListV1.send_toplevel(me: ExtForeignToplevelListV1, toplevel: ExtForeignToplevelHandleV1) needs { Shim } {
+    let args: [u64; 1] = [toplevel.raw]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ExtForeignToplevelListV1.send_finished(me: ExtForeignToplevelListV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExtForeignToplevelHandleV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ExtForeignToplevelHandleV1Request {
+    Destroy
+}
+
+pub fn ExtForeignToplevelHandleV1.decode(op: u32, a: [u64], b: [u8]) -> ExtForeignToplevelHandleV1Request fails { std.Malformed } {
+    match op {
+        0 => ExtForeignToplevelHandleV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ExtForeignToplevelHandleV1.send_closed(me: ExtForeignToplevelHandleV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ExtForeignToplevelHandleV1.send_done(me: ExtForeignToplevelHandleV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+pub fn ExtForeignToplevelHandleV1.send_title(me: ExtForeignToplevelHandleV1, title: str) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_text(mut b, title)]
+    let _ = Shim.post(me.raw, 2, args, b.view_of())
+}
+
+pub fn ExtForeignToplevelHandleV1.send_app_id(me: ExtForeignToplevelHandleV1, app_id: str) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_text(mut b, app_id)]
+    let _ = Shim.post(me.raw, 3, args, b.view_of())
+}
+
+pub fn ExtForeignToplevelHandleV1.send_identifier(me: ExtForeignToplevelHandleV1, identifier: str) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_text(mut b, identifier)]
+    let _ = Shim.post(me.raw, 4, args, b.view_of())
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExtImageCaptureSourceV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ExtImageCaptureSourceV1Request {
+    Destroy
+}
+
+pub fn ExtImageCaptureSourceV1.decode(op: u32, a: [u64], b: [u8]) -> ExtImageCaptureSourceV1Request fails { std.Malformed } {
+    match op {
+        0 => ExtImageCaptureSourceV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExtOutputImageCaptureSourceManagerV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ExtOutputImageCaptureSourceManagerV1Request {
+    CreateSource { source: ExtImageCaptureSourceV1, output: WlOutput }
+    Destroy
+}
+
+pub fn ExtOutputImageCaptureSourceManagerV1.decode(op: u32, a: [u64], b: [u8]) -> ExtOutputImageCaptureSourceManagerV1Request fails { std.Malformed } {
+    match op {
+        0 => ExtOutputImageCaptureSourceManagerV1Request.CreateSource { source: ExtImageCaptureSourceV1 { raw: a[0] }, output: WlOutput { raw: a[1] } },
+        1 => ExtOutputImageCaptureSourceManagerV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExtForeignToplevelImageCaptureSourceManagerV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ExtForeignToplevelImageCaptureSourceManagerV1Request {
+    CreateSource { source: ExtImageCaptureSourceV1, toplevel_handle: ExtForeignToplevelHandleV1 }
+    Destroy
+}
+
+pub fn ExtForeignToplevelImageCaptureSourceManagerV1.decode(op: u32, a: [u64], b: [u8]) -> ExtForeignToplevelImageCaptureSourceManagerV1Request fails { std.Malformed } {
+    match op {
+        0 => ExtForeignToplevelImageCaptureSourceManagerV1Request.CreateSource { source: ExtImageCaptureSourceV1 { raw: a[0] }, toplevel_handle: ExtForeignToplevelHandleV1 { raw: a[1] } },
+        1 => ExtForeignToplevelImageCaptureSourceManagerV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExtImageCopyCaptureManagerV1 { pub raw: u64 }
+pub const EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_ERROR_INVALID_OPTION: u32 = 1
+pub const EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS: u32 = 1
+
+@derive(Copy)
+pub enum ExtImageCopyCaptureManagerV1Request {
+    CreateSession { session: ExtImageCopyCaptureSessionV1, source: ExtImageCaptureSourceV1, options: u32 }
+    CreatePointerCursorSession { session: ExtImageCopyCaptureCursorSessionV1, source: ExtImageCaptureSourceV1, pointer: WlPointer }
+    Destroy
+}
+
+pub fn ExtImageCopyCaptureManagerV1.decode(op: u32, a: [u64], b: [u8]) -> ExtImageCopyCaptureManagerV1Request fails { std.Malformed } {
+    match op {
+        0 => ExtImageCopyCaptureManagerV1Request.CreateSession { session: ExtImageCopyCaptureSessionV1 { raw: a[0] }, source: ExtImageCaptureSourceV1 { raw: a[1] }, options: a[2].to_u32() },
+        1 => ExtImageCopyCaptureManagerV1Request.CreatePointerCursorSession { session: ExtImageCopyCaptureCursorSessionV1 { raw: a[0] }, source: ExtImageCaptureSourceV1 { raw: a[1] }, pointer: WlPointer { raw: a[2] } },
+        2 => ExtImageCopyCaptureManagerV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExtImageCopyCaptureSessionV1 { pub raw: u64 }
+pub const EXT_IMAGE_COPY_CAPTURE_SESSION_V1_ERROR_DUPLICATE_FRAME: u32 = 1
+
+@derive(Copy)
+pub enum ExtImageCopyCaptureSessionV1Request {
+    CreateFrame { frame: ExtImageCopyCaptureFrameV1 }
+    Destroy
+}
+
+pub fn ExtImageCopyCaptureSessionV1.decode(op: u32, a: [u64], b: [u8]) -> ExtImageCopyCaptureSessionV1Request fails { std.Malformed } {
+    match op {
+        0 => ExtImageCopyCaptureSessionV1Request.CreateFrame { frame: ExtImageCopyCaptureFrameV1 { raw: a[0] } },
+        1 => ExtImageCopyCaptureSessionV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ExtImageCopyCaptureSessionV1.send_buffer_size(me: ExtImageCopyCaptureSessionV1, width: u32, height: u32) needs { Shim } {
+    let args: [u64; 2] = [width.to_u64(), height.to_u64()]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ExtImageCopyCaptureSessionV1.send_shm_format(me: ExtImageCopyCaptureSessionV1, format: u32) needs { Shim } {
+    let args: [u64; 1] = [format.to_u64()]
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+pub fn ExtImageCopyCaptureSessionV1.send_dmabuf_device(me: ExtImageCopyCaptureSessionV1, device: [u8]) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_blob(mut b, device)]
+    let _ = Shim.post(me.raw, 2, args, b.view_of())
+}
+
+pub fn ExtImageCopyCaptureSessionV1.send_dmabuf_format(me: ExtImageCopyCaptureSessionV1, format: u32, modifiers: [u8]) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 2] = [format.to_u64(), put_blob(mut b, modifiers)]
+    let _ = Shim.post(me.raw, 3, args, b.view_of())
+}
+
+pub fn ExtImageCopyCaptureSessionV1.send_done(me: ExtImageCopyCaptureSessionV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 4, args, [])
+}
+
+pub fn ExtImageCopyCaptureSessionV1.send_stopped(me: ExtImageCopyCaptureSessionV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 5, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExtImageCopyCaptureFrameV1 { pub raw: u64 }
+pub const EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_NO_BUFFER: u32 = 1
+pub const EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_INVALID_BUFFER_DAMAGE: u32 = 2
+pub const EXT_IMAGE_COPY_CAPTURE_FRAME_V1_ERROR_ALREADY_CAPTURED: u32 = 3
+pub const EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN: u32 = 0
+pub const EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS: u32 = 1
+pub const EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED: u32 = 2
+
+@derive(Copy)
+pub enum ExtImageCopyCaptureFrameV1Request {
+    Destroy
+    AttachBuffer { buffer: WlBuffer }
+    DamageBuffer { x: i32, y: i32, width: i32, height: i32 }
+    Capture
+}
+
+pub fn ExtImageCopyCaptureFrameV1.decode(op: u32, a: [u64], b: [u8]) -> ExtImageCopyCaptureFrameV1Request fails { std.Malformed } {
+    match op {
+        0 => ExtImageCopyCaptureFrameV1Request.Destroy,
+        1 => ExtImageCopyCaptureFrameV1Request.AttachBuffer { buffer: WlBuffer { raw: a[0] } },
+        2 => ExtImageCopyCaptureFrameV1Request.DamageBuffer { x: a[0].to_i32(), y: a[1].to_i32(), width: a[2].to_i32(), height: a[3].to_i32() },
+        3 => ExtImageCopyCaptureFrameV1Request.Capture,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ExtImageCopyCaptureFrameV1.send_transform(me: ExtImageCopyCaptureFrameV1, transform: u32) needs { Shim } {
+    let args: [u64; 1] = [transform.to_u64()]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ExtImageCopyCaptureFrameV1.send_damage(me: ExtImageCopyCaptureFrameV1, x: i32, y: i32, width: i32, height: i32) needs { Shim } {
+    let args: [u64; 4] = [x.to_i64().to_u64(), y.to_i64().to_u64(), width.to_i64().to_u64(), height.to_i64().to_u64()]
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+pub fn ExtImageCopyCaptureFrameV1.send_presentation_time(me: ExtImageCopyCaptureFrameV1, tv_sec_hi: u32, tv_sec_lo: u32, tv_nsec: u32) needs { Shim } {
+    let args: [u64; 3] = [tv_sec_hi.to_u64(), tv_sec_lo.to_u64(), tv_nsec.to_u64()]
+    let _ = Shim.post(me.raw, 2, args, [])
+}
+
+pub fn ExtImageCopyCaptureFrameV1.send_ready(me: ExtImageCopyCaptureFrameV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 3, args, [])
+}
+
+pub fn ExtImageCopyCaptureFrameV1.send_failed(me: ExtImageCopyCaptureFrameV1, reason: u32) needs { Shim } {
+    let args: [u64; 1] = [reason.to_u64()]
+    let _ = Shim.post(me.raw, 4, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExtImageCopyCaptureCursorSessionV1 { pub raw: u64 }
+pub const EXT_IMAGE_COPY_CAPTURE_CURSOR_SESSION_V1_ERROR_DUPLICATE_SESSION: u32 = 1
+
+@derive(Copy)
+pub enum ExtImageCopyCaptureCursorSessionV1Request {
+    Destroy
+    GetCaptureSession { session: ExtImageCopyCaptureSessionV1 }
+}
+
+pub fn ExtImageCopyCaptureCursorSessionV1.decode(op: u32, a: [u64], b: [u8]) -> ExtImageCopyCaptureCursorSessionV1Request fails { std.Malformed } {
+    match op {
+        0 => ExtImageCopyCaptureCursorSessionV1Request.Destroy,
+        1 => ExtImageCopyCaptureCursorSessionV1Request.GetCaptureSession { session: ExtImageCopyCaptureSessionV1 { raw: a[0] } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ExtImageCopyCaptureCursorSessionV1.send_enter(me: ExtImageCopyCaptureCursorSessionV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ExtImageCopyCaptureCursorSessionV1.send_leave(me: ExtImageCopyCaptureCursorSessionV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+pub fn ExtImageCopyCaptureCursorSessionV1.send_position(me: ExtImageCopyCaptureCursorSessionV1, x: i32, y: i32) needs { Shim } {
+    let args: [u64; 2] = [x.to_i64().to_u64(), y.to_i64().to_u64()]
+    let _ = Shim.post(me.raw, 2, args, [])
+}
+
+pub fn ExtImageCopyCaptureCursorSessionV1.send_hotspot(me: ExtImageCopyCaptureCursorSessionV1, x: i32, y: i32) needs { Shim } {
+    let args: [u64; 2] = [x.to_i64().to_u64(), y.to_i64().to_u64()]
+    let _ = Shim.post(me.raw, 3, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZxdgExporterV2 { pub raw: u64 }
+pub const ZXDG_EXPORTER_V2_ERROR_INVALID_SURFACE: u32 = 0
+
+@derive(Copy)
+pub enum ZxdgExporterV2Request {
+    Destroy
+    ExportToplevel { id: ZxdgExportedV2, surface: WlSurface }
+}
+
+pub fn ZxdgExporterV2.decode(op: u32, a: [u64], b: [u8]) -> ZxdgExporterV2Request fails { std.Malformed } {
+    match op {
+        0 => ZxdgExporterV2Request.Destroy,
+        1 => ZxdgExporterV2Request.ExportToplevel { id: ZxdgExportedV2 { raw: a[0] }, surface: WlSurface { raw: a[1] } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZxdgImporterV2 { pub raw: u64 }
+
+pub enum ZxdgImporterV2Request {
+    Destroy
+    ImportToplevel { id: ZxdgImportedV2, handle: str }
+}
+
+pub fn ZxdgImporterV2.decode(op: u32, a: [u64], b: [u8]) -> ZxdgImporterV2Request fails { std.Malformed } {
+    match op {
+        0 => ZxdgImporterV2Request.Destroy,
+        1 => ZxdgImporterV2Request.ImportToplevel { id: ZxdgImportedV2 { raw: a[0] }, handle: text(a[1], b)? },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZxdgExportedV2 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ZxdgExportedV2Request {
+    Destroy
+}
+
+pub fn ZxdgExportedV2.decode(op: u32, a: [u64], b: [u8]) -> ZxdgExportedV2Request fails { std.Malformed } {
+    match op {
+        0 => ZxdgExportedV2Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZxdgExportedV2.send_handle(me: ZxdgExportedV2, handle: str) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_text(mut b, handle)]
+    let _ = Shim.post(me.raw, 0, args, b.view_of())
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZxdgImportedV2 { pub raw: u64 }
+pub const ZXDG_IMPORTED_V2_ERROR_INVALID_SURFACE: u32 = 0
+
+@derive(Copy)
+pub enum ZxdgImportedV2Request {
+    Destroy
+    SetParentOf { surface: WlSurface }
+}
+
+pub fn ZxdgImportedV2.decode(op: u32, a: [u64], b: [u8]) -> ZxdgImportedV2Request fails { std.Malformed } {
+    match op {
+        0 => ZxdgImportedV2Request.Destroy,
+        1 => ZxdgImportedV2Request.SetParentOf { surface: WlSurface { raw: a[0] } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZxdgImportedV2.send_destroyed(me: ZxdgImportedV2) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct WpTearingControlManagerV1 { pub raw: u64 }
+pub const WP_TEARING_CONTROL_MANAGER_V1_ERROR_TEARING_CONTROL_EXISTS: u32 = 0
+
+@derive(Copy)
+pub enum WpTearingControlManagerV1Request {
+    Destroy
+    GetTearingControl { id: WpTearingControlV1, surface: WlSurface }
+}
+
+pub fn WpTearingControlManagerV1.decode(op: u32, a: [u64], b: [u8]) -> WpTearingControlManagerV1Request fails { std.Malformed } {
+    match op {
+        0 => WpTearingControlManagerV1Request.Destroy,
+        1 => WpTearingControlManagerV1Request.GetTearingControl { id: WpTearingControlV1 { raw: a[0] }, surface: WlSurface { raw: a[1] } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct WpTearingControlV1 { pub raw: u64 }
+pub const WP_TEARING_CONTROL_V1_PRESENTATION_HINT_VSYNC: u32 = 0
+pub const WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC: u32 = 1
+
+@derive(Copy)
+pub enum WpTearingControlV1Request {
+    SetPresentationHint { hint: u32 }
+    Destroy
+}
+
+pub fn WpTearingControlV1.decode(op: u32, a: [u64], b: [u8]) -> WpTearingControlV1Request fails { std.Malformed } {
+    match op {
+        0 => WpTearingControlV1Request.SetPresentationHint { hint: a[0].to_u32() },
+        1 => WpTearingControlV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct WpAlphaModifierV1 { pub raw: u64 }
+pub const WP_ALPHA_MODIFIER_V1_ERROR_ALREADY_CONSTRUCTED: u32 = 0
+
+@derive(Copy)
+pub enum WpAlphaModifierV1Request {
+    Destroy
+    GetSurface { id: WpAlphaModifierSurfaceV1, surface: WlSurface }
+}
+
+pub fn WpAlphaModifierV1.decode(op: u32, a: [u64], b: [u8]) -> WpAlphaModifierV1Request fails { std.Malformed } {
+    match op {
+        0 => WpAlphaModifierV1Request.Destroy,
+        1 => WpAlphaModifierV1Request.GetSurface { id: WpAlphaModifierSurfaceV1 { raw: a[0] }, surface: WlSurface { raw: a[1] } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct WpAlphaModifierSurfaceV1 { pub raw: u64 }
+pub const WP_ALPHA_MODIFIER_SURFACE_V1_ERROR_NO_SURFACE: u32 = 0
+
+@derive(Copy)
+pub enum WpAlphaModifierSurfaceV1Request {
+    Destroy
+    SetMultiplier { factor: u32 }
+}
+
+pub fn WpAlphaModifierSurfaceV1.decode(op: u32, a: [u64], b: [u8]) -> WpAlphaModifierSurfaceV1Request fails { std.Malformed } {
+    match op {
+        0 => WpAlphaModifierSurfaceV1Request.Destroy,
+        1 => WpAlphaModifierSurfaceV1Request.SetMultiplier { factor: a[0].to_u32() },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct XdgToplevelTagManagerV1 { pub raw: u64 }
+
+pub enum XdgToplevelTagManagerV1Request {
+    Destroy
+    SetToplevelTag { toplevel: XdgToplevel, tag: str }
+    SetToplevelDescription { toplevel: XdgToplevel, description: str }
+}
+
+pub fn XdgToplevelTagManagerV1.decode(op: u32, a: [u64], b: [u8]) -> XdgToplevelTagManagerV1Request fails { std.Malformed } {
+    match op {
+        0 => XdgToplevelTagManagerV1Request.Destroy,
+        1 => XdgToplevelTagManagerV1Request.SetToplevelTag { toplevel: XdgToplevel { raw: a[0] }, tag: text(a[1], b)? },
+        2 => XdgToplevelTagManagerV1Request.SetToplevelDescription { toplevel: XdgToplevel { raw: a[0] }, description: text(a[1], b)? },
         _ => { fail std.Malformed { at: op.to_u64() } }
     }
 }

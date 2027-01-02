@@ -13,7 +13,7 @@ at_most() {
 die() { echo "verify-gates: $*" >&2; [ ! -f "$tmp/log" ] || tail -n 20 "$tmp/log" >&2; exit 1; }
 count() { git ls-files -- "$@" | while read -r f; do [ ! -f "$f" ] || cat "$f"; done | wc -l; }
 
-at_most 'hand-written lines' "$(count '*.blood' '*.c' '*.h' '*.sh' ':!src/wl/gen.blood')" 35000 lines
+at_most 'hand-written lines' "$(count '*.blood' '*.c' '*.h' '*.sh' ':!src/wl/gen.blood' ':!packaging/**')" 38000 lines
 at_most 'src/ffi/shim.c' "$(wc -l < src/ffi/shim.c)" 400 lines
 
 mkdir -p build

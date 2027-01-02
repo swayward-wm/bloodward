@@ -5,6 +5,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 out=$here/../../src/wl/gen.blood
 new=$(mktemp)
 trap 'rm -f "$new"' EXIT
+# The core XML already includes wl_fixes.
 (cd "$here" && blood run wlgen.main -- "$new" \
 	"$(pkg-config --variable=pkgdatadir wayland-scanner)/wayland.xml" \
 	"$(pkg-config --variable=pkgdatadir wayland-protocols)/stable/xdg-shell/xdg-shell.xml" \
@@ -34,5 +35,12 @@ trap 'rm -f "$new"' EXIT
 	../../protocols/xdg-activation-v1.xml \
 	../../protocols/xdg-decoration-unstable-v1.xml \
 	../../protocols/xdg-output-unstable-v1.xml \
-	"$(pkg-config --variable=pkgdatadir wayland-protocols)/staging/xwayland-shell/xwayland-shell-v1.xml")
+	"$(pkg-config --variable=pkgdatadir wayland-protocols)/staging/xwayland-shell/xwayland-shell-v1.xml" \
+	../../protocols/ext-foreign-toplevel-list-v1.xml \
+	../../protocols/ext-image-capture-source-v1.xml \
+	../../protocols/ext-image-copy-capture-v1.xml \
+	../../protocols/xdg-foreign-unstable-v2.xml \
+	../../protocols/tearing-control-v1.xml \
+	../../protocols/alpha-modifier-v1.xml \
+	../../protocols/xdg-toplevel-tag-v1.xml)
 if [ "${1-}" = --check ]; then cmp "$new" "$out"; else cp "$new" "$out"; fi
