@@ -680,7 +680,9 @@ of these costs a row.
 | `-C` accepts a config that ends inside a block, and an `include` that is not UTF-8 | Refused | `config validation` |
 
 By choice, not for a bug: `_NET_WM_PID` counts before what XRes says (03 §3.4), and
-`_NET_WM_STATE_DEMANDS_ATTENTION` makes a window urgent, which Sway leaves out.
+`_NET_WM_STATE_DEMANDS_ATTENTION` makes a window urgent, which Sway leaves out. With `output ... allow_tearing
+yes`, a fullscreen window that no `allow_tearing` command spoke for tears while it is scanned out directly. Sway
+waits for its client to ask through `tearing-control-v1`, which is deferred here.
 
 **Known gaps,** which no corpus sees:
 

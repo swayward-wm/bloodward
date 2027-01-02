@@ -30,6 +30,8 @@ fn no_size() -> (i32, i32) { (0, 0) }
     pub gamma_size: u32 = 0
     /// A `wl_output.transform` value.
     pub transform: i32 = 0
+    /// Whether the refresh rate follows the frames now, or `.None` where the hardware cannot do that.
+    pub adaptive_sync: Option<bloodward.protocols.output_management.AdaptiveSync> = .None
 }
 
 pub struct State {

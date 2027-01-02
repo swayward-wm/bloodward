@@ -346,6 +346,52 @@ fn compose(s: bloodward.wayland.State, session: bloodward.command.Session, barri
     }
 }
 
+/// Why a frame has to be painted.
+@derive(Copy, Eq, Show) enum Composite { Locked, Captured, Layered, Turned, Sized, Undirected, Translucent }
+
+/// The client's buffer that is the whole picture, and so can go to the screen as it is. Panels, popups,
+/// subsurfaces, borders and the pointer each are a draw of their own. No frame of a lock ever qualifies.
+/// ref: wlroots/types/scene/wlr_scene.c:scene_entry_try_direct_scanout
+fn ScenePass.sole_buffer(p: ScenePass, s: bloodward.wayland.State, out: u64, clip: bloodward.tree.Rect) -> (u64, DmaAttributes) fails { Composite } {
+    if p.tag != .Normal || !s.lock_gate.allows_normal() { fail .Locked }
+    if bloodward.protocols.screencopy.waits_on(s.screencopy, out) { fail .Captured }
+    if p.draws.len() != 1 { fail .Layered }
+    let .Surface(area, image) = p.draws[0] else { fail .Layered }
+    if image.transform != 0 || image.crop is .Some(_) { fail .Turned }
+    let a = bloodward.protocols.dmabuf.attributes(s.dmabuf, image.buffer) ?? fail Composite.Undirected
+    if area != clip || (a.width, a.height) != (clip.width, clip.height) { fail .Sized }
+    if a.fourcc != bloodward.ffi.DRM_FORMAT_XRGB8888 && !bloodward.wayland.compositor.is_opaque(s, image.surface) { fail .Translucent }
+    (image.buffer, a)
+}
+
+/// What changed since the last frame, what may go to the screen as it is, and what the next frame has to change.
+struct Due { delta: Region, sole: Result<(u64, DmaAttributes), Composite>, change: Region }
+/// A client's buffer that may not be on screen any more is painted over even if the scene is the same: what
+/// its surface says of its opacity is not a part of that, nor is a screen copy that waits.
+fn ScenePass.due(p: ScenePass, s: bloodward.wayland.State, out: u64, previous: Option<ScenePass>, d: DamageTracker) -> Due {
+    let (delta, sole) = (p.damage(previous, d.clip), try p.sole_buffer(s, out, d.clip))
+    .{ delta, change: if sole is .Err(_) { d.since(delta) } else { delta }, sole: move sole }
+}
+
+/// Whether a flip waits for the vertical blank.
+@derive(Copy, Eq, Show) pub enum Pace { Vsync, Tearing }
+
+/// How the frame of an output that takes either may flip. No client can ask to tear without
+/// `tearing-control-v1`, so one that nobody spoke for does when it alone is on screen.
+/// ref: sway/desktop/output.c:output_can_tear
+pub fn pace(session: bloodward.command.Session, barrier: bloodward.tree.Barrier, name: str, tag: FrameTag, front: Front) -> Pace {
+    let root = barrier.fullscreen_global ?? shown_fullscreen(session.tree, barrier, name) ?? return .Vsync
+    let .Some(c) = session.tree.containers_map.get_view(root) else { return .Vsync }
+    if c.view_id is .None { return .Vsync }
+    match (tag, c.options.tearing, front) {
+        (.Normal, .Allow, _) | (.Normal, .ByClient, .Direct(_, _)) => .Tearing,
+        _ => .Vsync,
+    }
+}
+priv fn shown_fullscreen(t: bloodward.tree.Tree, barrier: bloodward.tree.Barrier, name: str) -> Option<std.SlotMap.Key<bloodward.tree.Container>> {
+    if t.output_find_by_name(name) is .Some(k) && barrier.outputs.get_view(k) is .Some(o) && o.active_workspace is .Some(w) && t.workspaces_map.get_view(w) is .Some(ws) { ws.current.fullscreen } else { .None }
+}
+
 fn draw_shell_layer(mut pass: ScenePass, s: bloodward.wayland.State, out: u64, layer: bloodward.protocols.layer_shell.Layer, mut popups: PopupLayer, screen: Screen) {
     for item in bloodward.protocols.layer_shell.mapped(s.layer_shell, out, layer) {
         let (x, y) = (item.rect.x.to_f64(), item.rect.y.to_f64())
@@ -659,17 +705,18 @@ pub fn Target.frame_done(t: Target, mut s: bloodward.wayland.State, ms: u32) nee
 }
 
 /// Use with dmabuf.request_drm. The protocol is published only after a current GLES2 context proves import support.
-pub fn Target.render_drm(mut t: Target, mut r: Renderer, mut s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, o: bloodward.wayland.output.Output, fd: i32) -> Option<Rendered> needs { bloodward.ffi.Egl, bloodward.ffi.EglExt, bloodward.wl.Shim, bloodward.ffi.Gbm, bloodward.ffi.Libdrm, bloodward.ffi.Gles2, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, bloodward.ffi.Xcursor, std.sys.Env, std.sys.Clock, std.os.Libc, std.Unsafe } fails { RenderError } {
+/// `scan` makes a framebuffer of a client's buffer, if the hardware shows that as it is.
+pub fn Target.render_drm(mut t: Target, mut r: Renderer, mut s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, o: bloodward.wayland.output.Output, fd: i32, scan: |u64, DmaAttributes| -> Option<u32>) -> Option<Rendered> needs { bloodward.ffi.Egl, bloodward.ffi.EglExt, bloodward.wl.Shim, bloodward.ffi.Gbm, bloodward.ffi.Libdrm, bloodward.ffi.Gles2, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, bloodward.ffi.Xcursor, std.sys.Env, std.sys.Clock, std.os.Libc, std.Unsafe } fails { RenderError } {
     if r.painter.is_none() {
         t.swapchain.bind(r.egl)?
         enable_dmabuf(mut s.dmabuf, r.egl, fd)
     }
     // EglContext is owned by the renderer; this temporary record only borrows its handles.
     let e = EglContext { display: r.egl.display, config: r.egl.config, format: r.egl.format, ctx: r.egl.ctx, age: r.egl.age, import: r.egl.import }
-    t.render_impl(mut r, mut s, session, barrier, o, fd, { attrs => import_texture(e, attrs) })?
+    t.render_impl(mut r, mut s, session, barrier, o, fd, { attrs => import_texture(e, attrs) }, scan)?
 }
 
-fn Target.render_impl(mut t: Target, mut r: Renderer, mut s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, o: bloodward.wayland.output.Output, fd: i32, import: |DmaAttributes| -> Option<Texture>) -> Option<Rendered> needs { bloodward.ffi.Egl, bloodward.wl.Shim, std.sys.Clock, bloodward.ffi.Gbm, bloodward.ffi.Libdrm, bloodward.ffi.Gles2, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, bloodward.ffi.Xcursor, std.sys.Env, std.os.Libc, std.Unsafe } fails { RenderError } {
+fn Target.render_impl(mut t: Target, mut r: Renderer, mut s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, o: bloodward.wayland.output.Output, fd: i32, import: |DmaAttributes| -> Option<Texture>, scan: |u64, DmaAttributes| -> Option<u32>) -> Option<Rendered> needs { bloodward.ffi.Egl, bloodward.wl.Shim, std.sys.Clock, bloodward.ffi.Gbm, bloodward.ffi.Libdrm, bloodward.ffi.Gles2, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, bloodward.ffi.Xcursor, std.sys.Env, std.os.Libc, std.Unsafe } fails { RenderError } {
     if r.painter.is_none() {
         t.swapchain.bind(r.egl)?
         r.painter = .Some(Painter.open()?)
@@ -678,24 +725,29 @@ fn Target.render_impl(mut t: Target, mut r: Renderer, mut s: bloodward.wayland.S
     let result = try {
         if g.cursor.missing(s.pointer.cursor) is .Some(shape) { t.swapchain.bind(r.egl)?; g.cursor.load(shape) }
         let pass = compose(s, session, barrier, o.number, o.name, session.output_scale(o.name) ?? o.scale.to_f64(), t.clip, g.cursor)
-        let delta = pass.damage(t.previous, t.clip)
+        // Before a screen copy is served, which still counts.
+        let Due { delta, sole, change } = pass.due(s, o.number, t.previous, t.damage)
         if !delta.empty() || bloodward.protocols.screencopy.needs_frame(s.screencopy, o.number) {
             t.swapchain.bind(r.egl)?
             g.capture(mut s, pass, t.clip, o.number, delta.rectangles(), std.sys.Clock.now(), import)
         }
-        if delta.empty() {
-            if g.has_garbage(s, session.tree) { t.swapchain.bind(r.egl)?; g.collect(s, session.tree) }
-            Option<Rendered>.None
-        } else {
-            t.swapchain.bind(r.egl)?
-            g.collect(s, session.tree)
-            let repair = t.damage.repaint(delta, t.swapchain.buffer_age(r.egl))
-            g.paint_impl(mut s, pass, t.clip, repair, import)?
-            let front = t.swapchain.swap(r.egl, fd)?
+        if g.has_garbage(s, session.tree) { t.swapchain.bind(r.egl)?; g.collect(s, session.tree) }
+        if change.empty() { Option<Rendered>.None } else {
+            let direct: Option<(u64, u32)> = match sole { .Ok((buffer, attrs)) => scan(buffer, attrs).map({ move fb => (buffer, fb) }), .Err(_) => .None }
+            let front: Front = if direct is .Some((buffer, fb)) {
+                t.damage = DamageTracker.new(t.clip) // the back buffers miss this frame
+                .Direct(buffer, fb)
+            } else {
+                t.swapchain.bind(r.egl)?
+                change = t.damage.since(change)
+                g.paint_impl(mut s, pass, t.clip, t.damage.repaint(change, t.swapchain.buffer_age(r.egl)), import)?
+                let painted = t.swapchain.swap(r.egl, fd)?
+                t.damage.swapped(change)
+                move painted
+            }
             let (tag, samples) = (pass.tag, pass.samples(s.surfaces))
             t.previous = .Some(move pass)
-            t.damage.swapped(delta)
-            Option<Rendered>.Some(Rendered { front, tag, samples })
+            Option<Rendered>.Some(Rendered { front: move front, tag, samples })
         }
     }
     r.painter = .Some(move g)

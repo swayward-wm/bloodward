@@ -82,6 +82,10 @@ pub fn DamageTracker.repaint(d: DamageTracker, change: Region, age: i32) -> Regi
     repaint
 }
 
+/// What a swap has to count as changed. Without one before it that is everything: since then the screen
+/// showed frames that were not painted here.
+pub fn DamageTracker.since(d: DamageTracker, change: Region) -> Region { if d.recent is .None { full_damage(d.clip) } else { change } }
+
 pub fn DamageTracker.swapped(mut d: DamageTracker, change: Region) {
     d.older = d.recent
     d.recent = .Some(change)
@@ -101,9 +105,10 @@ test "damage clips overflow, coalesces overlaps and repairs age three without re
     let c = Region.new(screen)
     c.add(.{ x: 119, y: 50, width: std.i32.MAX, height: 10 })
     let d = DamageTracker.new(screen)
-    assert d.repaint(b, 2).rectangles() == [screen]
+    assert d.repaint(b, 2).rectangles() == [screen] && d.since(b).rectangles() == [screen]
     d.swapped(a)
     d.swapped(b)
+    assert d.since(c).rectangles() == c.rectangles()
     assert d.repaint(c, 3).rectangles() == [bloodward.tree.Rect { x: 119, y: 50, width: 1, height: 10 }, .{ x: 30, y: 15, width: 2, height: 5 }, .{ y: 1, width: 10, height: 9 }]
     assert d.repaint(c, 4).rectangles() == [screen]
 }

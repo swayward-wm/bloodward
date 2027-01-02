@@ -6,6 +6,14 @@ namespace bloodward.ffi
 
 pub const GBM_BO_USE_SCANOUT: u32 = 1 << 0
 pub const GBM_BO_USE_RENDERING: u32 = 1 << 2
+pub const GBM_BO_IMPORT_FD_MODIFIER: u32 = 0x5504
+
+/// `gbm_import_fd_modifier_data`. The caller keeps the fds.
+@repr(C) @derive(Copy)
+pub struct GbmImport {
+    pub width: u32, pub height: u32, pub format: u32, pub count: u32
+    pub fds: [i32; 4] = [-1i32; 4], pub strides: [i32; 4] = [0i32; 4], pub offsets: [i32; 4] = [0i32; 4], pub modifier: u64
+}
 
 pub extern service Gbm {
     /// The caller retains the DRM fd until after device destruction.
@@ -17,6 +25,9 @@ pub extern service Gbm {
     /// Release each locked BO back to this surface; GBM owns the BO.
     fn lock_front(surface: GbmSurface) -> Option<GbmBo> = "gbm_surface_lock_front_buffer"
     fn release(surface: GbmSurface, bo: GbmBo) = "gbm_surface_release_buffer"
+    /// Shares the GEM handle with whatever else imported the buffer on this fd, which a PRIME ioctl would not count.
+    fn import(device: GbmDevice, kind: u32, data: GbmImport, flags: u32) -> Option<GbmBo> = "gbm_bo_import"
+    fn destroy_bo(bo: GbmBo) = "gbm_bo_destroy"
     fn width(bo: GbmBo) -> u32 = "gbm_bo_get_width"
     fn height(bo: GbmBo) -> u32 = "gbm_bo_get_height"
     fn format(bo: GbmBo) -> u32 = "gbm_bo_get_format"

@@ -3,11 +3,14 @@ namespace bloodward.protocols.presentation_time
 @derive(Copy) pub struct Timestamp { pub seconds: u64, pub nanoseconds: u32 }
 @derive(Copy) pub struct Present {
     pub timestamp: Timestamp
+    /// The shortest time to the next frame, and whether that is also the longest.
     pub refresh_ns: u32
+    pub cadence: Cadence = .Fixed
     pub sequence: u64
     /// wp_presentation_feedback.kind bits, as guaranteed by the completion source.
     pub flags: u32
 }
+@derive(Copy, Eq) pub enum Cadence { Fixed, Variable }
 @derive(Copy, Eq) pub struct Sample { pub surface: u64, pub revision: u64 }
 @derive(Copy) pub enum Commit { Visible(u64), Unmapped }
 @derive(Copy) enum Phase { Pending, Committed(u64), Sampled { output: u64, revision: u64 } }
@@ -75,7 +78,9 @@ pub fn presented(mut s: State, output: u64, samples: [Sample], info: Present) ne
         let me = bloodward.wl.WpPresentationFeedback { raw }
         for o in s.outputs { if o.number == output && o.client == f.client { me.send_sync_output(o.object) } }
         let (secs, seq) = (info.timestamp.seconds, info.sequence)
-        me.send_presented((secs >> 32).to_u32(), secs.to_u32(), info.timestamp.nanoseconds, info.refresh_ns,
+        // ref: wlroots/types/wlr_presentation_time.c:feedback_resource_send_presented
+        let refresh = if info.cadence == .Variable && bloodward.wl.Shim.version(raw) == 1 { 0 } else { info.refresh_ns }
+        me.send_presented((secs >> 32).to_u32(), secs.to_u32(), info.timestamp.nanoseconds, refresh,
             (seq >> 32).to_u32(), seq.to_u32(), info.flags)
         let _ = s.feedback.remove(raw)
         bloodward.wl.Shim.destroy(raw)

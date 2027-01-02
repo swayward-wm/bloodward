@@ -3,7 +3,9 @@ namespace bloodward.ffi
 // Linux KMS UAPI constants (drm.h, drm_mode.h, drm_fourcc.h).
 pub const DRM_CAP_DUMB_BUFFER: u64 = 0x1
 pub const DRM_CAP_TIMESTAMP_MONOTONIC: u64 = 0x6
+pub const DRM_CAP_ASYNC_PAGE_FLIP: u64 = 0x7
 pub const DRM_CAP_ADDFB2_MODIFIERS: u64 = 0x10
+pub const DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP: u64 = 0x15
 pub const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2
 pub const DRM_CLIENT_CAP_ATOMIC: u64 = 3
 pub const DRM_MODE_CONNECTED: u32 = 1
@@ -18,6 +20,7 @@ pub const DRM_MODE_OBJECT_CONNECTOR: u32 = 0xC0C0C0C0
 pub const DRM_MODE_OBJECT_PLANE: u32 = 0xEEEEEEEE
 pub const DRM_PLANE_TYPE_PRIMARY: u64 = 1
 pub const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01
+pub const DRM_MODE_PAGE_FLIP_ASYNC: u32 = 0x02
 pub const DRM_MODE_ATOMIC_TEST_ONLY: u32 = 0x0100
 pub const DRM_MODE_ATOMIC_NONBLOCK: u32 = 0x0200
 pub const DRM_MODE_ATOMIC_ALLOW_MODESET: u32 = 0x0400

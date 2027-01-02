@@ -93,8 +93,10 @@ pub struct Swapchain {
     priv fb: Map<bloodward.ffi.GbmBo, u32> = Map.new()
 }
 
-/// A front buffer locked by GBM. Kept until KMS has switched to its replacement.
-pub struct Front { priv bo: bloodward.ffi.GbmBo, pub fb_id: u32 }
+/// What a frame shows: a front buffer locked by GBM, or a client's own `wl_buffer`. Kept until KMS has
+/// switched to its replacement.
+pub enum Front { Painted(bloodward.ffi.GbmBo, u32), Direct(u64, u32) }
+pub fn Front.fb_id(f: Front) -> u32 { match f { .Painted(_, fb) | .Direct(_, fb) => fb } }
 
 pub fn Swapchain.open(e: EglContext, device: bloodward.ffi.GbmDevice, size: bloodward.tree.Rect) -> Swapchain needs { bloodward.ffi.Gbm, bloodward.ffi.Egl } fails { RenderError } {
     let flags = bloodward.ffi.GBM_BO_USE_SCANOUT | bloodward.ffi.GBM_BO_USE_RENDERING
@@ -115,7 +117,8 @@ pub fn Swapchain.close(move s: Swapchain, e: EglContext, fd: i32) needs { bloodw
     bloodward.ffi.Gbm.destroy_surface(s.window)
 }
 
-pub fn Swapchain.release(s: Swapchain, move front: Front) needs { bloodward.ffi.Gbm } { bloodward.ffi.Gbm.release(s.window, front.bo) }
+/// A client's buffer is not the swapchain's: whoever put it on screen lets it go.
+pub fn Swapchain.release(s: Swapchain, move front: Front) needs { bloodward.ffi.Gbm } { if front is .Painted(bo, _) { bloodward.ffi.Gbm.release(s.window, bo) } }
 
 fn Swapchain.bind(s: Swapchain, e: EglContext) needs { bloodward.ffi.Egl } fails { RenderError } {
     e.bind(s.surface)?
@@ -131,10 +134,10 @@ fn Swapchain.swap(mut s: Swapchain, e: EglContext, fd: i32) -> Front needs { blo
     if bloodward.ffi.Egl.swap(e.display, s.surface) == 0 { fail RenderError.Swap }
     let bo = bloodward.ffi.Gbm.lock_front(s.window) ?? fail RenderError.Front
     errdefer bloodward.ffi.Gbm.release(s.window, bo)
-    if s.fb.lookup(bo) is .Some(id) { return .{ bo, fb_id: id } }
+    if s.fb.lookup(bo) is .Some(id) { return .Painted(bo, id) }
     let id = import_fb(bo, fd)?
     s.fb.insert(bo, id)
-    .{ bo, fb_id: id }
+    .Painted(bo, id)
 }
 
 fn import_fb(bo: bloodward.ffi.GbmBo, fd: i32) -> u32 needs { bloodward.ffi.Libdrm, bloodward.ffi.Gbm } fails { RenderError } {
@@ -159,4 +162,15 @@ fn import_fb(bo: bloodward.ffi.GbmBo, fd: i32) -> u32 needs { bloodward.ffi.Libd
     }
     if bloodward.ffi.Libdrm.add_fb(fd, w, h, fmt, handles, strides, offsets, mut id, 0) != 0 { fail RenderError.Framebuffer }
     id
+}
+
+/// A framebuffer of a client's buffer, which owes nothing to its file descriptors. Only opaque content is
+/// scanned out, so the alpha channel is left out, which more planes take.
+/// ref: wlroots/backend/drm/fb.c:drm_fb_create
+pub fn import_client(device: bloodward.ffi.GbmDevice, fd: i32, a: DmaAttributes) -> u32 needs { bloodward.ffi.Gbm, bloodward.ffi.Libdrm } fails { RenderError } {
+    let data = bloodward.ffi.GbmImport { width: a.width.to_u32(), height: a.height.to_u32(), format: bloodward.ffi.DRM_FORMAT_XRGB8888, count: a.planes.len().to_u32(), modifier: a.modifier ?? INVALID_MODIFIER }
+    for i in 0..a.planes.len() { data.fds[i] = a.planes[i].fd; data.strides[i] = a.planes[i].stride.to_i32(); data.offsets[i] = a.planes[i].offset.to_i32() }
+    let bo = bloodward.ffi.Gbm.import(device, bloodward.ffi.GBM_BO_IMPORT_FD_MODIFIER, data, bloodward.ffi.GBM_BO_USE_SCANOUT) ?? fail RenderError.Dmabuf
+    defer bloodward.ffi.Gbm.destroy_bo(bo)
+    import_fb(bo, fd)?
 }

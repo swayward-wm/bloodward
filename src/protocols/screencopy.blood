@@ -133,6 +133,7 @@ pub fn invalidate(mut s: State, gate: bloodward.wayland.LockGate) needs { bloodw
 
 /// Renderer uses this to arrange a capture even when the scene has no damage.
 pub fn needs_frame(s: State, output: u64) -> bool { !due(s, output, []).is_empty() }
+pub fn waits_on(s: State, output: u64) -> bool { s.frames.values_view().any({ f => f is .Waiting(o, _, _) && o.output == output }) }
 pub fn waiting(s: State) -> u64 { let n = 0u64; for f in s.frames.values_view() { if f is .Waiting(_, _, _) { n += 1 } }; n }
 /// What the copies that a frame with this damage serves want done about the pointer.
 pub fn due(s: State, output: u64, damage: [bloodward.tree.Rect]) -> Vec<Cursor> {

@@ -1,0 +1,243 @@
+namespace bloodward.backend.drm
+
+/// Plays the kernel. It takes every commit unless an answer was lined up, and writes down what it was asked.
+struct Book { commits: Vec<(Vec<Write>, u32)> = [], answers: Vec<i32> = [], refused: Vec<Write> = [], imports: u64 = 0, refuses: bool = false, blacks: i64 = 0, dropped: Vec<u32> = [] }
+service FakeKms {
+    fn answer(status: i32)
+    /// From now on, nothing with adaptive sync on the CRTC of this place.
+    fn refuse(crtc: u64)
+    fn refuse_imports()
+    /// What was asked since the last call, except that it keeps the counts.
+    fn asked() -> Book
+}
+layer Fake: Kms, FakeKms {
+    let book: std.sync.Shared<std.sync.Mutex<Book>> = std.sync.Shared.new_mutex<Book>(Book {})
+    fn supports(fd: i32, cap: u64) -> bool { true }
+    fn commit(fd: i32, edits: [Write], flags: u32, cookie: u64) -> i32 {
+        std.sync.Shared.with_mutex<Book, i32>(book, |mut b: Book| { b.commits.push((edits.to_vec(), flags)); let no = b.refused.clone(); if edits.any({ e => no.contains(e) }) { -22 } else { b.answers.try_remove(0) ?? 0 } })
+    }
+    fn mode_blob(fd: i32, m: bloodward.ffi.DrmMode) -> u32 fails { DrmError } { 77 }
+    fn drop_blob(fd: i32, blob: u32) { () }
+    fn black(fd: i32, m: bloodward.ffi.DrmMode) -> Black fails { DrmError } { std.sync.Shared.with_mutex<Book, ()>(book, |mut b: Book| { b.blacks += 1 }); .{ fb: 5, handle: 6 } }
+    fn drop_black(fd: i32, old: Black) { std.sync.Shared.with_mutex<Book, ()>(book, |mut b: Book| { b.blacks -= 1 }) }
+    fn import(fd: i32, gbm: bloodward.ffi.GbmDevice, a: bloodward.render.DmaAttributes) -> Option<u32> {
+        std.sync.Shared.with_mutex<Book, Option<u32>>(book, |mut b: Book| { b.imports += 1; if b.refuses { .None } else { .Some(100 + b.imports.to_u32()) } })
+    }
+    fn drop_fb(fd: i32, fb: u32) { std.sync.Shared.with_mutex<Book, ()>(book, |mut b: Book| { b.dropped.push(fb) }) }
+    fn answer(status: i32) { std.sync.Shared.with_mutex<Book, ()>(book, |mut b: Book| { b.answers.push(status) }) }
+    fn refuse(crtc: u64) { std.sync.Shared.with_mutex<Book, ()>(book, |mut b: Book| { b.refused.push(vrr(crtc, 1)) }) }
+    fn refuse_imports() { std.sync.Shared.with_mutex<Book, ()>(book, |mut b: Book| { b.refuses = true }) }
+    fn asked() -> Book {
+        std.sync.Shared.with_mutex<Book, Book>(book, |mut b: Book| { Book { commits: std.mem.take(mut b.commits), imports: b.imports, blacks: b.blacks, dropped: std.mem.take(mut b.dropped) } })
+    }
+}
+
+const TEST_ONLY: u32 = bloodward.ffi.DRM_MODE_ATOMIC_TEST_ONLY
+const FLIP: u32 = bloodward.ffi.DRM_MODE_ATOMIC_NONBLOCK | bloodward.ffi.DRM_MODE_PAGE_FLIP_EVENT
+const ASYNC: u32 = bloodward.ffi.DRM_MODE_PAGE_FLIP_ASYNC
+const PRIMARY: Write = Write { object: 50, prop: 9, value: 0 }
+const VRR: u32 = 31
+
+priv fn attributes() -> bloodward.render.DmaAttributes { .{ width: 10, height: 10, fourcc: bloodward.ffi.DRM_FORMAT_XRGB8888, modifier: .Some(0), planes: [] } }
+priv fn shows(fb: u64) -> Vec<Write> { [Write { value: fb, ..PRIMARY }].to_vec() }
+priv fn direct(buffer: u64, cookie: u64) -> Flip { .Pending(.{ cookie, frame: .Direct(buffer, 100), tag: .Normal, samples: [] }) }
+
+test "drm direct scanout tries each frame on the plane, and imports each buffer once" {
+    provide { Fake } {
+        let imports = Map.new<u64, Option<u32>>()
+        let gbm = bloodward.ffi.GbmDevice.fake()
+        for status in [0i32, -22, 0] { FakeKms.answer(status) }
+        // The kernel refuses the second frame, which is painted then, but not the third.
+        for want in [Option<u32>.Some(101), .None, .Some(101)] { assert direct_fb(mut imports, 3, gbm, PRIMARY, 4, attributes()) == want }
+        let book = FakeKms.asked()
+        assert book.imports == 1 && book.commits == [(shows(101), TEST_ONLY), (shows(101), TEST_ONLY), (shows(101), TEST_ONLY)].to_vec()
+        // A buffer without a framebuffer is not tried again, nor tested.
+        FakeKms.refuse_imports()
+        for _ in 0..2u64 { assert direct_fb(mut imports, 3, gbm, PRIMARY, 5, attributes()) is .None }
+        let book = FakeKms.asked()
+        assert book.imports == 2 && book.commits.is_empty()
+    }
+}
+
+test "drm a flip that may not tear waits for the vertical blank instead" {
+    provide { Fake } {
+        // (what the kernel answers, what was wanted, the status, what it became, what was asked)
+        let cases: Vec<(Vec<i32>, bloodward.render.Pace, i32, bloodward.render.Pace, Vec<u32>)> = [
+            ([0], .Vsync, 0, .Vsync, [FLIP]), ([0], .Tearing, 0, .Tearing, [FLIP | ASYNC])
+            ([-22, 0], .Tearing, 0, .Vsync, [FLIP | ASYNC, FLIP]), ([-22, -22], .Tearing, -22, .Vsync, [FLIP | ASYNC, FLIP])
+            ([-16], .Tearing, -16, .Tearing, [FLIP | ASYNC]) // busy, which is not about tearing
+        ]
+        for (answers, wanted, status, became, flags) in cases {
+            for a in answers { FakeKms.answer(a) }
+            let pace = wanted
+            assert submit(3, PRIMARY, 8, 1, mut pace) == status && pace == became
+            assert FakeKms.asked().commits == flags.map({ f => (shows(8), f) })
+        }
+    }
+}
+
+test "drm feedback says when a frame was the client's own buffer, and when it tore" {
+    provide { bloodward.ffi.Gbm } {
+        for (pace, want) in [(bloodward.render.Pace.Vsync, 0xfu32), (.Tearing, 0xe)] {
+            let (o, freed) = (lit_screen(), Vec.new<u64>())
+            o.flip = .Pending(.{ cookie: 2, frame: .Direct(4, 100), tag: .Normal, samples: [.{ surface: 1, revision: 2 }], pace })
+            assert o.land(1, mut freed) is .None && o.flip is .Pending(_) // a late event of another flip
+            assert o.land(2, mut freed) is .Some(shown) && shown.flags == want && shown.samples.len() == 1 && o.flip is .Presented && freed.is_empty()
+        }
+        assert flip_kind(.Painted(bloodward.ffi.GbmBo.fake(), 1), .Vsync) == 7
+    }
+}
+
+test "drm a client gets its buffer back once another frame is on screen, and not before" {
+    provide { Fake, bloodward.ffi.Gbm, bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = bloodward.protocols.output_wire.open()?
+        defer bloodward.protocols.output_wire.close(move r)
+        let _ = r.make(r.bind("wl_compositor", 6), 0)
+        let me = r.surface()
+        let imports = Map.new<u64, Option<u32>>()
+        let buffers: Vec<u64> = []
+        for fb in 101..103u32 {
+            let raw = bloodward.wl.Shim.create(me.raw, bloodward.wl.WL_BUFFER)
+            r.s.dmabuf.buffers.insert(raw, .{ attributes: attributes() })
+            imports.insert(raw, .Some(fb))
+            buffers.push(raw)
+        }
+        let (o, freed) = (lit_screen(), Vec.new<u64>())
+        for (i, cookie) in [(0u64, 1u64), (1, 2)] {
+            bloodward.wayland.compositor.on_surface(mut r.s, bloodward.wayland.compositor.client_of(r.s.surfaces, me.raw) ?? 0, me, .Attach { buffer: .Some(.{ raw: buffers[i] }), x: 0, y: 0 })
+            bloodward.wayland.compositor.on_surface(mut r.s, bloodward.wayland.compositor.client_of(r.s.surfaces, me.raw) ?? 0, me, .Commit)
+            bloodward.wayland.compositor.hold(mut r.s.surfaces, buffers[i])
+            o.flip = direct(buffers[i], cookie)
+            // The client moved on to the second buffer, but the first is still on screen.
+            let_go(mut freed, mut imports, mut r.s, 3)
+            assert r.hear().is_empty()
+            assert o.land(cookie, mut freed) is .Some(_)
+        }
+        assert freed == [buffers[0]].to_vec()
+        let_go(mut freed, mut imports, mut r.s, 3)
+        let heard = r.hear()
+        assert heard.len() == 1 && heard[0].object == bloodward.wl.Shim.resource_id(buffers[0]) && heard[0].op == 0
+        // A framebuffer lasts as long as its buffer, even one that the client destroyed while it is on screen.
+        assert FakeKms.asked().dropped.is_empty()
+        for raw in buffers { bloodward.wl.Shim.destroy(raw) }
+        let _ = r.hear()
+        let_go(mut freed, mut imports, mut r.s, 3)
+        assert FakeKms.asked().dropped == [101u32].to_vec() && imports.contains(buffers[1])
+        bloodward.wayland.compositor.on_surface(mut r.s, 0, me, .Attach { buffer: .None, x: 0, y: 0 })
+        bloodward.wayland.compositor.on_surface(mut r.s, 0, me, .Commit)
+        let_go(mut freed, mut imports, mut r.s, 3)
+        assert imports.contains(buffers[1])
+        o.clear(mut freed) // a modeset, or the end of the scanout
+        let_go(mut freed, mut imports, mut r.s, 3)
+        assert FakeKms.asked().dropped == [102u32].to_vec() && imports.is_empty() && r.s.surfaces.uses.is_empty() && r.s.dmabuf.buffers.is_empty()
+    }
+}
+
+/// One connector, CRTC and plane for each monitor, which can vary its refresh rate or not.
+priv fn desk(able: u64) -> Topology { desks(["DP-1"], able) }
+priv fn desks(names: [str], able: u64) -> Topology {
+    let m: bloodward.ffi.DrmMode = .{ clock: 148500, hdisplay: 1920, vdisplay: 1080, htotal: 2200, vtotal: 1125, kind: 0, flags: 0, name: [0; 32], hsync_start: 0, hsync_end: 0, hskew: 0, vsync_start: 0, vsync_end: 0, vscan: 0, vrefresh: 0 }
+    let t = Topology { connectors: [], crtcs: [], planes: [] }
+    for i in 0..names.len() {
+        let (n, mask) = (i.to_u32(), 1u32 << i.to_u32())
+        t.connectors.push(.{ obj: .{ id: 70 + n, props: [.{ key: .Crtc, id: 1, value: 0 }, .{ key: .VrrCapable, id: 2, value: able }] }, name: names[i].clone(), display: .{}, modes: [m], mask })
+        t.crtcs.push(.{ id: 40 + n, props: properties([.Active, .Mode, .Vrr], 29) })
+        t.planes.push(.{ obj: .{ id: 50 + n, props: properties([.Fb, .Crtc, .SrcX, .SrcY, .SrcW, .SrcH, .X, .Y, .W, .H], 9) }, kind: .Primary, mask })
+    }
+    t
+}
+priv fn properties(keys: [Prop], from: u32) -> Vec<Property> {
+    let out: Vec<Property> = []
+    for i in 0..keys.len() { out.push(.{ key: keys[i], id: from + i.to_u32(), value: 0 }) }
+    out
+}
+priv fn wanting(on: bool) -> bloodward.command.SessionConfig { .{ outputs: [.{ selector: "DP-1", adaptive_sync: .Some(on) }] } }
+priv fn vrr(crtc: u64, on: u64) -> Write { .{ object: 40 + crtc.to_u32(), prop: VRR, value: on } }
+/// Hardware with one monitor that can vary its refresh rate. It is output 1, and lit without that.
+fn Drm.fake(name: str, seat: bloodward.backend.seat.SeatState) -> Drm {
+    let t = desks([name.clone()], 1)
+    let (out, numbers) = (lit_screen(), Map.new<u32, u64>())
+    out.route = route_outputs(t, choices(t, .{}))[0]
+    numbers.insert(70, 1)
+    .{
+        seat: bloodward.backend.seat.Seat.fake(seat), device: bloodward.backend.seat.Device.fake(), card: "", gbm: bloodward.ffi.GbmDevice.fake(), monitor: bloodward.ffi.UdevMonitor.fake(), queue: 0, batch: bloodward.ffi.Batch.new()
+        renderer: bloodward.render.Renderer.fake(), fastest: .Vsync, requested: choices(t, .{}), topology: .Some(move t), scanouts: [move out], probe: .Current, numbers: move numbers
+    }
+}
+/// What each commit set VRR_ENABLED to, and 9 if nothing.
+priv fn vrr_of(b: Book) -> Vec<u64> { b.commits.map({ c => if c.0.find({ e => e.object == 40 && e.prop == VRR }) is .Some(w) { w.value } else { 9 } }) }
+
+test "drm adaptive sync is set where the monitor can do it, and given up where the driver cannot" {
+    provide { Fake } {
+        let (fixed, able) = (desk(0), desk(1))
+        assert choices(fixed, wanting(true))[0].sync is .None && choices(able, .{})[0].sync == .Some(.Disabled) && choices(able, wanting(true))[0].sync == .Some(.Enabled)
+        // A CRTC without the property cannot either.
+        let bare = desk(1)
+        bare.crtcs[0].props.retain { p => p.key != .Vrr }
+        assert route_outputs(bare, choices(bare, wanting(true)))[0].sync is .None
+        for (t, want, sync) in [(fixed.clone(), 0u64, Option<bloodward.protocols.output_management.AdaptiveSync>.None), (able.clone(), 1, .Some(.Enabled))] {
+            let out = light(3, t, route_outputs(t, choices(t, wanting(true))), 0)?
+            assert vrr_of(FakeKms.asked()) == [want, want] && out[0].route.sync == sync // the test and the commit
+        }
+        // The driver takes the mode, but not with this. The output lights up all the same.
+        FakeKms.answer(-22)
+        let out = light(3, able, route_outputs(able, choices(able, wanting(true))), 0)?
+        let book = FakeKms.asked()
+        assert vrr_of(book) == [1u64, 0, 0] && out[0].route.sync == .Some(.Disabled) && book.blacks == 3 // one of each `light`
+        // What fails for another reason is not tried again without it.
+        for _ in 0..2u64 { FakeKms.answer(-13) }
+        assert (try light(3, able, route_outputs(able, choices(able, wanting(false))), 0)) is .Err(.AtomicCommit(-13))
+        let book = FakeKms.asked()
+        assert book.commits.len() == 1 && book.blacks == 3
+    }
+}
+
+test "drm only the outputs that KMS refuses adaptive sync for go without it" {
+    let t = desks(["DP-1", "DP-2", "DP-3"], 1)
+    let all: bloodward.command.SessionConfig = .{ outputs: [.{ selector: "*", adaptive_sync: .Some(true) }] }
+    for (refused, tests) in [(Vec.new<u64>(), 1u64), ([0], 5), ([1], 5), ([2], 4), ([0, 2], 5), ([0, 1, 2], 5)] {
+        provide { Fake } {
+            for c in refused { FakeKms.refuse(c) }
+            let out = light(3, t, route_outputs(t, choices(t, all)), 7)?
+            let book = FakeKms.asked()
+            assert book.commits.len() == tests + 1 && book.commits[0..tests].all({ c => c.1 & TEST_ONLY != 0 }) && book.blacks == 3
+            let (edits, flags) = book.commits[tests]
+            assert flags & (TEST_ONLY | FLIP) == FLIP && out.len() == 3
+            for i in 0..3u64 {
+                let on = !refused.contains(i)
+                assert out[i].route.sync == .Some(if on { .Enabled } else { .Disabled }) && edits.contains(vrr(i, if on { 1 } else { 0 })) && out[i].flip is .Modeset(7)
+            }
+            // A test says the same of each, and keeps nothing.
+            for i in 0..3u64 { assert takes(3, t, out, all, [70 + i.to_u32()]) == !refused.contains(i) }
+            assert takes(3, t, out, all, []) && FakeKms.asked().blacks == 3
+        }
+    }
+    provide { Fake } {
+        // What passes the test and fails all the same is done without.
+        for status in [0i32, -28, 0] { FakeKms.answer(status) }
+        let out = light(3, t, route_outputs(t, choices(t, all)), 0)?
+        assert vrr_of(FakeKms.asked()) == [1u64, 1, 0] && out.all({ o => o.route.sync == .Some(.Disabled) })
+        // A test takes the outputs that are on now for just that.
+        let off: bloodward.command.SessionConfig = .{ outputs: [.{ selector: "DP-1", enabled: .Some(false) }] }
+        assert takes(3, t, out, off, [70])
+        let asked = FakeKms.asked()
+        assert asked.commits.len() == 1 && asked.commits[0].1 & TEST_ONLY != 0
+        for w in [Write { object: 70, prop: 1, value: 0 }, .{ object: 40, prop: 29, value: 0 }, .{ object: 50, prop: 10, value: 0 }, .{ object: 41, prop: 29, value: 1 }] { assert asked.commits[0].0.contains(w) }
+        FakeKms.answer(-13)
+        assert !takes(3, t, out, off, [])
+    }
+}
+
+test "drm adaptive sync changes without a modeset" {
+    provide { Fake } {
+        let t = desk(1)
+        let (off, on) = (choices(t, wanting(false)), choices(t, wanting(true)))
+        let out = light(3, t, route_outputs(t, off), 0)?
+        let _ = FakeKms.asked()
+        assert retune(3, t, mut out, off, on)? && out[0].route.sync == .Some(.Enabled)
+        assert FakeKms.asked().commits == [([Write { object: 40, prop: VRR, value: 1 }].to_vec(), 0u32)].to_vec()
+        assert retune(3, t, mut out, on, on)? && FakeKms.asked().commits.is_empty()
+        FakeKms.answer(-22)
+        assert !retune(3, t, mut out, on, off)? && out[0].route.sync == .Some(.Enabled) // the caller sets the mode anew
+    }
+}

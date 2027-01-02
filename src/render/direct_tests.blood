@@ -1,0 +1,163 @@
+namespace bloodward.render
+
+/// A renderer that was never used.
+fn Renderer.fake() -> Renderer { .{ egl: .{ display: bloodward.ffi.EglDisplay.fake(), config: bloodward.ffi.EglConfig.fake(), format: 0, ctx: bloodward.ffi.EglContext.fake(), age: .Unavailable, import: .Unavailable } } }
+
+priv fn screen_buffer(fourcc: u32, width: i32, height: i32) -> bloodward.protocols.dmabuf.Buffer {
+    .{ attributes: .{ width, height, fourcc, modifier: .Some(0), planes: [.{ fd: -1, offset: 0, stride: 4 * width.to_u32() }] } }
+}
+
+/// A session whose one window is fullscreen and shows a buffer as large as the output. The window is view 20
+/// of surface 12, and the buffer is 4.
+linear struct Cinema { s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, view: std.SlotMap.Key<bloodward.tree.Container>, output: bloodward.wayland.output.Output }
+fn cinema() -> Cinema needs { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { RenderError, bloodward.tree.TreeError, std.sys.IoError, std.Malformed } {
+    let output = bloodward.backend.drm.create_headless(1)
+    let outputs: Vec<bloodward.wayland.output.Output> = [output.clone()]
+    let session = bloodward.command.Session.open(.None, mut outputs)?
+    let out = session.tree.output_find_by_name(output.name) ?? fail RenderError.Window
+    let .Some(o) = session.tree.outputs_map.get_view(out) else { fail RenderError.Window }
+    let ws = o.active_workspace ?? fail RenderError.Window
+    let view = session.tree.create_view(20, "game", "test")?
+    let _ = session.tree.add_tiling(ws, view, 0)?
+    session.tree.fullscreen_enable(mut session.arranger, .Container(view), false)?
+    session.tree.arrange_root(mut session.arranger)
+    let (s, barrier) = (bloodward.wayland.State.new(false), bloodward.tree.Barrier.new())
+    barrier.commit_dirty(mut session.tree, 0, false)
+    s.dmabuf.buffers.insert(4, screen_buffer(bloodward.ffi.DRM_FORMAT_XRGB8888, output.width, output.height))
+    for raw in 12..14u64 { fixture_surface(mut s, raw, 4) }
+    s.shell.surfaces = [.{ raw: 20, wl: 12, base: 2, state: .Mapped(.Idle) }]
+    s.pointer.cursor = .Hidden
+    .{ s: move s, session: move session, barrier: move barrier, view, output }
+}
+fn Cinema.close(move c: Cinema) needs { std.os.Libc } {
+    let Cinema { s, session, barrier, .. } = move c
+    bloodward.tree.Barrier.close(move barrier, mut session.tree)
+    s.close()
+}
+priv fn Cinema.clip(c: Cinema) -> bloodward.tree.Rect { .{ width: c.output.width, height: c.output.height } }
+priv fn Cinema.pass(c: Cinema) -> ScenePass { compose(c.s, c.session, c.barrier, 1, c.output.name, 1.0, c.clip(), .{ arrow: .Unavailable }) }
+priv fn Cinema.verdict(c: Cinema) -> Result<u64, Composite> { (try c.pass().sole_buffer(c.s, 1, c.clip())).map({ move found => found.0 }) }
+
+test "direct scanout ends with a painted frame once its buffer may not stay, even if the scene is the same" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.sys.Host, std.os.Libc } {
+        let c = cinema()?
+        defer c.close()
+        let (me, whole, screen, most) = (bloodward.wl.WlSurface { raw: 12 }, bloodward.wl.WlRegion { raw: 40 }, c.clip(), std.i32.MAX)
+        c.s.dmabuf.buffers.insert(4, screen_buffer(bloodward.ffi.DRM_FORMAT_ARGB8888, screen.width, screen.height))
+        bloodward.wayland.compositor.on_compositor(mut c.s, 1, .{ raw: 2 }, .CreateRegion { id: whole })
+        bloodward.wayland.compositor.on_region(mut c.s, 1, whole, .Add { x: 0, y: 0, width: most, height: most })
+        // The surface says that it is not opaque any more, and nothing else. Or a screen copy waits for damage.
+        for (copy, why) in [(false, Composite.Translucent), (true, .Captured)] {
+            bloodward.wayland.compositor.on_surface(mut c.s, 1, me, .SetOpaqueRegion { r#region: .Some(whole) })
+            bloodward.wayland.compositor.on_surface(mut c.s, 1, me, .Commit)
+            let (shown, d) = (c.pass(), DamageTracker.new(screen)) // as after a direct frame
+            let due = shown.due(c.s, 1, .None, d)
+            assert due.sole is .Ok((4, _)) && due.change.rectangles() == [screen]
+            assert shown.due(c.s, 1, .Some(shown.clone()), d).change.empty() // it just stays
+            if copy { c.s.screencopy.frames.insert(9, .Waiting(.{ manager: 1, output: 1, box: .{ width: 1, height: 1 }, cursor: .Exclude, generation: 0 }, .{ raw: 5 }, .OnDamage)) } else {
+                bloodward.wayland.compositor.on_surface(mut c.s, 1, me, .SetOpaqueRegion { r#region: .None })
+                bloodward.wayland.compositor.on_surface(mut c.s, 1, me, .Commit)
+            }
+            // The copy still waits for damage: this is none.
+            let due = c.pass().due(c.s, 1, .Some(shown.clone()), d)
+            assert due.sole is .Err(e) && e == why && due.delta.empty() && due.change.rectangles() == [screen]
+            // Once is enough.
+            d.swapped(due.change)
+            assert c.pass().due(c.s, 1, .Some(shown.clone()), d).change.empty()
+        }
+        let _ = c.s.screencopy.frames.remove(9)
+    }
+}
+
+test "direct scanout takes the one fullscreen buffer, and nothing once the session locks or something is above it" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.sys.Host, std.os.Libc } {
+        let c = cinema()?
+        defer c.close()
+        assert c.verdict() == .Ok(4)
+        // No phase of a lock lets it through, even if its own surface were the fullscreen one.
+        c.s.lock_gate.surfaces.insert(1, .{ raw: 12 })
+        for phase in [bloodward.wayland.LockPhase.Arming, .Locked, .Abandoned] {
+            c.s.lock_gate.phase = phase
+            assert c.verdict() == .Err(.Locked)
+        }
+        c.s.lock_gate.phase = .Open
+        assert c.verdict() == .Ok(4)
+        // A screen copy of this output, but not one of another.
+        for (output, want) in [(1u64, Result<u64, Composite>.Err(.Captured)), (2, .Ok(4))] {
+            c.s.screencopy.frames.insert(9, .Waiting(.{ manager: 1, output, box: .{ width: 1, height: 1 }, cursor: .Exclude, generation: 0 }, .{ raw: 5 }, .OnDamage))
+            assert c.verdict() == want
+            let _ = c.s.screencopy.frames.remove(9)
+        }
+        // The pointer, a popup, a panel above windows, and a subsurface.
+        c.s.pointer.cursor = .Image { surface: .{ raw: 13 }, x: 0, y: 0, base: (0, 0) }
+        assert c.verdict() == .Err(.Layered)
+        c.s.pointer.cursor = .Hidden
+        c.s.shell.surfaces.push(.{ raw: 21, wl: 13, base: 2, state: .Mapped(.Idle), popup: .Some(.{ parent: 20, rect: .{ x: 1, y: 1, w: 1, h: 1 } }) })
+        assert c.verdict() == .Err(.Layered)
+        let _ = c.s.shell.surfaces.try_pop()
+        let panel: bloodward.protocols.layer_shell.Layout = .{ kind: .Overlay, w: 9, h: 9, zone: 0, anchors: 0, margins: .{} }
+        c.s.layer_shell.surfaces.push(.{ id: .{ raw: 30 }, wl: 13, output: .Some(1), initial_layer: .Overlay, pending: panel, current: panel, phase: .Mapped })
+        assert c.verdict() == .Err(.Layered)
+        c.s.layer_shell.surfaces.clear()
+        assert c.verdict() == .Ok(4)
+        bloodward.wayland.subcompositor.on_subcompositor(mut c.s, 1, .{ raw: 9 }, .GetSubsurface { id: .{ raw: 10 }, surface: .{ raw: 13 }, parent: .{ raw: 12 } })
+        bloodward.wayland.compositor.on_surface(mut c.s, 1, .{ raw: 12 }, .Commit)
+        assert c.verdict() == .Err(.Layered)
+    }
+}
+
+/// What comes of a surface that is the only one on a screen of 64 by 32.
+priv fn alone(s: bloodward.wayland.State, surface: u64, buffer: u64, area: bloodward.tree.Rect, transform: i32, crop: Option<UvCrop>) -> Result<u64, Composite> {
+    let pass = ScenePass { tag: .Normal, color: 0x000000ff, draws: [.Surface(area, .{ surface, buffer, storage: 1, revision: 1, transform, crop })] }
+    (try pass.sole_buffer(s, 1, .{ width: 64, height: 32 })).map({ move found => found.0 })
+}
+
+test "direct scanout leaves to the renderer what the plane would show otherwise" {
+    provide { bloodward.wl.Shim, std.os.Libc } {
+        let s = bloodward.wayland.State.new(false)
+        defer { provide { std.os.Libc } { s.close() } }
+        let clip = bloodward.tree.Rect { width: 64, height: 32 }
+        let (xrgb, argb) = (bloodward.ffi.DRM_FORMAT_XRGB8888, bloodward.ffi.DRM_FORMAT_ARGB8888)
+        for (raw, buffer) in [(4u64, screen_buffer(xrgb, 64, 32)), (5, screen_buffer(argb, 64, 32)), (6, screen_buffer(xrgb, 32, 32))] { s.dmabuf.buffers.insert(raw, buffer.clone()) }
+        s.shm.buffers.insert(7, .{ pool: 0, offset: 0, layout: .{ width: 64, height: 32, stride: 256, format: .Xrgb8888 }, object: .Alive })
+        for (surface, buffer) in [(14u64, 4u64), (15, 5), (16, 6), (17, 7)] { fixture_surface(mut s, surface, buffer) }
+        assert alone(s, 14, 4, clip, 0, .None) == .Ok(4)
+        assert alone(s, 14, 4, clip, 2, .None) == .Err(.Turned) && alone(s, 14, 4, clip, 0, .Some(.{ x: 0.0, y: 0.0, w: 0.5, h: 1.0 })) == .Err(.Turned)
+        assert alone(s, 14, 4, .{ x: 1, width: 64, height: 32 }, 0, .None) == .Err(.Sized) && alone(s, 16, 6, clip, 0, .None) == .Err(.Sized)
+        assert alone(s, 17, 7, clip, 0, .None) == .Err(.Undirected)
+        // A buffer with an alpha channel needs its surface's word for it.
+        assert alone(s, 15, 5, clip, 0, .None) == .Err(.Translucent)
+        let (me, whole, most) = (bloodward.wl.WlSurface { raw: 15 }, bloodward.wl.WlRegion { raw: 40 }, std.i32.MAX)
+        bloodward.wayland.compositor.on_compositor(mut s, 1, .{ raw: 2 }, .CreateRegion { id: whole })
+        let steps: Vec<(bloodward.wl.WlRegionRequest, Result<u64, Composite>)> = [
+            (.Add { x: 0, y: 0, width: 63, height: most }, .Err(.Translucent)), (.Add { x: 0, y: 0, width: most, height: most }, .Ok(5))
+            (.Subtract { x: 64, y: 0, width: 5, height: 5 }, .Ok(5)), (.Subtract { x: 63, y: 31, width: 5, height: 5 }, .Err(.Translucent))
+        ]
+        for (step, want) in steps {
+            bloodward.wayland.compositor.on_region(mut s, 1, whole, step)
+            bloodward.wayland.compositor.on_surface(mut s, 1, me, .SetOpaqueRegion { r#region: .Some(whole) })
+            bloodward.wayland.compositor.on_surface(mut s, 1, me, .Commit)
+            assert alone(s, 15, 5, clip, 0, .None) == want
+        }
+        let locked = ScenePass { tag: .Lock(3), color: 0x000000ff, draws: [.Surface(clip, .{ surface: 14, buffer: 4, storage: 1, revision: 1, transform: 0 })] }
+        assert (try locked.sole_buffer(s, 1, clip)) is .Err(.Locked)
+    }
+}
+
+test "only a fullscreen window tears, and never a lock" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.sys.Host, std.os.Libc } {
+        let c = cinema()?
+        defer c.close()
+        let painted = Front.Painted(bloodward.ffi.GbmBo.fake(), 1)
+        // (what was said about the window, painted, direct)
+        for (choice, by_hand, direct) in [(bloodward.tree.Tearing.ByClient, Pace.Vsync, Pace.Tearing), (.Allow, .Tearing, .Tearing), (.Deny, .Vsync, .Vsync)] {
+            let _ = c.session.tree.containers_map.update(c.view) { mut it => it.options.tearing = choice }?
+            assert pace(c.session, c.barrier, c.output.name, .Normal, painted) == by_hand && pace(c.session, c.barrier, c.output.name, .Normal, .Direct(4, 1)) == direct
+            assert pace(c.session, c.barrier, c.output.name, .Lock(1), .Direct(4, 1)) == .Vsync && pace(c.session, c.barrier, "other", .Normal, .Direct(4, 1)) == .Vsync
+        }
+        let _ = c.session.tree.containers_map.update(c.view) { mut it => it.options.tearing = .Allow }?
+        c.session.tree.fullscreen_disable(mut c.session.arranger, .Container(c.view))?
+        c.barrier.commit_dirty(mut c.session.tree, 0, false)
+        assert pace(c.session, c.barrier, c.output.name, .Normal, .Direct(4, 1)) == .Vsync
+    }
+}

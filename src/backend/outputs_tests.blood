@@ -10,7 +10,7 @@ priv fn stage() -> Stage needs { bloodward.wl.Shim, std.os.Libc, std.sys.Host, b
     .{ r: move r, session: move session, desk: .{} }
 }
 /// Comes around until nothing is left to do, as the event loop does.
-priv fn Stage.settle(mut t: Stage) needs { bloodward.wl.Shim, std.sys.Stdio } {
+priv fn Stage.settle(mut t: Stage) needs { bloodward.wl.Shim, std.sys.Stdio, bloodward.backend.drm.Kms } {
     for _ in 0..9u64 {
         sync(mut t.desk, mut t.r.s, mut t.session, .None)
         if !serve(mut t.desk, mut t.r.s, mut t.session, .Headless) { return }
@@ -19,7 +19,7 @@ priv fn Stage.settle(mut t: Stage) needs { bloodward.wl.Shim, std.sys.Stdio } {
 }
 
 test "output clients change, test and switch off an output, and hear what came of it" {
-    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host, bloodward.wayland.xkb.Xkb } {
+    provide { bloodward.backend.drm.Fake, bloodward.wl.Shim, std.os.Libc, std.sys.Host, bloodward.wayland.xkb.Xkb } {
         let t = stage()?
         bloodward.protocols.output_management.advertise(mut t.r.s)
         let (manager, _) = bloodward.protocols.output_wire.wire_bind(mut t.r, "zwlr_output_manager_v1", 4)
@@ -70,8 +70,68 @@ test "output clients change, test and switch off an output, and hear what came o
     }
 }
 
+test "output clients switch adaptive sync where the hardware can, and hear if the driver would not" {
+    provide { bloodward.backend.drm.Fake, bloodward.wl.Shim, std.os.Libc, std.sys.Host, bloodward.wayland.xkb.Xkb } {
+        let t = stage()?
+        t.session.physical_outputs[0].adaptive_sync = .Some(.Disabled)
+        bloodward.protocols.output_management.advertise(mut t.r.s)
+        let (manager, _) = bloodward.protocols.output_wire.wire_bind(mut t.r, "zwlr_output_manager_v1", 4)
+        t.settle()
+        let head = t.r.hear().filter({ e => e.object == manager && e.op == 0 })[0].args[0]
+        // (what the client asks for, what the driver makes of it, what the client hears)
+        for (ask, got, op) in [(1u32, bloodward.protocols.output_management.AdaptiveSync.Disabled, 1u32), (1, .Enabled, 0), (0, .Disabled, 0)] {
+            let rule = bloodward.command.output_rule(t.session.settings, "A", "").adaptive_sync
+            let config = t.r.make(manager, 0, [t.r.s.output_management.serial])
+            let _ = t.r.ask(t.r.make(config, 0, [head]), 5, [ask])
+            let _ = t.r.ask(config, 2, [])
+            sync(mut t.desk, mut t.r.s, mut t.session, .None)
+            assert serve(mut t.desk, mut t.r.s, mut t.session, .Headless) && t.desk.job is .Some(_)
+            assert bloodward.command.output_rule(t.session.settings, "A", "").adaptive_sync == .Some(ask == 1)
+            t.session.physical_outputs[0].adaptive_sync = .Some(got)
+            t.settle()
+            let heard = t.r.hear()
+            assert heard.any({ e => e.object == config && e.op == op }) && t.r.s.output_management.heads[0].active is .Some(a) && a.adaptive_sync == got
+            assert heard.any({ e => e.object == head && e.op == 13 && e.args[0] == ask }) == (op == 0)
+            assert bloodward.command.output_rule(t.session.settings, "A", "").adaptive_sync == (if op == 0 { .Some(ask == 1) } else { rule })
+        }
+        let Stage { r, .. } = move t
+        bloodward.protocols.output_wire.close(move r)
+    }
+}
+
+test "output clients hear from a test what KMS makes of adaptive sync, and an apply does not light it in vain" {
+    provide { bloodward.backend.drm.Fake, bloodward.wl.Shim, std.os.Libc, std.sys.Host, bloodward.wayland.xkb.Xkb } {
+        let t = stage()?
+        t.session.physical_outputs[0].adaptive_sync = .Some(.Disabled)
+        bloodward.protocols.output_management.advertise(mut t.r.s)
+        let (manager, _) = bloodward.protocols.output_wire.wire_bind(mut t.r, "zwlr_output_manager_v1", 4)
+        t.settle()
+        let head = t.r.hear().filter({ e => e.object == manager && e.op == 0 })[0].args[0]
+        let (test_it, apply, rules) = (3u32, 2u32, t.session.settings.outputs.clone())
+        bloodward.backend.drm.FakeKms.refuse(0)
+        // (who has the seat, whether adaptive sync is asked for, the request, what the client hears, whether it begins)
+        let steps: Vec<(bloodward.backend.seat.SeatState, u32, u32, Option<u32>, bool)> = [
+            (.Active, 1, test_it, .Some(1), false), (.Active, 1, apply, .Some(1), false), (.Active, 0, test_it, .Some(0), false)
+            (.Inactive, 0, test_it, .Some(1), false), (.Inactive, 1, apply, .Some(1), false)
+        ]
+        for (seat, ask, op, want, begins) in steps {
+            let hw = bloodward.backend.drm.OutputBackend.Drm(bloodward.backend.drm.Drm.fake("A", seat))
+            let config = t.r.make(manager, 0, [t.r.s.output_management.serial])
+            let _ = t.r.ask(t.r.make(config, 0, [head]), 5, [ask])
+            let _ = t.r.ask(config, op, [])
+            assert serve(mut t.desk, mut t.r.s, mut t.session, hw) && t.desk.job.is_some() == begins
+            let heard = t.r.hear().filter({ e => e.object == config }).map({ e => e.op })
+            assert heard == (if want is .Some(x) { [x].to_vec() } else { [] }) && (begins || t.session.settings.outputs == rules)
+            let book = bloodward.backend.drm.FakeKms.asked()
+            assert book.commits.is_empty() == (seat == .Inactive) && book.commits.all({ c => c.1 & bloodward.ffi.DRM_MODE_ATOMIC_TEST_ONLY != 0 }) && book.blacks == 0
+        }
+        let Stage { r, .. } = move t
+        bloodward.protocols.output_wire.close(move r)
+    }
+}
+
 /// Switches the output off or on, as a command does, and lets everyone know.
-priv fn Stage.switch(mut t: Stage, on: bool, mode: (i32, i32)) -> Vec<bloodward.protocols.output_wire.Event> needs { bloodward.wl.Shim, std.os.Libc, std.sys.Stdio } {
+priv fn Stage.switch(mut t: Stage, on: bool, mode: (i32, i32)) -> Vec<bloodward.protocols.output_wire.Event> needs { bloodward.wl.Shim, std.os.Libc, std.sys.Stdio, bloodward.backend.drm.Kms } {
     t.session.settings.outputs.push(.{ selector: "A", enabled: .Some(on), mode: .Some((mode.0, mode.1, 60_000)) })
     assert t.session.apply_outputs().success
     t.settle()
@@ -81,7 +141,7 @@ priv fn Stage.switch(mut t: Stage, on: bool, mode: (i32, i32)) -> Vec<bloodward.
 }
 
 test "lock_output a lock surface and an xdg-output outlive a disable, and hear the size again" {
-    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host, bloodward.wayland.xkb.Xkb } {
+    provide { bloodward.backend.drm.Fake, bloodward.wl.Shim, std.os.Libc, std.sys.Host, bloodward.wayland.xkb.Xkb } {
         let t = stage()?
         errdefer bloodward.protocols.output_wire.close(move t.r)
         bloodward.protocols.xdg_output.advertise(mut t.r.s)
@@ -122,7 +182,7 @@ test "lock_output a lock surface and an xdg-output outlive a disable, and hear t
 }
 
 test "lock_output a lock surface made while the output is off is configured once that is on" {
-    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host, bloodward.wayland.xkb.Xkb } {
+    provide { bloodward.backend.drm.Fake, bloodward.wl.Shim, std.os.Libc, std.sys.Host, bloodward.wayland.xkb.Xkb } {
         let t = stage()?
         bloodward.protocols.session_lock.advertise(mut t.r.s)
         let (locks, _) = bloodward.protocols.output_wire.wire_bind(mut t.r, "ext_session_lock_manager_v1", 1)
@@ -137,7 +197,7 @@ test "lock_output a lock surface made while the output is off is configured once
 }
 
 test "output power cannot be switched on for an output that is off" {
-    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host, bloodward.wayland.xkb.Xkb } {
+    provide { bloodward.backend.drm.Fake, bloodward.wl.Shim, std.os.Libc, std.sys.Host, bloodward.wayland.xkb.Xkb } {
         let t = stage()?
         bloodward.protocols.output_power.advertise(mut t.r.s)
         let (powers, _) = bloodward.protocols.output_wire.wire_bind(mut t.r, "zwlr_output_power_manager_v1", 1)

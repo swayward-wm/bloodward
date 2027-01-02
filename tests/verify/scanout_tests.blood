@@ -1,0 +1,55 @@
+// Who holds a client's buffer that goes to the screen as it is. The steps are the backend's own, in any order.
+namespace bloodward.backend.drm
+
+priv fn count(list: Vec<u64>, raw: u64) -> u64 { list.filter({ x => x == raw }).len() }
+/// What the plane shows, and what it will show next.
+priv fn Scanout.buffers(o: Scanout) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if o.front is .Some(.Direct(b, _)) { out.push(b) }
+    if o.flip is .Pending(p) && p.frame is .Direct(b, _) { out.push(b) }
+    out
+}
+
+/// Plays `steps` steps. False once a buffer is held more or less often than it is used, or a framebuffer
+/// goes before its buffer. `hold` is the backend's, unless a mutant of it forgets one.
+priv fn play(mut t: std.Tape, steps: u64, hold: |mut bloodward.wayland.compositor.State, u64| -> ()) -> bool needs { Kms, bloodward.ffi.Gbm, bloodward.wl.Shim, std.os.Libc } {
+    let s = bloodward.wayland.State.new(false)
+    defer { provide { std.os.Libc } { s.close() } }
+    let (me, o, freed, imports) = (bloodward.wl.WlSurface { raw: 12 }, lit_screen(), Vec.new<u64>(), Map.new<u64, Option<u32>>())
+    bloodward.wayland.compositor.on_compositor(mut s, 1, .{ raw: 2 }, .CreateSurface { id: me })
+    for b in 1..4u64 { s.dmabuf.buffers.insert(b, .{ attributes: attributes() }) }
+    for n in 1..steps {
+        let on = if bloodward.wayland.compositor.shown(s.surfaces, me.raw) is .Some((b, _)) { b.raw } else { 0 }
+        match t.pick(6) {
+            0 | 1 => { // the next buffer, or none
+                let b = t.pick(4)
+                bloodward.wayland.compositor.on_surface(mut s, 1, me, .Attach { buffer: if b != 0 && bloodward.protocols.dmabuf.size(s.dmabuf, b) is .Some(_) { .Some(.{ raw: b }) } else { .None }, x: 0, y: 0 })
+                bloodward.wayland.compositor.on_surface(mut s, 1, me, .Commit)
+            },
+            2 => if on != 0 && o.flip is .Presented && direct_fb(mut imports, 3, bloodward.ffi.GbmDevice.fake(), PRIMARY, on, attributes()) is .Some(_) { hold(mut s.surfaces, on); o.flip = direct(on, n) },
+            3 => { let cookie = if o.flip is .Pending(p) { p.cookie } else { 0 }; let _ = o.land(cookie, mut freed) },
+            4 => o.clear(mut freed),
+            _ => { // the client destroys a buffer, or makes one anew
+                let b = 1 + t.pick(3)
+                if bloodward.protocols.dmabuf.exists(s.dmabuf, b) { bloodward.protocols.dmabuf.gone(mut s, bloodward.wl.WL_BUFFER, b) }
+                else if !imports.contains(b) { s.dmabuf.buffers.insert(b, .{ attributes: attributes() }) }
+            },
+        }
+        if t.pick(2) == 0 { let_go(mut freed, mut imports, mut s, 3) }
+        let (now, shown) = (if bloodward.wayland.compositor.shown(s.surfaces, me.raw) is .Some((b, _)) { b.raw } else { 0 }, o.buffers())
+        for b in 1..4u64 {
+            let used = count(shown, b) + count(freed, b) + if now == b { 1 } else { 0 }
+            if (s.surfaces.uses.lookup(b) ?? 0) != used || shown.contains(b) && !(imports.contains(b) && bloodward.protocols.dmabuf.exists(s.dmabuf, b)) { return false }
+        }
+    }
+    true
+}
+
+test "drm a client's buffer is held exactly as long as it is on screen" {
+    provide { Fake, bloodward.ffi.Gbm, bloodward.wl.Shim, std.os.Libc } {
+        verify.property(seed: 51, trials: 400) { mut t => play(mut t, 40, { mut c, b => bloodward.wayland.compositor.hold(mut c, b) }) }
+        // Without the hold, the same walk finds a buffer on screen that its client has back.
+        let walk = std.Tape.replaying([]) // past its end a tape is random, from a fixed seed
+        assert !play(mut walk, 200, { mut _, _ => () })
+    }
+}

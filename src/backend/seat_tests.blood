@@ -1,0 +1,5 @@
+namespace bloodward.backend.seat
+
+/// A seat that is this session's, or another's, and a device of it.
+fn Seat.fake(state: SeatState) -> Seat { .{ handle: bloodward.ffi.SeatHandle.fake(), state } }
+fn Device.fake() -> Device { .{ id: 1, fd: 3 } }

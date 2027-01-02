@@ -56,6 +56,8 @@ pub fn size(s: State, raw: u64) -> Option<(i32, i32)> {
     let .Some(b) = s.buffers.get_view(raw) else { return .None }
     if b.lifetime == .Live { .Some((b.attributes.width, b.attributes.height)) } else { .None }
 }
+/// Until nobody uses a buffer any more, even if its client destroyed it.
+pub fn exists(s: State, raw: u64) -> bool { s.buffers.contains(raw) }
 pub fn attributes(s: State, raw: u64) -> Option<bloodward.render.DmaAttributes> {
     let .Some(b) = s.buffers.get_view(raw) else { return .None }
     .Some(bloodward.render.DmaAttributes { width: b.attributes.width, height: b.attributes.height, fourcc: b.attributes.fourcc, modifier: b.attributes.modifier, planes: b.attributes.planes.clone() })

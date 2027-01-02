@@ -1,6 +1,6 @@
 namespace bloodward.backend.drm
 
-priv fn lit_screen() -> Scanout { .{ route: .{ connector: 0, crtc: 0, primary: 0, cursor: .None, mode: 0 }, connector: 70, crtc: 1, black: .{ fb: 0, handle: 0 }, flip: .Presented } }
+priv fn lit_screen() -> Scanout { .{ route: .{ connector: 0, crtc: 0, primary: 0, cursor: .None, mode: 0 }, connector: 70, crtc: 1, black: .{ fb: 0, handle: 0 }, flip: .Presented, primary: .{ object: 50, prop: 9, value: 0 } } }
 
 test "drm a gamma table that waits for a flip still has an owner to tell when it is refused" {
     provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
@@ -46,7 +46,7 @@ test "drm a flip that a seat or topology change overtook discards its feedback a
             let frame = [bloodward.protocols.presentation_time.Sample { surface: raw, revision: 5 }]
             bloodward.protocols.presentation_time.committed(mut r.s.presentation_time, raw, .Visible(5))
             bloodward.protocols.presentation_time.sampled(mut r.s.presentation_time, 1, frame)
-            finish(mut r.s, 1, .Lock(3), frame, standing, .{ timestamp: .{ seconds: 1, nanoseconds: 2 }, refresh_ns: 3, sequence: 4, flags: FLIP_KIND })
+            finish(mut r.s, 1, .Lock(3), frame, standing, .{ timestamp: .{ seconds: 1, nanoseconds: 2 }, refresh_ns: 3, sequence: 4, flags: 7 })
             assert r.hear().any({ e => e.object == feedback && e.op == op }) && r.s.presentation_time.feedback.is_empty()
             assert r.s.lock_gate.is_covered(1) == (standing == .Current)
         }

@@ -75,7 +75,7 @@ priv fn head(o: bloodward.wayland.output.Output, box: Option<bloodward.tree.Rect
     .{
         number: o.number, name: o.name.clone(), description: o.description.clone(), physical_mm: o.physical_mm, make: o.make.clone(), model: o.model.clone(), modes: move modes
         serial_number: o.serial.clone()
-        active: if box is .Some(r) { .Some(.{ mode: now, position: (r.x, r.y), transform: o.transform, scale: (scale * 256.0).round().to_i32_sat(), adaptive_sync: .Disabled }) } else { .None }
+        active: if box is .Some(r) { .Some(.{ mode: now, position: (r.x, r.y), transform: o.transform, scale: (scale * 256.0).round().to_i32_sat(), adaptive_sync: o.adaptive_sync ?? .Disabled }) } else { .None }
     }
 }
 
@@ -117,13 +117,14 @@ priv fn fit(mut s: bloodward.wayland.State, session: bloodward.command.Session, 
 /// Serves `wlr-output-management` and `wlr-output-power-management`: starts what clients asked for, and
 /// answers once the hardware did. Call after `sync` ran for the newest state. True if the event loop
 /// should come around again before it waits.
-pub fn serve(mut d: State, mut s: bloodward.wayland.State, mut session: bloodward.command.Session, backend: bloodward.backend.drm.OutputBackend) -> bool needs { bloodward.wl.Shim } {
+pub fn serve(mut d: State, mut s: bloodward.wayland.State, mut session: bloodward.command.Session, backend: bloodward.backend.drm.OutputBackend) -> bool needs { bloodward.wl.Shim, bloodward.backend.drm.Kms } {
     Vec.drain_with(bloodward.protocols.output_management.take_transactions(mut s.output_management)) { move t => d.queue.push(.Layout(move t)) }
     for c in bloodward.protocols.output_power.take_changes(mut s.output_power) { d.queue.push(.Power(c)) }
     let verdict: Option<bool> = match backend { .Drm(hw) => hw.verdict(session.settings), .Headless => .Some(true) }
     if d.job is .Some(_) {
-        let .Some(took) = verdict else { return false }
+        let .Some(routed) = verdict else { return false }
         let .Some(Job { ask, before }) = move std.mem.replace(mut d.job, .None) else { return false }
+        let took = routed && in_sync(session, ask)
         if !took { session.restore_outputs(before) }
         // A command may have switched the output off in the meantime.
         answer(mut s, ask, took && !(ask is .Power(c) && !can_power(session, c)))
@@ -132,10 +133,10 @@ pub fn serve(mut d: State, mut s: bloodward.wayland.State, mut session: bloodwar
     }
     let .Some(ask) = d.queue.try_remove(0) else { return false }
     let plan = try { rules(ask, s, session, backend is .Drm(_))? }
-    if ask is .Layout(t) && (plan is .Err(_) || t.operation == .Test) {
-        // Each head may be fine alone, and yet there may be too few CRTCs for all of them.
-        answer(mut s, ask, plan is .Ok(r) && match backend { .Drm(hw) => hw.can_route(session.settings_with(r)), .Headless => true })
-        return true
+    if ask is .Layout(t) {
+        // Each head may be fine alone, and yet the hardware may not take all of them. Refuse when KMS cannot confirm.
+        let fits: Option<bool> = match (plan, backend) { (.Err(_), _) => .Some(false), (.Ok(r), .Drm(hw)) => hw.takes(session.settings_with(r), synced(t)), (_, .Headless) => .Some(true) }
+        if t.operation == .Test || fits != .Some(true) { answer(mut s, ask, fits == .Some(true)); return true }
     }
     let begun = try { session.configure_outputs(plan?)? }
     match move begun { .Ok(before) => d.job = .Some(Job { ask: move ask, before }), .Err(_) => answer(mut s, ask, false) }
@@ -146,6 +147,15 @@ priv fn answer(mut s: bloodward.wayland.State, ask: Ask, took: bool) needs { blo
         .Layout(t) => bloodward.protocols.output_management.complete(mut s.output_management, t, if took { .Succeeded } else { .Failed }),
         .Power(c) => bloodward.protocols.output_power.complete(mut s.output_power, c, if took { .Applied } else { .Failed }),
     }
+}
+
+/// The outputs that are to have adaptive sync.
+priv fn synced(t: bloodward.protocols.output_management.Transaction) -> Vec<u64> { t.heads.keys_view().to_vec().filter({ n => t.heads.lookup(n) is .Some(.Enable(e)) && e.adaptive_sync == .Some(.Enabled) }) }
+/// A driver may take a mode only without adaptive sync, and then the output is lit, but not as asked.
+priv fn in_sync(session: bloodward.command.Session, ask: Ask) -> bool {
+    let .Layout(t) = ask else { return true }
+    let asked = synced(t)
+    session.physical_outputs.all({ o => !asked.contains(o.number) || o.adaptive_sync == .Some(.Enabled) || bloodward.command.output_rule(session.settings, o.name, o.identifier).power == .Some(false) })
 }
 
 /// Power alone does not light an output that is switched off.
@@ -167,11 +177,12 @@ priv fn rules(ask: Ask, s: bloodward.wayland.State, session: bloodward.command.S
                 let .Enable(e) = want else { out.push(.{ selector: o.name.clone(), enabled: .Some(false) }); continue }
                 let timing: Option<bloodward.protocols.output_management.Timing> = if e.mode is .Some(.Advertised(m) | .Custom(m)) { .Some(m) } else { .None }
                 if timing is .Some(m) && hardware && !o.modes.any({ x => (x.width, x.height, x.refresh_mhz) == (m.width, m.height, m.refresh_mhz) }) { fail std.Malformed { at: n } }
-                // Neither the renderer nor KMS turns the picture yet, and nothing varies the refresh rate.
-                if e.adaptive_sync == .Some(.Enabled) || hardware && (e.transform ?? 0) != 0 { fail std.Malformed { at: n } }
+                // Neither the renderer nor KMS turns the picture yet.
+                if e.adaptive_sync == .Some(.Enabled) && o.adaptive_sync is .None || hardware && (e.transform ?? 0) != 0 { fail std.Malformed { at: n } }
                 out.push(.{
                     selector: o.name.clone(), enabled: .Some(true), position: e.position, scale: e.scale.map({ move f => (f.to_f64() / 256.0 * 120.0).round() / 120.0 })
                     mode: timing.map({ move m => (m.width, m.height, m.refresh_mhz) }), transform: if e.transform is .Some(t) { .Some(bloodward.command.TRANSFORMS[t.to_u64()]) } else { .None }
+                    adaptive_sync: e.adaptive_sync.map({ move a => a == .Enabled })
                 })
             }
         },

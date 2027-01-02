@@ -1,0 +1,10 @@
+namespace bloodward.ffi
+
+// Handles of nothing, for code that only hands them on.
+fn GbmDevice.fake() -> GbmDevice { .{ raw: 1 } }
+fn GbmBo.fake() -> GbmBo { .{ raw: 1 } }
+fn SeatHandle.fake() -> SeatHandle { .{ raw: 1 } }
+fn UdevMonitor.fake() -> UdevMonitor { .{ raw: 1 } }
+fn EglDisplay.fake() -> EglDisplay { .{ raw: 1 } }
+fn EglConfig.fake() -> EglConfig { .{ raw: 1 } }
+fn EglContext.fake() -> EglContext { .{ raw: 1 } }

@@ -130,7 +130,7 @@ priv fn commit(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlS
     delta.viewport = viewport
     if delta.buffer is .Some(.Some(b)) {
         if known_buffer(s, b.raw) is .None { delta.buffer = .Some(.None) } // destroyed since `attach`
-        else { s.surfaces.uses.insert(b.raw, (s.surfaces.uses.get_cloned(b.raw) ?? 0) + 1) }
+        else { hold(mut s.surfaces, b.raw) }
     }
     delta.children = bloodward.wayland.subcompositor.order_of(s.subsurfaces, me.raw)
     if bloodward.wayland.subcompositor.holder(s.subsurfaces, me.raw) is .Some(by) {
@@ -312,15 +312,19 @@ pub fn take_damage(mut s: State, raw: u64) -> Vec<bloodward.tree.Rect> {
 }
 
 pub fn holds(s: State, buffer: u64) -> bool { s.uses.contains(buffer) }
+/// The screen uses a client's buffer as well, until `let_go`.
+pub fn hold(mut s: State, buffer: u64) { s.uses.insert(buffer, (s.uses.lookup(buffer) ?? 0) + 1) }
 
 priv fn release_use(mut s: bloodward.wayland.State, buffer: Option<bloodward.wayland.shm.Buffer>) needs { bloodward.wl.Shim, std.os.Libc } {
-    let .Some(b) = buffer else { return }
-    let .Some(count) = s.surfaces.uses.remove(b.raw) else { return }
-    if count > 1 { s.surfaces.uses.insert(b.raw, count - 1); return }
-    bloodward.wl.WlBuffer { raw: b.raw }.send_release()
-    s.shm.reap_buffer(b.raw)
-    bloodward.protocols.dmabuf.reap(mut s.dmabuf, b.raw)
-    bloodward.protocols.single_pixel.reap(mut s.single_pixel, b.raw)
+    if buffer is .Some(b) { let_go(mut s, b.raw) }
+}
+pub fn let_go(mut s: bloodward.wayland.State, raw: u64) needs { bloodward.wl.Shim, std.os.Libc } {
+    let .Some(count) = s.surfaces.uses.remove(raw) else { return }
+    if count > 1 { s.surfaces.uses.insert(raw, count - 1); return }
+    bloodward.wl.WlBuffer { raw }.send_release()
+    s.shm.reap_buffer(raw)
+    bloodward.protocols.dmabuf.reap(mut s.dmabuf, raw)
+    bloodward.protocols.single_pixel.reap(mut s.single_pixel, raw)
 }
 
 fn copy_region(s: State, reg: Option<bloodward.wl.WlRegion>) -> Option<Vec<RegionOp>> {
@@ -371,6 +375,17 @@ fn covers(ops: Vec<RegionOp>, x: f64, y: f64) -> bool {
         if x >= a.x.to_f64() && y >= a.y.to_f64() && x < a.x.to_f64() + a.width.to_f64() && y < a.y.to_f64() + a.height.to_f64() { inside = op.combine }
     }
     inside == .Add
+}
+
+/// Whether a surface says that nothing shows through it. One rectangle has to cover it all.
+pub fn is_opaque(s: bloodward.wayland.State, raw: u64) -> bool {
+    let (.Some(o), .Some((width, height))) = (s.surfaces.objects.get_view(raw), buffer_size(s, raw)) else { return false }
+    let (area, state) = (bloodward.tree.Rect { width, height }, Combine.Subtract)
+    for op in o.opaque {
+        let shared = bloodward.render.intersect(op.area, area)
+        if shared is .Some(r) && (op.combine == .Subtract || r == area) { state = op.combine }
+    }
+    state == .Add
 }
 
 /// Tells a surface which outputs show it, and the scale and transform that suit them. A surface

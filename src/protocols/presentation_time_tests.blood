@@ -45,3 +45,23 @@ test "presentation reports only the sampled surface commit and discards supersed
         }
     }
 }
+
+test "presentation tells an old client of no refresh rate while that varies" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = bloodward.protocols.output_wire.open()?
+        defer bloodward.protocols.output_wire.close(move r)
+        advertise(mut r.s)
+        r.globals.push((r.hear()[0].args[0], "wp_presentation"))
+        enable(mut r.s.presentation_time)
+        let surface = r.make(r.bind("wl_compositor", 6), 0)
+        let raw = r.surface().raw
+        for (version, cadence, refresh) in [(1u32, Cadence.Variable, 0u32), (1, .Fixed, 4), (2, .Variable, 4)] {
+            let (manager, feedback, frame) = (r.bind("wp_presentation", version), r.fresh(), [Sample { surface: raw, revision: 5 }])
+            let _ = r.ask(manager, 1, [surface, feedback])
+            committed(mut r.s.presentation_time, raw, .Visible(5))
+            sampled(mut r.s.presentation_time, 1, frame)
+            presented(mut r.s.presentation_time, 1, frame, .{ timestamp: .{ seconds: 1, nanoseconds: 3 }, refresh_ns: 4, cadence, sequence: 6, flags: 7 })
+            assert r.hear().any({ e => e.object == feedback && e.op == 1 && e.args[3] == refresh })
+        }
+    }
+}

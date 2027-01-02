@@ -71,7 +71,7 @@ fn from_output(o: bloodward.wayland.output.Output) -> Head {
     let mode = Timing { width: o.width, height: o.height, refresh_mhz: o.refresh_mhz }
     .{ number: o.number, name: o.name.clone(), description: o.description.clone(), make: o.make.clone(), model: o.model.clone(),
        physical_mm: o.physical_mm, serial_number: .None, modes: [Mode { timing: mode, preference: .Preferred }].to_vec(),
-       active: .Some(.{ mode, position: (0, 0), transform: o.transform, scale: std.num.min(o.scale, std.i32.MAX / 256) * 256, adaptive_sync: .Disabled }) }
+       active: .Some(.{ mode, position: (0, 0), transform: o.transform, scale: std.num.min(o.scale, std.i32.MAX / 256) * 256, adaptive_sync: o.adaptive_sync ?? .Disabled }) }
 }
 fn observe(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
     if s.output_management.driver is .Observer { publish(mut s.output_management, s.outputs.list.map { o => from_output(o) }) }

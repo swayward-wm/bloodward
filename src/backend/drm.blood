@@ -21,7 +21,7 @@ pub enum OutputBackend { Headless, Drm(Drm) }
 /// Separate request and completion IDs: a late event after a VT switch must not
 /// complete a new submission on the same CRTC.
 enum Flip { Presented, Modeset(u64), Pending(Submission) }
-struct Submission { cookie: u64, frame: bloodward.render.Front, tag: bloodward.render.FrameTag, samples: Vec<bloodward.protocols.presentation_time.Sample> }
+struct Submission { cookie: u64, frame: bloodward.render.Front, tag: bloodward.render.FrameTag, samples: Vec<bloodward.protocols.presentation_time.Sample>, pace: bloodward.render.Pace = .Vsync }
 @derive(Copy, Eq)
 priv enum Probe { Current, Hotplug, Resume }
 @derive(Copy, Eq)
@@ -107,7 +107,7 @@ priv fn augment(i: u64, masks: [u32], mut owners: Vec<Option<u64>>, mut seen: u3
 
 @derive(Copy, Eq)
 priv enum Prop {
-    Crtc, Active, Mode, Fb, Type, Edid, SrcX, SrcY, SrcW, SrcH, X, Y, W, H,
+    Crtc, Active, Mode, Fb, Type, Edid, SrcX, SrcY, SrcW, SrcH, X, Y, W, H, VrrCapable, Vrr,
 }
 
 priv fn property_name(name: [u8]) -> Option<Prop> {
@@ -117,6 +117,7 @@ priv fn property_name(name: [u8]) -> Option<Prop> {
         "FB_ID" => .Some(.Fb), "type" => .Some(.Type), "EDID" => .Some(.Edid),
         "SRC_X" => .Some(.SrcX), "SRC_Y" => .Some(.SrcY), "SRC_W" => .Some(.SrcW), "SRC_H" => .Some(.SrcH),
         "CRTC_X" => .Some(.X), "CRTC_Y" => .Some(.Y), "CRTC_W" => .Some(.W), "CRTC_H" => .Some(.H),
+        "vrr_capable" => .Some(.VrrCapable), "VRR_ENABLED" => .Some(.Vrr),
         _ => .None,
     }
 }
@@ -139,6 +140,7 @@ priv fn read_objects(fd: i32, id: u32, kind: u32) -> Option<KmsObject> needs { b
     .Some(.{ id, props: mapped })
 }
 
+priv fn KmsObject.has(o: KmsObject, key: Prop) -> bool { o.props.any({ p => p.key == key }) }
 priv fn KmsObject.value(o: KmsObject, key: Prop) -> u64 {
     for p in o.props { if p.key == key { return p.value } }
     0
@@ -290,8 +292,41 @@ pub extern service DumbBuffer {
     fn destroy(fd: i32, handle: u32) -> i32 = "drmModeDestroyDumbBuffer"
 }
 
+/// What the backend changes through KMS, so that a test can stand in for the hardware.
+pub service Kms {
+    fn supports(fd: i32, cap: u64) -> bool
+    /// Answers 0, or an errno below it.
+    fn commit(fd: i32, edits: [Write], flags: u32, cookie: u64) -> i32
+    fn mode_blob(fd: i32, m: bloodward.ffi.DrmMode) -> u32 fails { DrmError }
+    fn drop_blob(fd: i32, blob: u32)
+    fn black(fd: i32, m: bloodward.ffi.DrmMode) -> Black fails { DrmError }
+    fn drop_black(fd: i32, b: Black)
+    /// A framebuffer of a client's buffer, if the kernel takes it.
+    fn import(fd: i32, gbm: bloodward.ffi.GbmDevice, a: bloodward.render.DmaAttributes) -> Option<u32>
+    fn drop_fb(fd: i32, fb: u32)
+}
+pub layer Kms.Live: Kms needs { bloodward.ffi.Libdrm, bloodward.ffi.Gbm, DumbBuffer } {
+    fn supports(fd: i32, cap: u64) -> bool { let value = 0u64; bloodward.ffi.Libdrm.get_cap(fd, cap, mut value) == 0 && value == 1 }
+    fn commit(fd: i32, edits: [Write], flags: u32, cookie: u64) -> i32 {
+        let req = bloodward.ffi.Libdrm.atomic_alloc() ?? return -1
+        defer bloodward.ffi.Libdrm.atomic_free(req)
+        for e in edits { if bloodward.ffi.Libdrm.atomic_add(req, e.object, e.prop, e.value) < 0 { return -1 } }
+        bloodward.ffi.Libdrm.atomic_commit(fd, req, flags, cookie)
+    }
+    fn mode_blob(fd: i32, m: bloodward.ffi.DrmMode) -> u32 fails { DrmError } {
+        let blob = 0u32
+        if bloodward.ffi.Libdrm.mode_blob(fd, m, std.ffi.CSize.from_u64(std.mem.size_of<bloodward.ffi.DrmMode>()), mut blob) != 0 { fail DrmError.Atomic }
+        blob
+    }
+    fn drop_blob(fd: i32, blob: u32) { let _ = bloodward.ffi.Libdrm.destroy_blob(fd, blob) }
+    fn black(fd: i32, m: bloodward.ffi.DrmMode) -> Black fails { DrmError } { black_buffer(fd, m)? }
+    fn drop_black(fd: i32, b: Black) { let _ = bloodward.ffi.Libdrm.rm_fb(fd, b.fb); let _ = DumbBuffer.destroy(fd, b.handle) }
+    fn import(fd: i32, gbm: bloodward.ffi.GbmDevice, a: bloodward.render.DmaAttributes) -> Option<u32> { (try bloodward.render.import_client(gbm, fd, a)).ok() }
+    fn drop_fb(fd: i32, fb: u32) { let _ = bloodward.ffi.Libdrm.rm_fb(fd, fb) }
+}
+
 @derive(Copy)
-priv struct Black { fb: u32, handle: u32 }
+struct Black { fb: u32, handle: u32 }
 
 /// GEM dumb buffers are zero initialized before allocation is returned. Until
 /// p3-render supplies scanout frames, no previous VT/client content is reused.
@@ -304,13 +339,9 @@ priv fn black_buffer(fd: i32, m: bloodward.ffi.DrmMode) -> Black needs { DumbBuf
     .{ fb, handle }
 }
 
-priv fn release_black(fd: i32, b: Black) needs { DumbBuffer, bloodward.ffi.Libdrm } {
-    let _ = bloodward.ffi.Libdrm.rm_fb(fd, b.fb)
-    let _ = DumbBuffer.destroy(fd, b.handle)
-}
-
+/// Whether the refresh rate follows the frames, or `.None` where the hardware cannot do that.
 @derive(Copy, Eq)
-priv struct Choice { mode: Option<u64>, enabled: bool, scale: i32 }
+priv struct Choice { mode: Option<u64>, enabled: bool, scale: i32, sync: Option<bloodward.protocols.output_management.AdaptiveSync> = .None }
 
 priv fn Choice.scan_mode(c: Choice) -> Option<u64> { if c.enabled { c.mode } else { .None } }
 
@@ -318,13 +349,14 @@ priv fn choices(t: Topology, config: bloodward.command.SessionConfig) -> Vec<Cho
     let selected: Vec<Choice> = []
     for c in t.connectors {
         let r = bloodward.command.output_rule(config, c.name, c.display.identifier())
-        selected.push(.{ mode: mode_index(c.modes.view_of(), r.mode), enabled: (r.enabled ?? true) && (r.power ?? true), scale: r.advertised_scale(1) })
+        selected.push(.{ mode: mode_index(c.modes.view_of(), r.mode), enabled: (r.enabled ?? true) && (r.power ?? true), scale: r.advertised_scale(1)
+            sync: if c.obj.value(.VrrCapable) == 0 { .None } else if r.adaptive_sync ?? false { .Some(.Enabled) } else { .Some(.Disabled) } })
     }
     selected
 }
 
 @derive(Copy)
-priv struct Route { connector: u64, crtc: u64, primary: u64, cursor: Option<u64>, mode: u64 }
+priv struct Route { connector: u64, crtc: u64, primary: u64, cursor: Option<u64>, mode: u64, sync: Option<bloodward.protocols.output_management.AdaptiveSync> = .None }
 
 @derive(Copy)
 priv enum Capacity { Free, Used }
@@ -416,7 +448,7 @@ priv fn route_outputs(t: Topology, selected: [Choice]) -> Vec<Route> {
     let routes: Vec<Route> = []
     for (i, c, p) in main {
         let .Some(mode) = selected[i].scan_mode() else { continue }
-        routes.push(.{ connector: i, crtc: c, primary: p, cursor: cursors.find_index({ a => a == .Some(c) }), mode })
+        routes.push(.{ connector: i, crtc: c, primary: p, cursor: cursors.find_index({ a => a == .Some(c) }), mode, sync: if t.crtcs[c].has(.Vrr) { selected[i].sync } else { .None } })
     }
     routes
 }
@@ -427,20 +459,28 @@ priv fn can_route(t: Topology, config: bloodward.command.SessionConfig) -> bool 
     route_outputs(t, wanted.view_of()).len() == wanted.filter({ c => c.scan_mode().is_some() }).len()
 }
 
-@derive(Copy)
-priv struct Write { object: u32, prop: u32, value: u64 }
+@derive(Copy, Eq)
+struct Write { object: u32, prop: u32, value: u64 }
+priv fn KmsObject.write(o: KmsObject, key: Prop, value: u64) -> Write fails { DrmError } {
+    let .Some(p) = o.props.find({ p => p.key == key }) else { fail DrmError.Atomic }
+    .{ object: o.id, prop: p.id, value }
+}
 priv fn set(mut edits: Vec<Write>, obj: KmsObject, key: Prop, value: u64) fails { DrmError } {
-    let .Some(i) = obj.props.find_index({ p => p.key == key }) else { fail DrmError.Atomic }
-    let prop = obj.props[i].id
-    let write = Write { object: obj.id, prop, value }
-    match edits.find_index({ e => e.object == obj.id && e.prop == prop }) {
+    let write = obj.write(key, value)?
+    match edits.find_index({ e => e.object == write.object && e.prop == write.prop }) {
         .Some(i) => edits[i] = write, .None => edits.push(write),
     }
 }
 
 /// Reset KMS routes taken over from fbcon/another VT as part of the same transaction.
 /// Reset all overlays and cursor planes as well; a leftover plane can expose old content.
-priv fn detach_old(mut edits: Vec<Write>, t: Topology) fails { DrmError } {
+/// The topology does not know of `current`, which was lit since it was read.
+priv fn detach_old(mut edits: Vec<Write>, t: Topology, current: [Scanout]) fails { DrmError } {
+    for o in current {
+        set(mut edits, t.connectors[o.route.connector].obj, .Crtc, 0)?
+        for key in [Prop.Active, .Mode] { set(mut edits, t.crtcs[o.route.crtc], key, 0)? }
+        for key in [Prop.Crtc, .Fb] { set(mut edits, t.planes[o.route.primary].obj, key, 0)? }
+    }
     for c in t.connectors { if c.obj.value(.Crtc) != 0 { set(mut edits, c.obj, .Crtc, 0)? } }
     for c in t.crtcs {
         if c.value(.Mode) == 0 && c.value(.Active) == 0 { continue }
@@ -462,6 +502,7 @@ priv fn program(mut edits: Vec<Write>, t: Topology, r: Route, mode_blob: u32, fb
     set(mut edits, t.connectors[r.connector].obj, .Crtc, c.id.to_u64())?
     set(mut edits, c, .Active, 1)?
     set(mut edits, c, .Mode, mode_blob.to_u64())?
+    if c.has(.Vrr) { set(mut edits, c, .Vrr, if r.sync == .Some(.Enabled) { 1 } else { 0 })? }
     set(mut edits, p, .Fb, fb.to_u64())?
     set(mut edits, p, .Crtc, c.id.to_u64())?
     for key in [Prop.SrcX, .SrcY, .X, .Y] { set(mut edits, p, key, 0)? }
@@ -473,6 +514,8 @@ priv fn program(mut edits: Vec<Write>, t: Topology, r: Route, mode_blob: u32, fb
 
 struct Scanout {
     route: Route, connector: u32, crtc: u32, black: Black, flip: Flip,
+    /// What puts another framebuffer on the primary plane.
+    primary: Write
     target: Option<bloodward.render.Target> = .None,
     front: Option<bloodward.render.Front> = .None,
     retry_at: Option<u64> = .None,
@@ -494,50 +537,127 @@ fn Scanout.load_gamma(mut o: Scanout, ramp: Option<bloodward.protocols.gamma_con
     o.gamma == .Set
 }
 
-priv fn Scanout.close(move o: Scanout, renderer: bloodward.render.Renderer, fd: i32) needs { DumbBuffer, bloodward.ffi.Egl, bloodward.ffi.Gbm, bloodward.ffi.Libdrm } {
-    if move o.target is .Some(t) {
-        if move o.flip is .Pending(p) { t.release(move p.frame) }
-        if move o.front is .Some(f) { t.release(move f) }
-        t.close(renderer, fd)
-    }
-    release_black(fd, o.black)
+/// The screen no longer shows a frame. A client's buffer joins `freed`.
+fn Scanout.retire(o: Scanout, move f: bloodward.render.Front, mut freed: Vec<u64>) needs { bloodward.ffi.Gbm } {
+    if f is .Direct(buffer, _) { freed.push(buffer) } else if o.target is .Some(t) { t.release(move f) }
+}
+/// The screen shows the frame of a flip, and no longer the one from before it.
+fn Scanout.land(mut o: Scanout, cookie: u64, mut freed: Vec<u64>) -> Option<Landed> needs { bloodward.ffi.Gbm } {
+    if !matches_cookie(o.flip, cookie) { return .None }
+    let .Pending(p) = move std.mem.replace(mut o.flip, .Presented) else { return .None }
+    let landed = Landed { tag: p.tag, samples: p.samples.clone(), flags: flip_kind(p.frame, p.pace) }
+    if move std.mem.replace(mut o.front, .Some(move p.frame)) is .Some(old) { o.retire(move old, mut freed) }
+    .Some(move landed)
+}
+struct Landed { tag: bloodward.render.FrameTag, samples: Vec<bloodward.protocols.presentation_time.Sample>, flags: u32 }
+/// Something else drives the CRTC now, so nothing of this is on screen or will be.
+fn Scanout.clear(mut o: Scanout, mut freed: Vec<u64>) needs { bloodward.ffi.Gbm } {
+    if move std.mem.replace(mut o.flip, .Presented) is .Pending(p) { o.retire(move p.frame, mut freed) }
+    if move std.mem.replace(mut o.front, .None) is .Some(f) { o.retire(move f, mut freed) }
+}
+priv fn Scanout.close(move o: Scanout, renderer: bloodward.render.Renderer, fd: i32, mut freed: Vec<u64>) needs { Kms, bloodward.ffi.Egl, bloodward.ffi.Gbm, bloodward.ffi.Libdrm } {
+    o.clear(mut freed)
+    if move o.target is .Some(t) { t.close(renderer, fd) }
+    Kms.drop_black(fd, o.black)
 }
 
-priv fn modeset(fd: i32, t: Topology, routes: [Route], cookie: u64) -> Vec<Scanout> needs { DumbBuffer, bloodward.ffi.Libdrm } fails { DrmError } {
-    let edits: Vec<Write> = []
-    detach_old(mut edits, t)?
-    let out: Vec<Scanout> = []
-    errdefer { for i in 0..out.len() { release_black(fd, out[i].black) } }
-    let blobs: Vec<u32> = []
-    defer { for i in 0..blobs.len() { let _ = bloodward.ffi.Libdrm.destroy_blob(fd, blobs[i]) } }
-    // Wait synchronously for any CRTC disable. Async commits below account
-    // for a completion only on CRTCs in routes.
-    let flags = bloodward.ffi.DRM_MODE_ATOMIC_ALLOW_MODESET
-    let nonblock = cookie != 0 && !routes.is_empty() && all_active_routed(t, routes)
+/// A modeset, and what it needs. Whoever makes one drops the blobs, and the scanouts if nothing comes of it.
+struct Draft { edits: Vec<Write> = [], out: Vec<Scanout> = [], blobs: Vec<u32> = [] }
+
+priv fn Draft.fill(mut d: Draft, fd: i32, t: Topology, current: [Scanout], routes: [Route]) needs { Kms } fails { DrmError } {
+    detach_old(mut d.edits, t, current)?
     for r in routes {
-        let blob = 0u32
         let mode = t.connectors[r.connector].modes[r.mode]
-        if bloodward.ffi.Libdrm.mode_blob(fd, mode, std.ffi.CSize.from_u64(std.mem.size_of<bloodward.ffi.DrmMode>()), mut blob) != 0 { fail DrmError.Atomic }
-        blobs.push(blob)
-        let black = black_buffer(fd, mode)?
-        out.push(.{ route: r, connector: t.connectors[r.connector].obj.id, crtc: t.crtcs[r.crtc].id, black, flip: .Presented })
-        program(mut edits, t, r, blob, black.fb)?
+        let blob = Kms.mode_blob(fd, mode)?
+        d.blobs.push(blob)
+        let primary = t.planes[r.primary].obj.write(.Fb, 0)?
+        let black = Kms.black(fd, mode)?
+        d.out.push(.{ route: r, connector: t.connectors[r.connector].obj.id, crtc: t.crtcs[r.crtc].id, black, flip: .Presented, primary })
+        program(mut d.edits, t, r, blob, black.fb)?
     }
-    if edits.is_empty() { return out }
-    let req = bloodward.ffi.Libdrm.atomic_alloc() ?? fail DrmError.Atomic
-    defer bloodward.ffi.Libdrm.atomic_free(req)
-    for e in edits { if bloodward.ffi.Libdrm.atomic_add(req, e.object, e.prop, e.value) < 0 { fail DrmError.Atomic } }
-    let tested = bloodward.ffi.Libdrm.atomic_commit(fd, req, flags | bloodward.ffi.DRM_MODE_ATOMIC_TEST_ONLY, 0)
+}
+priv fn Draft.drop(d: Draft, fd: i32) needs { Kms } {
+    for i in 0..d.blobs.len() { Kms.drop_blob(fd, d.blobs[i]) }
+    for i in 0..d.out.len() { Kms.drop_black(fd, d.out[i].black) }
+}
+priv fn Draft.synced(d: Draft) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..d.out.len() { if d.out[i].route.sync == .Some(.Enabled) { out.push(i) } }
+    out
+}
+priv fn Draft.sync(mut d: Draft, t: Topology, i: u64, to: bloodward.protocols.output_management.AdaptiveSync) fails { DrmError } {
+    d.out[i].route.sync = .Some(to)
+    set(mut d.edits, t.crtcs[d.out[i].route.crtc], .Vrr, if to == .Enabled { 1 } else { 0 })?
+}
+/// Asks KMS about it, which changes nothing on screen. If that refuses, only the outputs that it refuses
+/// adaptive sync for go without, the first ones first. Answers as `Kms.commit`.
+/// ref: sway/config/output.c:search_adaptive_sync
+priv fn Draft.agree(mut d: Draft, fd: i32, t: Topology) -> i32 needs { Kms } fails { DrmError } {
+    let flags = bloodward.ffi.DRM_MODE_ATOMIC_ALLOW_MODESET | bloodward.ffi.DRM_MODE_ATOMIC_TEST_ONLY
+    let (status, wanted, refused) = (Kms.commit(fd, d.edits, flags, 0), d.synced(), 0u64)
+    if status == 0 || wanted.is_empty() { return status }
+    for i in wanted { d.sync(t, i, .Disabled)? }
+    status = Kms.commit(fd, d.edits, flags, 0)
+    if status != 0 { return status } // for another reason
+    for n in 0..wanted.len() {
+        if n + 1 == wanted.len() && refused == 0 { break } // that is what it refused at first
+        d.sync(t, wanted[n], .Enabled)?
+        if Kms.commit(fd, d.edits, flags, 0) != 0 { d.sync(t, wanted[n], .Disabled)?; refused += 1 }
+    }
+    0
+}
+
+/// Lights the outputs, with adaptive sync wherever KMS takes it.
+fn light(fd: i32, t: Topology, routes: [Route], cookie: u64) -> Vec<Scanout> needs { Kms } fails { DrmError } {
+    let d = Draft {}
+    defer d.drop(fd)
+    d.fill(fd, t, [], routes)?
+    if d.edits.is_empty() { return [] }
+    let tested = d.agree(fd, t)?
     if tested != 0 { fail DrmError.AtomicCommit(tested) }
-    let async_flags = flags | bloodward.ffi.DRM_MODE_ATOMIC_NONBLOCK | bloodward.ffi.DRM_MODE_PAGE_FLIP_EVENT
-    if nonblock && bloodward.ffi.Libdrm.atomic_commit(fd, req, async_flags, cookie) == 0 {
-        for i in 0..out.len() { out[i].flip = .Modeset(cookie) }
-        return out
+    // Wait synchronously for any CRTC disable. An async commit accounts for a completion only on CRTCs in routes.
+    let async = cookie != 0 && !routes.is_empty() && all_active_routed(t, routes)
+    let status = d.commit(fd, if async { cookie } else { 0 })
+    let synced = d.synced()
+    if status != 0 && !synced.is_empty() {
+        // It passed the test, so nothing tells whose adaptive sync it is, if any.
+        for i in synced { d.sync(t, i, .Disabled)? }
+        status = d.commit(fd, if async { cookie } else { 0 })
+    }
+    if status != 0 { fail DrmError.AtomicCommit(status) }
+    std.mem.take(mut d.out)
+}
+/// Sets the mode, without waiting for it if there is a cookie.
+priv fn Draft.commit(mut d: Draft, fd: i32, cookie: u64) -> i32 needs { Kms } {
+    let flags = bloodward.ffi.DRM_MODE_ATOMIC_ALLOW_MODESET
+    if cookie != 0 && Kms.commit(fd, d.edits, flags | bloodward.ffi.DRM_MODE_ATOMIC_NONBLOCK | bloodward.ffi.DRM_MODE_PAGE_FLIP_EVENT, cookie) == 0 {
+        for i in 0..d.out.len() { d.out[i].flip = .Modeset(cookie) }
+        return 0
     }
     // hw-quirk: some drivers support atomic but reject nonblocking modesets.
-    let committed = bloodward.ffi.Libdrm.atomic_commit(fd, req, flags, 0)
-    if committed != 0 { fail DrmError.AtomicCommit(committed) }
-    out
+    Kms.commit(fd, d.edits, flags, 0)
+}
+/// Whether KMS would light what these settings want, and with adaptive sync on all the connectors in `synced`
+/// that are lit.
+fn takes(fd: i32, t: Topology, current: [Scanout], config: bloodward.command.SessionConfig, synced: Vec<u32>) -> bool needs { Kms } {
+    if !can_route(t, config) { return false }
+    let d = Draft {}
+    defer d.drop(fd)
+    let status = try { d.fill(fd, t, current, route_outputs(t, choices(t, config)))?; d.agree(fd, t)? }
+    status is .Ok(0) && !d.out.any({ o => synced.contains(o.connector) && o.route.sync != .Some(.Enabled) })
+}
+/// What adaptive sync has to become on an output, if the config changed it.
+priv fn Scanout.turn(o: Scanout, was: [Choice], now: [Choice]) -> Option<bloodward.protocols.output_management.AdaptiveSync> {
+    let at = o.route.connector
+    if o.route.sync is .Some(_) && was[at].sync != now[at].sync { now[at].sync } else { .None }
+}
+/// Changes adaptive sync where the config did, without a modeset. False if a driver wants one for that.
+fn retune(fd: i32, t: Topology, mut out: Vec<Scanout>, was: [Choice], now: [Choice]) -> bool needs { Kms } fails { DrmError } {
+    let edits: Vec<Write> = []
+    for o in out { if o.turn(was, now) is .Some(to) { edits.push(t.crtcs[o.route.crtc].write(.Vrr, if to == .Enabled { 1 } else { 0 })?) } }
+    if !edits.is_empty() && Kms.commit(fd, edits, 0, 0) != 0 { return false }
+    for o in mut out { if o.turn(was, now) is .Some(to) { o.route.sync = .Some(to) } }
+    true
 }
 
 priv fn all_active_routed(t: Topology, routes: [Route]) -> bool {
@@ -575,9 +695,14 @@ pub struct Drm {
     priv ramps: Map<u64, bloodward.protocols.gamma_control.Change> = Map.new<u64, bloodward.protocols.gamma_control.Change>()
     /// Outputs whose last frame was never shown, because something else replaced the scanout.
     priv dropped: Vec<u64> = []
+    /// Client buffers that the screen no longer shows, which their clients do not know yet.
+    priv freed: Vec<u64> = []
+    /// Framebuffers of client buffers, which a game goes through again and again. `.None` if KMS refuses one.
+    priv imports: Map<u64, Option<u32>> = Map.new<u64, Option<u32>>()
+    priv fastest: bloodward.render.Pace
 }
 
-pub fn Drm.open(mut gate: bloodward.wayland.LockGate) -> Drm needs { bloodward.ffi.Libseat, bloodward.ffi.Libdrm, bloodward.ffi.Gbm, bloodward.ffi.Udev, bloodward.ffi.Egl, std.os.Libc, std.mem.Arena, std.sys.Clock } fails { DrmError } {
+pub fn Drm.open(mut gate: bloodward.wayland.LockGate) -> Drm needs { Kms, bloodward.ffi.Libseat, bloodward.ffi.Libdrm, bloodward.ffi.Gbm, bloodward.ffi.Udev, bloodward.ffi.Egl, std.os.Libc, std.mem.Arena, std.sys.Clock } fails { DrmError } {
     let queue = bloodward.ffi.queue_new()
     errdefer std.hot.box_drop<bloodward.ffi.Batch>(queue)
     let seat = bloodward.backend.seat.Seat.open(queue) ?? fail DrmError.Seat
@@ -604,12 +729,15 @@ pub fn Drm.open(mut gate: bloodward.wayland.LockGate) -> Drm needs { bloodward.f
     let renderer = try { bloodward.render.Renderer.open(gbm)? } catch {
         e => { bloodward.ffi.Gbm.destroy(gbm); seat.close_device(move device); fail DrmError.Render(e) },
     }
-    .{ seat, device, card, gbm, monitor, queue, batch, renderer }
+    // The first is what the driver can do, the second whether an atomic commit may ask for it.
+    let fastest: bloodward.render.Pace = if [bloodward.ffi.DRM_CAP_ASYNC_PAGE_FLIP, bloodward.ffi.DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP].all({ c => Kms.supports(device.fd, c) }) { .Tearing } else { .Vsync }
+    .{ seat, device, card, gbm, monitor, queue, batch, renderer, fastest }
 }
 
-pub fn Drm.close(move d: Drm) needs { DumbBuffer, bloodward.ffi.Libseat, bloodward.ffi.Libdrm, bloodward.ffi.Gbm, bloodward.ffi.Udev, bloodward.ffi.Egl, std.os.Libc } {
-    Vec.drain_with(std.mem.take(mut d.scanouts)) { move out => out.close(d.renderer, d.device.fd) }
+pub fn Drm.close(move d: Drm) needs { Kms, bloodward.ffi.Libseat, bloodward.ffi.Libdrm, bloodward.ffi.Gbm, bloodward.ffi.Udev, bloodward.ffi.Egl, std.os.Libc } {
+    d.retiring.append_move(std.mem.take(mut d.scanouts))
     d.release_retired()
+    for fb in d.imports.values_view() { if fb is .Some(id) { Kms.drop_fb(d.device.fd, id) } }
     d.renderer.close()
     let _ = bloodward.ffi.Udev.unref_monitor(d.monitor)
     bloodward.ffi.Gbm.destroy(d.gbm)
@@ -670,7 +798,7 @@ fn finish(mut s: bloodward.wayland.State, out: u64, tag: bloodward.render.FrameT
 }
 @derive(Copy, Eq) enum Standing { Current, Invalidated }
 
-pub fn Drm.dispatch_flips(mut d: Drm, mut s: bloodward.wayland.State) needs { DumbBuffer, bloodward.ffi.Libdrm, bloodward.ffi.Egl, bloodward.ffi.Gbm, bloodward.wl.Shim, std.sys.Stdio } {
+pub fn Drm.dispatch_flips(mut d: Drm, mut s: bloodward.wayland.State) needs { Kms, bloodward.ffi.Libdrm, bloodward.ffi.Egl, bloodward.ffi.Gbm, bloodward.wl.Shim, std.sys.Stdio } {
     if bloodward.ffi.Libdrm.dispatch(d.device.fd, d.queue) != 0 {
         std.sys.Stdio.eprintln("bloodward: DRM flip dispatch failed; retaining pending scanouts")
         // The next reprobe must not depend on a completion we may have missed.
@@ -684,20 +812,17 @@ pub fn Drm.dispatch_flips(mut d: Drm, mut s: bloodward.wayland.State) needs { Du
         let ms = ((seconds * 1000 + micros / 1000) & 0xffffffff).to_u32()
         for i in 0..d.scanouts.len() {
             if d.scanouts[i].crtc != crtc { continue }
-            if !matches_cookie(d.scanouts[i].flip, e.target) { continue }
-            let flip = std.mem.replace(mut d.scanouts[i].flip, .Presented)
-            let .Pending(p) = move flip else { continue }
+            let .Some(p) = d.scanouts[i].land(e.target, mut d.freed) else { continue }
             let .Some(t) = d.scanouts[i].target else { continue }
             let standing: Standing = if d.seat.state == .Active && d.probe == .Current { .Current } else { .Invalidated }
             if d.numbers.lookup(d.scanouts[i].connector) is .Some(out) {
                 let hz = if s.outputs.list.find({ o => o.number == out }) is .Some(o) { std.num.max(o.refresh_mhz, 0).to_u64() } else { 0 }
                 finish(mut s, out, p.tag, p.samples, standing, .{
                     timestamp: .{ seconds, nanoseconds: (micros * 1000).to_u32() }, sequence
-                    refresh_ns: if hz == 0 { 0 } else { (1_000_000_000_000 / hz).to_u32() }, flags: FLIP_KIND
+                    refresh_ns: if hz == 0 { 0 } else { (1_000_000_000_000 / hz).to_u32() }, flags: p.flags
+                    cadence: if d.scanouts[i].route.sync == .Some(.Enabled) { .Variable } else { .Fixed }
                 })
             }
-            let previous = std.mem.replace(mut d.scanouts[i].front, .Some(move p.frame))
-            if move previous is .Some(f) { t.release(move f) }
             if standing == .Current { t.frame_done(mut s, ms) }
         }
     }
@@ -737,16 +862,46 @@ priv fn matches_cookie(flip: Flip, cookie: u64) -> bool {
     match flip { .Presented => false, .Modeset(expected) => expected == cookie, .Pending(p) => p.cookie == cookie }
 }
 
-priv fn Drm.release_retired(mut d: Drm) needs { DumbBuffer, bloodward.ffi.Libdrm, bloodward.ffi.Gbm, bloodward.ffi.Egl } {
-    Vec.drain_with(std.mem.take(mut d.retiring)) { move out => out.close(d.renderer, d.device.fd) }
+priv fn Drm.release_retired(mut d: Drm) needs { Kms, bloodward.ffi.Libdrm, bloodward.ffi.Gbm, bloodward.ffi.Egl } {
+    Vec.drain_with(std.mem.take(mut d.retiring)) { move out => out.close(d.renderer, d.device.fd, mut d.freed) }
 }
 
 const FLIP_RETRY_NS: u64 = 100_000_000
-/// A page flip event: on vblank, with the kernel's clock and the hardware's word that it happened.
-const FLIP_KIND: u32 = bloodward.wl.WP_PRESENTATION_FEEDBACK_KIND_VSYNC | bloodward.wl.WP_PRESENTATION_FEEDBACK_KIND_HW_CLOCK | bloodward.wl.WP_PRESENTATION_FEEDBACK_KIND_HW_COMPLETION
+/// A page flip event: with the kernel's clock and the hardware's word that it happened.
+/// ref: wlroots/backend/drm/drm.c:handle_page_flip
+fn flip_kind(f: bloodward.render.Front, pace: bloodward.render.Pace) -> u32 {
+    bloodward.wl.WP_PRESENTATION_FEEDBACK_KIND_HW_CLOCK | bloodward.wl.WP_PRESENTATION_FEEDBACK_KIND_HW_COMPLETION
+        | (match pace { .Vsync => bloodward.wl.WP_PRESENTATION_FEEDBACK_KIND_VSYNC, .Tearing => 0 })
+        | (match f { .Direct(_, _) => bloodward.wl.WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY, .Painted(_, _) => 0 })
+}
 
-/// Whether there is a CRTC for every output that these settings light. Without a topology nobody knows.
-pub fn Drm.can_route(d: Drm, config: bloodward.command.SessionConfig) -> bool { d.topology is .Some(t) && can_route(t, config) }
+/// Tells clients which buffers the screen is done with, and drops the framebuffers of those that are gone.
+/// A buffer that is on screen is never gone, whatever its client does.
+fn let_go(mut freed: Vec<u64>, mut imports: Map<u64, Option<u32>>, mut s: bloodward.wayland.State, fd: i32) needs { Kms, bloodward.wl.Shim, std.os.Libc } {
+    for raw in std.mem.take(mut freed) { bloodward.wayland.compositor.let_go(mut s, raw) }
+    imports.retain { raw, fb =>
+        let used = bloodward.protocols.dmabuf.exists(s.dmabuf, raw)
+        if !used && fb is .Some(id) { Kms.drop_fb(fd, id) }
+        used
+    }
+}
+
+/// The framebuffer of a client's buffer, if the primary plane takes it just as it is.
+fn direct_fb(mut imports: Map<u64, Option<u32>>, fd: i32, gbm: bloodward.ffi.GbmDevice, primary: Write, buffer: u64, a: bloodward.render.DmaAttributes) -> Option<u32> needs { Kms } {
+    if !imports.contains(buffer) { imports.insert(buffer, Kms.import(fd, gbm, a)) }
+    let .Some(.Some(fb)) = imports.lookup(buffer) else { return .None }
+    if Kms.commit(fd, [Write { value: fb.to_u64(), ..primary }], bloodward.ffi.DRM_MODE_ATOMIC_TEST_ONLY, 0) == 0 { .Some(fb) } else { .None }
+}
+
+/// Whether KMS would take these settings, with adaptive sync on the outputs in `synced`. `.None` while it
+/// cannot be asked: another session has the seat, or the outputs have to be read anew.
+pub fn Drm.takes(d: Drm, config: bloodward.command.SessionConfig, synced: Vec<u64>) -> Option<bool> needs { Kms } {
+    let .Some(t) = d.topology else { return .None }
+    if d.seat.state != .Active || d.probe != .Current { return .None }
+    let connectors: Vec<u32> = []
+    for id in d.numbers.keys_view() { if d.numbers.lookup(id) is .Some(n) && synced.contains(n) { connectors.push(id) } }
+    .Some(takes(d.device.fd, t, d.scanouts, config, connectors))
+}
 
 /// Whether KMS took what the config asks for, or `.None` while that waits for a flip or for the seat.
 pub fn Drm.verdict(d: Drm, config: bloodward.command.SessionConfig) -> Option<bool> {
@@ -790,33 +945,36 @@ pub fn Drm.retry_deadline(d: Drm) -> Option<u64> {
 }
 
 /// Draws and submits what changed. True if clients were told something: that is not flushed yet.
-pub fn Drm.repaint(mut d: Drm, mut s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier) -> bool needs { bloodward.ffi.Libdrm, bloodward.ffi.Egl, bloodward.ffi.EglExt, bloodward.wl.Shim, bloodward.ffi.Gbm, bloodward.ffi.Gles2, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, bloodward.ffi.Xcursor, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.Unsafe } fails { DrmError } {
-    let told = !d.dropped.is_empty()
+pub fn Drm.repaint(mut d: Drm, mut s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier) -> bool needs { Kms, bloodward.ffi.Libdrm, bloodward.ffi.Egl, bloodward.ffi.EglExt, bloodward.wl.Shim, bloodward.ffi.Gbm, bloodward.ffi.Gles2, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, bloodward.ffi.Xcursor, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.Unsafe } fails { DrmError } {
+    let told = !d.dropped.is_empty() || !d.freed.is_empty()
+    let_go(mut d.freed, mut d.imports, mut s, d.device.fd)
     for out in std.mem.take(mut d.dropped) { bloodward.protocols.presentation_time.failed(mut s.presentation_time, out) }
     if d.seat.state != .Active || d.probe != .Current { return told }
     told = d.load_gamma(mut s.gamma_control) || told
-    let .Some(topology) = d.topology else { return told }
     let copies = bloodward.protocols.screencopy.waiting(s.screencopy)
     for i in 0..d.scanouts.len() {
         if !(d.scanouts[i].flip is .Presented) { continue }
         if d.scanouts[i].retry_at is .Some(at) && std.sys.Clock.now() < at { continue }
         d.scanouts[i].retry_at = .None
-        let route = d.scanouts[i].route
         let .Some(number) = d.numbers.lookup(d.scanouts[i].connector) else { continue }
         let .Some(out) = s.outputs.list.find({ o => o.number == number }) else { continue }
+        let (fd, gbm, primary, failing) = (d.device.fd, d.gbm, d.scanouts[i].primary, d.scanouts[i].failing)
         let result = try {
             if d.scanouts[i].target.is_none() {
                 d.scanouts[i].target = .Some(bloodward.render.Target.open(d.renderer, d.gbm, out.width, out.height)?)
             }
             let .Some(target) = std.mem.replace(mut d.scanouts[i].target, .None) else { fail bloodward.render.RenderError.Window }
-            let frame = try target.render_drm(mut d.renderer, mut s, session, barrier, out, d.device.fd)
+            // A flip that failed although its test passed is painted the next time.
+            let imports = std.mem.take(mut d.imports)
+            let frame = try target.render_drm(mut d.renderer, mut s, session, barrier, out, fd, { buffer, a => if failing == 0 { direct_fb(mut imports, fd, gbm, primary, buffer, a) } else { .None } })
             d.scanouts[i].target = .Some(move target)
+            d.imports = move imports
             frame?
         } catch { e => fail DrmError.Render(e) }
         let .Some(rendered) = move result else { continue }
-        let plane = topology.planes[route.primary].obj
         let cookie = d.next_cookie
-        let status = submit(d.device.fd, plane, rendered.front.fb_id, cookie)
+        let pace: bloodward.render.Pace = if d.fastest == .Tearing && (bloodward.command.output_rule(session.settings, out.name, out.identifier).allow_tearing ?? false) { bloodward.render.pace(session, barrier, out.name, rendered.tag, rendered.front) } else { .Vsync }
+        let status = submit(fd, primary, rendered.front.fb_id(), cookie, mut pace)
         // A permanent error would otherwise fill the log, ten lines a second.
         if status != d.scanouts[i].failing { std.sys.Stdio.eprintln("bloodward: DRM page flip on ${out.name} ${if status == 0 { "works again" } else { "failed ($status); retrying" }}") }
         d.scanouts[i].failing = status
@@ -830,24 +988,30 @@ pub fn Drm.repaint(mut d: Drm, mut s: bloodward.wayland.State, session: bloodwar
             continue
         }
         bloodward.protocols.presentation_time.sampled(mut s.presentation_time, number, rendered.samples)
-        d.scanouts[i].flip = .Pending(.{ cookie, frame: move rendered.front, tag: rendered.tag, samples: rendered.samples.clone() })
+        if rendered.front is .Direct(buffer, _) { bloodward.wayland.compositor.hold(mut s.surfaces, buffer) }
+        d.scanouts[i].flip = .Pending(.{ cookie, frame: move rendered.front, tag: rendered.tag, samples: rendered.samples.clone(), pace })
         d.next_cookie += 1
     }
     told || bloodward.protocols.screencopy.waiting(s.screencopy) != copies
 }
 
-priv fn submit(fd: i32, plane: KmsObject, fb: u32, cookie: u64) -> i32 needs { bloodward.ffi.Libdrm } {
-    let req = bloodward.ffi.Libdrm.atomic_alloc() ?? return -1
-    defer bloodward.ffi.Libdrm.atomic_free(req)
-    let .Some(prop) = plane.props.find({ p => p.key == .Fb }) else { return -1 }
-    if bloodward.ffi.Libdrm.atomic_add(req, plane.id, prop.id, fb.to_u64()) < 0 { return -1 }
+/// Queues a flip. A driver tears only between buffers that are alike, so what it refuses waits for the
+/// vertical blank after all, and `pace` says so.
+fn submit(fd: i32, primary: Write, fb: u32, cookie: u64, mut pace: bloodward.render.Pace) -> i32 needs { Kms } {
+    let edits = [Write { value: fb.to_u64(), ..primary }]
     let flags = bloodward.ffi.DRM_MODE_ATOMIC_NONBLOCK | bloodward.ffi.DRM_MODE_PAGE_FLIP_EVENT
-    bloodward.ffi.Libdrm.atomic_commit(fd, req, flags, cookie)
+    if pace == .Tearing {
+        let status = Kms.commit(fd, edits, flags | bloodward.ffi.DRM_MODE_PAGE_FLIP_ASYNC, cookie)
+        if status != EINVAL { return status }
+        pace = .Vsync
+    }
+    Kms.commit(fd, edits, flags, cookie)
 }
+const EINVAL: i32 = -22
 
 /// Reprobe and force black modesets after activation. Hotplug/config changes wait
 /// for an in-flight flip; a resumed VT cannot rely on an old completion arriving.
-pub fn Drm.update(mut d: Drm, config: bloodward.command.SessionConfig, mut gate: bloodward.wayland.LockGate) -> Option<Vec<bloodward.wayland.output.Output>> needs { DumbBuffer, bloodward.ffi.Libdrm, bloodward.ffi.DisplayInfo, bloodward.ffi.Gbm, bloodward.ffi.Egl, std.Unsafe, std.sys.Stdio } {
+pub fn Drm.update(mut d: Drm, config: bloodward.command.SessionConfig, mut gate: bloodward.wayland.LockGate) -> Option<Vec<bloodward.wayland.output.Output>> needs { Kms, bloodward.ffi.Libdrm, bloodward.ffi.DisplayInfo, bloodward.ffi.Gbm, bloodward.ffi.Egl, std.Unsafe, std.sys.Stdio } {
     if d.seat.state != .Active { return .None }
     if d.deferred is .Some(rejected) {
         if config.outputs == rejected { return .None }
@@ -857,8 +1021,9 @@ pub fn Drm.update(mut d: Drm, config: bloodward.command.SessionConfig, mut gate:
     if d.probe == .Current && d.topology is .Some(t) {
         let desired = choices(t, config)
         if desired.view_of() == d.requested.view_of() { return .None }
-        // An advertised scale (or a disabled connector's mode) doesn't change KMS.
-        if desired.map({ c => c.scan_mode() }) == d.requested.map({ c => c.scan_mode() }) {
+        // An advertised scale (or a disabled connector's mode) doesn't change KMS, and adaptive sync not much.
+        let same = desired.map({ c => c.sync }) == d.requested.map({ c => c.sync })
+        if desired.map({ c => c.scan_mode() }) == d.requested.map({ c => c.scan_mode() }) && (same || !flips_pending(d.scanouts.view_of()) && (retune(d.device.fd, t, mut d.scanouts, d.requested, desired) ?? false)) {
             d.requested = desired
             return .Some(d.snapshot())
         }
@@ -869,7 +1034,7 @@ pub fn Drm.update(mut d: Drm, config: bloodward.command.SessionConfig, mut gate:
         let desired = choices(t, config)
         let routes = route_outputs(t, desired.view_of())
         let cookie = if d.probe == .Resume && d.topology.is_some() { 0 } else { d.next_cookie }
-        let fresh = modeset(d.device.fd, t, routes.view_of(), cookie)?
+        let fresh = light(d.device.fd, t, routes.view_of(), cookie)?
         // Only replace the committed state after KMS accepts the entire transaction.
         for number in d.numbers.values_view() { invalidate_cover(mut gate, number, .Enabled) }
         d.next_cookie += 1
@@ -917,6 +1082,7 @@ priv fn Drm.snapshot(mut d: Drm) -> Vec<bloodward.wayland.output.Output> needs {
             physical_mm: (std.num.min(info.phys_width_mm, 0x7fffffff).to_i32(), std.num.min(info.phys_height_mm, 0x7fffffff).to_i32()),
             gamma_size: if scanout is .Some(out) { gamma_size(d.device.fd, out.crtc) } else { 0 },
             width: m.hdisplay.to_i32(), height: m.vdisplay.to_i32(), refresh_mhz: refresh_mhz(m), scale: choice.scale,
+            adaptive_sync: if scanout is .Some(out) { out.route.sync } else { choice.sync.map({ move _ => .Disabled }) },
         })
     }
     d.numbers = numbers
@@ -941,7 +1107,7 @@ test "lock_cover output enable and hotplug invalidate only that output" {
 }
 
 priv fn scan(connector: u32) -> Scanout {
-    .{ route: .{ connector: 0, crtc: 0, primary: 0, cursor: .None, mode: 0 }, connector, crtc: 1, black: .{ fb: 0, handle: 0 }, flip: .Presented }
+    .{ route: .{ connector: 0, crtc: 0, primary: 0, cursor: .None, mode: 0 }, connector, crtc: 1, black: .{ fb: 0, handle: 0 }, flip: .Presented, primary: .{ object: 50, prop: 9, value: 0 } }
 }
 test "lock_cover every scanout counts until KMS has let it go" {
     let numbers = Map.new<u32, u64>()
