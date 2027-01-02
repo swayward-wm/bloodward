@@ -277,12 +277,20 @@ priv struct Load {
     config: SessionConfig = .{}
     seen: std.Set<str> = std.Set.new<str>()
     remaining: u64 = MAX_CONFIG_BYTES
+    errors: u64 = 0
 }
 
 pub fn SessionConfig.load(path: str) -> SessionConfig needs { bloodward.wayland.xkb.Xkb, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let l = Load {}
     l.file(path, 0)?
     move l.config
+}
+/// Whether a config file has no errors. Prints those that it has.
+/// Sway accepts one that ends inside a block. ref: sway/main.c:main (validate)
+pub fn is_valid(path: str) -> bool needs { bloodward.wayland.xkb.Xkb, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let l = Load {}
+    l.file(path, 0)?
+    l.errors == 0
 }
 priv fn Load.file(mut l: Load, path: str, depth: u64) needs { bloodward.wayland.xkb.Xkb, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let canonical = std.sys.Fs.resolve(path)?
@@ -333,11 +341,11 @@ priv fn Load.parse(mut l: Load, text: str, path: str, depth: u64) needs { bloodw
         match block_step(open, line) {
             .Open(block) => { if block is .Bar { bar = .None }; open.push(block) },
             .Close => if open.try_pop() is .Some(.Bar) { bar = .None },
-            .Stray => std.sys.Stdio.eprintln("$path:$start: unmatched }"),
-            .Run(command) => if l.command(command, path, depth, mut bar).error is .Some(why) { std.sys.Stdio.eprintln("$path:$start: $why") },
+            .Stray => { l.errors += 1; std.sys.Stdio.eprintln("$path:$start: unmatched }") },
+            .Run(command) => if l.command(command, path, depth, mut bar).error is .Some(why) { l.errors += 1; std.sys.Stdio.eprintln("$path:$start: $why") },
         }
     }
-    if !open.is_empty() { std.sys.Stdio.eprintln("$path: unclosed config block") }
+    if !open.is_empty() { l.errors += 1; std.sys.Stdio.eprintln("$path: unclosed config block") }
 }
 /// Replaces variables in one command, then runs it or puts it off until the session is up.
 priv fn Load.command(mut l: Load, raw: str, path: str, depth: u64, mut bar: Option<u64>) -> CommandResult needs { bloodward.wayland.xkb.Xkb, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
@@ -488,7 +496,7 @@ priv fn Load.glob(mut l: Load, dir: str, parts: [str], at: u64, depth: u64) need
     }
     try { l.file(base, depth)? } catch {
         std.sys.IoError { kind, .. } => { if kind != .NotFound && kind != .NotDir { std.sys.Stdio.eprintln("cannot read include $base: ${kind.message()}") } },
-        std.Malformed {} => { std.sys.Stdio.eprintln("invalid UTF-8 or NUL in include $base") },
+        std.Malformed {} => { l.errors += 1; std.sys.Stdio.eprintln("invalid UTF-8 or NUL in include $base") },
     }
 }
 priv fn include_patterns(word: str, mut patterns: Vec<str>) -> bool needs { std.sys.Env } {
@@ -627,5 +635,29 @@ test "config bar lines join the open bar, and a block ends it" {
         let c = SessionConfig.load("/config")?
         assert c.bars.map({ b => "${b.id} ${setting_value(b.settings, "position", "")} ${setting_value(b.settings, "mode", "")}" }) == ["bar-0 top hide", "bar-1 top dock", "bar-2 bottom invisible"]
         assert c.options.mouse_warping is .None
+    } }
+}
+
+test "config validation finds errors in includes and blocks too" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host } { provide { std.sys.MemFs() } {
+        for (text, valid) in [("gaps inner 5\nbindsym Mod4+x nop\n", true), ("zap\n", false), ("bindsym Mod4+x zap\n", true), ("}\n", false), ("mode a {\n", false), ("include /more\n", false), ("include /none\n", true)] {
+            std.sys.Fs.write("/more", std.bytes.of_str("gaps sideways\n"))?
+            std.sys.Fs.write("/config", std.bytes.of_str(text))?
+            assert is_valid("/config")? == valid
+        }
+        // What is not text is an error in an include as well, by name or by pattern, and the lines after it still count.
+        for bad in [[0xffu8, 10], [35, 0]] {
+            std.sys.Fs.write("/more", bad.to_vec())?
+            for include in ["/more", "/mor*"] {
+                std.sys.Fs.write("/config", std.bytes.of_str("include $include\nmouse_warping none\n"))?
+                assert !is_valid("/config")? && SessionConfig.load("/config")?.options.mouse_warping is .None
+            }
+        }
+        // No output is there yet. ref: sway/commands/output/{allow_tearing,hdr}.c
+        for (rule, valid) in [("X allow_tearing toggle", true), ("* allow_tearing toggle", true), ("X hdr toggle", false), ("X adaptive_sync toggle", false), ("X power toggle", false)] {
+            std.sys.Fs.write("/config", std.bytes.of_str("output $rule\n"))?
+            assert is_valid("/config")? == valid
+            if valid { assert output_rule(SessionConfig.load("/config")?, "X", "").allow_tearing == .Some(true) }
+        }
     } }
 }

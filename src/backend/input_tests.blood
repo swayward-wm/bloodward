@@ -328,7 +328,7 @@ test "lock_input X11 windows and menus have no pointer, no keyboard, no X11 focu
         assert bloodward.wl.Shim.open(q) >= 0
         defer bloodward.wl.Shim.close()
         let s = bloodward.wayland.State.new(false)
-        for (raw, client) in [(1u64, 7u64), (2, 8), (3, 7)] { bloodward.wayland.compositor.on_compositor(mut s, client, .{ raw: 90 }, .CreateSurface { id: .{ raw } }) }
+        for (raw, client) in [(1u64, 7u64), (2, 8), (3, 7), (4, 7)] { bloodward.wayland.compositor.on_compositor(mut s, client, .{ raw: 90 }, .CreateSurface { id: .{ raw } }) }
         s.lock_gate.surfaces.insert(1, .{ raw: 2 })
         let d = desk(move s, .{ raw: 1 })?
         defer d.close()
@@ -339,8 +339,9 @@ test "lock_input X11 windows and menus have no pointer, no keyboard, no X11 focu
         d.session.tree.containers_map.update(k) { mut c => c.view_id = .Some(view); c.x11 = .Some(.{ id: 5 }) }?
         d.s.xwm.windows.insert(5, .{ ownership: .Managed, stage: .Shown { surface: 1 }, box: .{}, facts: .{ id: 5 } })
         d.s.xwm.windows.insert(6, .{ ownership: .Unmanaged, stage: .Shown { surface: 3 }, box: .{ x: 100, y: 100, width: 50, height: 50 }, facts: .{ id: 6 } })
-        d.s.xwm.menus = [6]
-        d.s.xwm.fresh = .Some(.{ raw: 3 })
+        d.s.xwm.windows.insert(7, .{ ownership: .Unmanaged, stage: .Shown { surface: 4 }, box: .{ x: 1900, y: 1000, width: 10, height: 10 }, facts: .{ id: 7 } })
+        d.s.xwm.menus = [6, 7]
+        d.s.xwm.fresh = [(6, .Mapped)]
         bloodward.wayland.seat.set_capabilities(mut d.s, bloodward.wl.WL_SEAT_CAPABILITY_POINTER | bloodward.wl.WL_SEAT_CAPABILITY_KEYBOARD)
         let (name, clip) = (d.session.physical_outputs[0].name.clone(), bloodward.tree.Rect { width: 1920, height: 1080 })
         for phase in [bloodward.wayland.LockPhase.Open, .Arming, .Open, .Locked, .Abandoned, .Open] {
@@ -353,10 +354,29 @@ test "lock_input X11 windows and menus have no pointer, no keyboard, no X11 focu
             for item in bloodward.render.compose(d.s, d.session, d.barrier, 1, name, 1.0, clip, .{ arrow: .Unavailable }).draws { if item is .Surface(_, img) { drawn.push(img.surface) } }
             let aim = bloodward.xwayland.xwm.goal(d.s, d.session)
             assert bloodward.xwayland.xwm.menus(d.s).is_empty() == (phase != .Open)
-            if phase == .Open { assert keys == .Some(3) && pointed == [Option.Some(1u64), .Some(3)] && drawn == [1u64, 3] && aim == .Window(5) }
-            else { assert keys == .Some(2) && pointed == [Option.Some(2u64), .Some(2)] && !drawn.contains(1) && !drawn.contains(3) && aim == .Locked }
+            if phase == .Open { assert keys == .Some(3) && pointed == [Option.Some(1u64), .Some(3)] && drawn == [1u64, 3, 4] && aim == .Window(5) }
+            else { assert keys == .Some(2) && pointed == [Option.Some(2u64), .Some(2)] && !drawn.contains(1) && !drawn.contains(3) && !drawn.contains(4) && aim == .Locked }
         }
-        // The menu closes, and its window has the keyboard back.
+        // A window of the same process asks for the keyboard. What was asked before a lock is forgotten with it.
+        for window in [5u32, 7] { let _ = d.s.xwm.windows.modify(window) { w => w.client_pid = 40 } }
+        d.s.xwm.fresh = [(7, .Asked)]
+        d.s.lock_gate.phase = .Locked
+        for phase in [bloodward.wayland.LockPhase.Locked, .Open] { d.s.lock_gate.phase = phase; d.router.follow(mut d.s, d.session, d.barrier); assert d.s.xwm.fresh.is_empty() }
+        assert d.s.seat.focus is .Some(f) && f.surface.raw == 3
+        // Same when the seat has no keyboard during the lock: pre-lock requests are still drained and cannot fire after unlock + keyboard reconnect.
+        d.s.xwm.fresh = [(7, .Asked)]
+        bloodward.wayland.seat.set_capabilities(mut d.s, bloodward.wl.WL_SEAT_CAPABILITY_POINTER)
+        d.s.lock_gate.phase = .Locked
+        d.router.follow(mut d.s, d.session, d.barrier)
+        assert d.s.xwm.fresh.is_empty()
+        d.s.lock_gate.phase = .Open
+        bloodward.wayland.seat.set_capabilities(mut d.s, bloodward.wl.WL_SEAT_CAPABILITY_POINTER | bloodward.wl.WL_SEAT_CAPABILITY_KEYBOARD)
+        d.router.follow(mut d.s, d.session, d.barrier)
+        assert d.s.seat.focus is .Some(f) && f.surface.raw == 3
+        d.s.xwm.fresh = [(7, .Asked)]
+        d.router.follow(mut d.s, d.session, d.barrier)
+        assert d.s.seat.focus is .Some(f) && f.surface.raw == 4
+        // The menus close, and their window has the keyboard back.
         d.s.xwm.menus.clear()
         d.router.follow(mut d.s, d.session, d.barrier)
         assert d.s.seat.focus is .Some(f) && f.surface.raw == 1

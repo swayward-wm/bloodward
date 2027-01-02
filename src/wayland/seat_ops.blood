@@ -112,6 +112,10 @@ fn Router.begin_seat_op(mut r: Router, mut s: bloodward.wayland.State, mut sessi
         } else { return false }
     }
     focus_under(mut session, hit)
+    r.take_pointer(mut s, mut session, move op)
+}
+/// The clients lose the pointer to the operation.
+priv fn Router.take_pointer(mut r: Router, mut s: bloodward.wayland.State, mut session: bloodward.command.Session, move op: SeatOp) -> bool needs { bloodward.wl.Shim, std.sys.Stdio } {
     let .Some(active) = op.grip() else { return false }
     if !can_drag(session.tree, active.window) { return false }
     if session.tree.container_is_floating(active.window) {
@@ -121,6 +125,23 @@ fn Router.begin_seat_op(mut r: Router, mut s: bloodward.wayland.State, mut sessi
     bloodward.wayland.pointer.enter(mut s, .None, 0.0, 0.0)
     s.pointer.cursor = r.seat_op.cursor()
     true
+}
+/// A client that draws its own frame was pressed on it, and asks for the drag, or for its end. Only a floating window gets one.
+/// ref: sway/desktop/xdg_shell.c:handle_request_move, handle_request_resize
+fn Router.grant(mut r: Router, mut s: bloodward.wayland.State, mut session: bloodward.command.Session) needs { bloodward.wl.Shim, std.sys.Stdio } {
+    for view in std.mem.take(mut s.pointer.unwished) { if r.seat_op.grip() is .Some(g) && session.views.lookup(view) == .Some(g.window) { r.cancel_seat_op(mut s) } }
+    let .Some(w) = std.mem.replace(mut s.pointer.wish, .None) else { return }
+    let .Some(k) = session.views.lookup(w.view) else { return }
+    if !bloodward.wayland.pointer.holds(s, w.grab) || s.data.drag.is_some() || !(r.seat_op is .Default) || r.buttons.len() != 1 || r.buttons[0].code != w.grab.button { return }
+    let button = r.buttons[0] // of the mouse that still has it down
+    let .Some(c) = session.tree.containers_map.get_view(k) else { return }
+    if !session.tree.container_is_floating(k) { return }
+    let f = FloatGrip { grip: .{ window: k, at: session.pointer, button, lock_gen: s.lock_gate.lock_gen }, box: c.pending.geom }
+    let edges = Edges { x: if w.edges & 4 != 0 { .Some(.Left) } else if w.edges & 8 != 0 { .Some(.Right) } else { .None }, y: if w.edges & 1 != 0 { .Some(.Up) } else if w.edges & 2 != 0 { .Some(.Down) } else { .None } }
+    if !r.take_pointer(mut s, mut session, if w.edges == 0 { .MoveFloating(f) } else { .ResizeFloating(f, edges) }) { return }
+    r.grab = .Hover
+    r.buttons.clear()
+    r.consumed.push(button)
 }
 
 priv fn SeatOp.cursor(op: SeatOp) -> bloodward.wayland.pointer.Cursor {
@@ -938,5 +959,145 @@ test "seat_ops_review modifier resize without divider is not sent to the client"
         assert d.s.pointer.cursor == .Default && d.s.pointer.held.is_empty()
         d.button(BTN_RIGHT, .Released)
         assert d.s.pointer.held.is_empty()
+    }
+}
+
+test "a client drags its own floating window while it has the button down" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, XkbState, bloodward.ffi.Pango, std.os.Libc, std.Unsafe, std.sys.Host } {
+        let q = bloodward.ffi.queue_new()
+        defer std.hot.box_drop<bloodward.ffi.Batch>(q)
+        assert bloodward.wl.Shim.open(q) >= 0
+        defer bloodward.wl.Shim.close()
+        // What the client asks for, and how a pointer that goes by (30, 20) changes the box: x, y, width, height.
+        // 16 stands for a move. The last three get nothing: a wrong serial, a tiled window, and a button that is up again.
+        let cases: Vec<(u32, u8, (f64, f64, f64, f64))> = [
+            (16, 0, (30.0, 20.0, 0.0, 0.0)), (10, 0, (0.0, 0.0, 30.0, 20.0)), (5, 0, (30.0, 20.0, -30.0, -20.0)), (8, 0, (0.0, 0.0, 30.0, 0.0))
+            (0, 0, (0.0, 0.0, 0.0, 0.0)), (16, 1, (0.0, 0.0, 0.0, 0.0)), (16, 2, (0.0, 0.0, 0.0, 0.0)), (10, 3, (0.0, 0.0, 0.0, 0.0))
+        ]
+        for (edges, fault, by) in cases {
+            let d = op_desk(2)?
+            defer d.close()
+            d.run("floating_modifier none; [app_id=1] floating enable; [app_id=1] resize set 300 px 200 px; [app_id=1] move absolute position 400 300")
+            if fault == 2 { d.run("[app_id=1] floating disable") }
+            let g = d.geom(0)
+            d.place(g.x + 100.0, g.y + 80.0)
+            d.button(BTN_LEFT, .Pressed)
+            let .Some(grab) = d.s.pointer.grab else { assert false; return }
+            let serial = grab.serial + if fault == 1 { 1 } else { 0 }
+            let seat = bloodward.wl.WlSeat { raw: 50 }
+            bloodward.protocols.xdg_shell.on_toplevel(mut d.s, 7, .{ raw: 41 }, if edges == 16 { .Move { seat, serial } } else { .Resize { seat, serial, edges } })
+            if fault == 3 { d.button(BTN_LEFT, .Released) }
+            d.router.grant(mut d.s, mut d.session)
+            let granted = edges != 0 && fault == 0
+            assert d.s.pointer.wish is .None && (d.router.seat_op is .Default) == !granted && (!granted || d.s.pointer.focus is .None)
+            d.feed(.Move { dx: 30.0, dy: 20.0 })
+            let now = d.geom(0)
+            assert (now.x - g.x, now.y - g.y, now.width - g.width, now.height - g.height) == by
+            if fault != 3 { d.button(BTN_LEFT, .Released) }
+            assert d.router.seat_op is .Default && d.router.consumed.is_empty() && d.s.pointer.cursor == .Default
+            let last = d.geom(0)
+            d.feed(.Move { dx: 5.0, dy: 5.0 })
+            assert d.geom(0) == last
+        }
+    }
+}
+
+// A locker may have windows of its own. It unlocks and asks for a drag in one batch, with its press on the lock surface still down.
+test "lock_ops a press from before or under a lock drags no window after it" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, XkbState, bloodward.ffi.Pango, std.os.Libc, std.Unsafe, std.sys.Host } {
+        let q = bloodward.ffi.queue_new()
+        defer std.hot.box_drop<bloodward.ffi.Batch>(q)
+        assert bloodward.wl.Shim.open(q) >= 0
+        defer bloodward.wl.Shim.close()
+        for case in ["pressed under the lock", "asked before the lock", "asked before a lock that is gone", "pressed before a lock that is gone", "no lock"] {
+            let d = op_desk(1)?
+            defer d.close()
+            d.run("floating_modifier none; [app_id=1] floating enable; [app_id=1] resize set 300 px 200 px; [app_id=1] move absolute position 400 300")
+            bloodward.wayland.compositor.on_compositor(mut d.s, 7, .{ raw: 90 }, .CreateSurface { id: .{ raw: 9 } })
+            let g = d.geom(0)
+            if case == "pressed under the lock" { d.s.lock_gate.phase = .Locked; d.s.lock_gate.surfaces.insert(1, .{ raw: 9 }) }
+            d.place(g.x + 100.0, g.y + 80.0)
+            d.button(BTN_LEFT, .Pressed)
+            let .Some(grab) = d.s.pointer.grab else { assert false; return }
+            assert d.s.pointer.focus is .Some(f) && f.surface.raw == (if case == "pressed under the lock" { 9 } else { 1 })
+            let ask = bloodward.wl.XdgToplevelRequest.Move { seat: .{ raw: 50 }, serial: grab.serial }
+            if case == "pressed under the lock" {
+                bloodward.protocols.xdg_shell.on_toplevel(mut d.s, 7, .{ raw: 41 }, ask.clone())
+                assert d.s.pointer.wish is .None
+                d.s.lock_gate.phase = .Open
+                d.s.lock_gate.surfaces.clear()
+            }
+            if case == "pressed before a lock that is gone" { d.s.lock_gate.lock_gen += 1 }
+            bloodward.protocols.xdg_shell.on_toplevel(mut d.s, 7, .{ raw: 41 }, ask)
+            assert d.s.pointer.wish.is_some() == !case.starts_with("pressed")
+            if case == "asked before the lock" { d.s.lock_gate.phase = .Arming }
+            if case == "asked before a lock that is gone" { d.s.lock_gate.lock_gen += 1 }
+            d.router.grant(mut d.s, mut d.session)
+            assert d.s.pointer.wish is .None && (d.router.seat_op is .Default) == (case != "no lock")
+            d.s.lock_gate.phase = .Open
+            d.feed(.Move { dx: 30.0, dy: 20.0 })
+            assert d.geom(0) == (if case == "no lock" { .{ x: g.x + 30.0, y: g.y + 20.0, ..g } } else { g })
+            d.button(BTN_LEFT, .Released)
+        }
+    }
+}
+
+test "seat_ops_review a drag ends with the mouse that still holds the button" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, XkbState, bloodward.ffi.Pango, std.os.Libc, std.Unsafe, std.sys.Host } {
+        let q = bloodward.ffi.queue_new()
+        defer std.hot.box_drop<bloodward.ffi.Batch>(q)
+        assert bloodward.wl.Shim.open(q) >= 0
+        defer bloodward.wl.Shim.close()
+        // Which mouse lets go first, of the two that have the button down.
+        for first in [0u64, 1] {
+            let d = op_desk(1)?
+            defer d.close()
+            d.run("floating_modifier none; [app_id=1] floating enable; [app_id=1] resize set 300 px 200 px; [app_id=1] move absolute position 400 300")
+            let g = d.geom(0)
+            d.place(g.x + 100.0, g.y + 80.0)
+            let mice: Vec<Source> = []
+            for raw in [1u64, 2] { mice.push(.{ id: "mouse", kinds: [.Pointer], device: .Some(bloodward.ffi.InputDevice.fake(raw)) }) }
+            for m in mice { let _ = d.router.route(mut d.s, mut d.session, d.barrier, m, .{ ms: 9, ns: 0 }, .Button { code: BTN_LEFT, press: .Pressed }) }
+            let _ = d.router.route(mut d.s, mut d.session, d.barrier, mice[first], .{ ms: 9, ns: 0 }, .Button { code: BTN_LEFT, press: .Released })
+            let .Some(grab) = d.s.pointer.grab else { assert false; return }
+            bloodward.protocols.xdg_shell.on_toplevel(mut d.s, 7, .{ raw: 41 }, .Move { seat: .{ raw: 50 }, serial: grab.serial })
+            d.router.grant(mut d.s, mut d.session)
+            d.feed(.Move { dx: 30.0, dy: 20.0 })
+            let moved = d.geom(0)
+            assert d.router.seat_op is .MoveFloating(_) && moved == .{ x: g.x + 30.0, y: g.y + 20.0, ..g }
+            let _ = d.router.route(mut d.s, mut d.session, d.barrier, mice[1 - first], .{ ms: 9, ns: 0 }, .Button { code: BTN_LEFT, press: .Released })
+            assert d.router.seat_op is .Default && d.router.consumed.is_empty() && d.router.buttons.is_empty()
+            d.feed(.Move { dx: 5.0, dy: 5.0 })
+            assert d.geom(0) == moved
+        }
+    }
+}
+
+test "a client ends the drag of its own window, and of no other" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, XkbState, bloodward.ffi.Pango, std.os.Libc, std.Unsafe, std.sys.Host } {
+        let q = bloodward.ffi.queue_new()
+        defer std.hot.box_drop<bloodward.ffi.Batch>(q)
+        assert bloodward.wl.Shim.open(q) >= 0
+        defer bloodward.wl.Shim.close()
+        let d = op_desk(2)?
+        defer d.close()
+        d.run("floating_modifier none; [app_id=1] floating enable; [app_id=1] resize set 300 px 200 px; [app_id=1] move absolute position 400 300")
+        let g = d.geom(0)
+        d.place(g.x + 100.0, g.y + 80.0)
+        d.button(BTN_LEFT, .Pressed)
+        bloodward.wayland.pointer.wish(mut d.s, .Window { surface: 1, button: BTN_LEFT }, 21, 0)
+        d.router.grant(mut d.s, mut d.session)
+        bloodward.wayland.pointer.unwish(mut d.s, 22)
+        d.router.grant(mut d.s, mut d.session)
+        d.feed(.Move { dx: 30.0, dy: 20.0 })
+        let moved = d.geom(0)
+        assert d.router.seat_op is .MoveFloating(_) && moved == .{ x: g.x + 30.0, y: g.y + 20.0, ..g }
+        // Not lost when another window says the same in one batch.
+        for view in [21u64, 22] { bloodward.wayland.pointer.unwish(mut d.s, view) }
+        d.router.grant(mut d.s, mut d.session)
+        assert d.router.seat_op is .Default && d.s.pointer.unwished.is_empty() && d.s.pointer.cursor == .Default
+        d.feed(.Move { dx: 5.0, dy: 5.0 })
+        d.button(BTN_LEFT, .Released)
+        assert d.geom(0) == moved && d.router.consumed.is_empty() && d.s.pointer.held.is_empty()
     }
 }

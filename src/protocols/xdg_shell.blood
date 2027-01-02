@@ -81,6 +81,8 @@ struct Surface {
     fullscreen_output: Option<str> = .None // what the client asked for before it mapped
     size: (i32, i32) = zero_size()
     drawn: (i32, i32) = zero_size() // the window in the last commit
+    asked: u32 = 0 // the last configure that gave it a size
+    known: (i32, i32) = zero_size() // the last size that the tree heard of
     state: SurfaceState = .Unconstructed
     serials: Vec<u32> = []
     pending_ack: Option<u32> = .None
@@ -251,12 +253,13 @@ pub fn on_toplevel(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl
             }
             s.shell.surfaces[i].schedule()
         }
-        .Resize { edges, .. } => {
+        .Move { serial, .. } => if s.shell.surfaces[i].state is .Mapped(_) { bloodward.wayland.pointer.wish(mut s, .Serial { client, serial }, s.shell.surfaces[i].raw, 0) }
+        .Resize { serial, edges, .. } => {
             if !(edges == 0 || edges == 1 || edges == 2 || (edges >= 4 && edges <= 6) || (edges >= 8 && edges <= 10)) {
                 bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.XDG_TOPLEVEL_ERROR_INVALID_RESIZE_EDGE, c"invalid resize edge")
-            }
+            } else if edges != 0 && s.shell.surfaces[i].state is .Mapped(_) { bloodward.wayland.pointer.wish(mut s, .Serial { client, serial }, s.shell.surfaces[i].raw, edges) }
         }
-        _ => {} // Headless: no interactive move, resize or window menu; Sway does not minimize.
+        _ => {} // Sway has no window menu and does not minimize.
     }
 }
 
@@ -305,7 +308,7 @@ fn reset(mut x: Surface) {
     x.state = .AwaitingInitialCommit
     x.serials.clear()
     x.pending_ack = .None; x.acked = .None
-    x.parent = 0; x.title = .None; x.app_id = .None; x.flags = ToplevelFlags {}; x.fullscreen_output = .None; x.size = (0, 0); x.drawn = (0, 0)
+    x.parent = 0; x.title = .None; x.app_id = .None; x.flags = ToplevelFlags {}; x.fullscreen_output = .None; x.size = (0, 0); x.drawn = (0, 0); x.known = (0, 0)
     x.geometry = .None; x.pending_geometry = .None; x.min_size = (0, 0); x.max_size = (0, 0); x.size_limits = unset_limits()
 }
 
@@ -445,9 +448,11 @@ pub fn size_limits(shell: State, view: Option<u64>) -> ((i32, i32), (i32, i32)) 
 fn State.note_size(mut shell: State, i: u64, buffer: Option<(i32, i32)>) {
     let x = shell.surfaces[i]
     let (width, height) = if x.geometry is .Some(g) { (g.w, g.h) } else { buffer ?? (0, 0) }
-    if x.drawn == (width, height) { return }
+    // Until it answers the last size that it was given, it still obeys an older one. Sway takes that for a wish of
+    // the client, and so may undo a `resize`.
+    let news = !x.serials.contains(x.asked) && x.known != (width, height)
     shell.surfaces[i].drawn = (width, height)
-    shell.tell(i, .Resized { width, height })
+    if news { shell.surfaces[i].known = (width, height); shell.tell(i, .Resized { width, height }) }
 }
 
 /// Schedules a configure for each window whose state changed. `state` answers it for a view.
@@ -503,12 +508,20 @@ pub fn keep_size(mut shell: State, view: u64, size: (i32, i32)) {
     for x in mut shell.surfaces { if x.raw == view { x.size = size; x.schedule() } }
 }
 
+/// Whether the tree wants a window to have another size than it was last given, if any.
+pub fn outdated(shell: State, view: u64, width: i32, height: i32) -> bool { shell.surfaces.find({ x => x.raw == view }) is .Some(x) && x.size != zero_size() && x.size != (width, height) }
+
+/// The tree had no use for the size that it heard of. It counts if the window still has it when it knows better.
+pub fn unheard(mut shell: State, view: u64) { for x in mut shell.surfaces { if x.raw == view { x.known = zero_size() } } }
+
 /// Sends a window its new size at once and answers the serial, or `.None` if it is gone.
 pub fn resize(mut s: bloodward.wayland.State, view: u64, width: i32, height: i32) -> Option<u32> needs { bloodward.wl.Shim } {
     let .Some(i) = s.shell.surfaces.find_index { x => x.raw == view && x.state is .Mapped(_) } else { return .None }
     s.shell.surfaces[i].size = (width, height)
     s.shell.surfaces[i].schedule()
-    send(mut s, i)
+    let serial = send(mut s, i)
+    if serial is .Some(n) { s.shell.surfaces[i].asked = n }
+    serial
 }
 
 struct Configure {

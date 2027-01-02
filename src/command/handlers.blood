@@ -115,8 +115,9 @@ pub fn Session.tree_command(mut s: Session, verb: TreeVerb, words: [str], at: Ta
             },
             .AllowTearing => {
                 let k = view(s, at, "Tearing can only be allowed on views")?
-                // sway-quirk: sway/commands/allow_tearing.c:cmd_allow_tearing@88869399 `toggle` always denies.
-                let mode: bloodward.tree.Tearing = match Switch.parse(args[0]) { .On => .Allow, .Off | .Flip => .Deny }
+                // In Sway `toggle` always denies, whatever was set. ref: sway/commands/allow_tearing.c:cmd_allow_tearing
+                let allowed = s.tree.containers_map.get_view(k) is .Some(c) && c.options.tearing == .Allow
+                let mode: bloodward.tree.Tearing = match Switch.parse(args[0]) { .On => .Allow, .Off => .Deny, .Flip => if allowed { .Deny } else { .Allow } }
                 s.set_option(k) { mut o => o.tearing = mode }
             },
             .MaxRenderTime => {
@@ -694,10 +695,11 @@ test "tree commands reach the tree" {
             ("workspace --no-auto-back-and-forth back_and_forth", "1[] 7: x[]")
         ] { assert !s.run(line).contains("false") && sketch(s) == want && s.tree.check_invariants() is .None }
         let .Some(k) = s.views.lookup(2) else { assert false; return }
-        assert !s.run("[app_id=b] inhibit_idle focus, allow_tearing toggle, shortcuts_inhibitor disable, max_render_time 7, urgent deny, title_format <%title>").contains("false")
+        assert !s.run("[app_id=b] inhibit_idle focus, allow_tearing toggle, allow_tearing toggle, shortcuts_inhibitor disable, max_render_time 7, urgent deny, title_format <%title>").contains("false")
         let .Some(c) = s.tree.containers_map.get_view(k) else { assert false; return }
         let o = c.options
         assert o.idle == .Focus && o.tearing == .Deny && o.shortcuts == .Disable && o.max_render_time == 7 && o.urgent_requests == .Deny && s.tree.title_text(k) == "<b>"
+        assert !s.run("[app_id=b] allow_tearing toggle").contains("false") && s.tree.containers_map.get_view(k) is .Some(c) && c.options.tearing == .Allow
         assert s.run("[workspace=2] kill").contains("true") && s.closing == [1u64]
         // Words that no screen has room for must not overflow anything.
         for line in ["[all] floating enable, border pixel 99999999999, resize grow width 2147483647 px, resize shrink left -99999999999, move position 2147483647 -2147483648", "floating_maximum_size -1 x -1; [all] resize set 2147483647 2147483647, resize grow up 2147483647", "output * pos 2147483647 -2147483648; gaps inner all plus 2147483647"] {

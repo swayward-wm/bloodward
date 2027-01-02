@@ -298,6 +298,10 @@ priv fn start(args: command.Args) -> u8 needs { std.sys.Threads, xwayland.Platfo
         if fault is .Some(why) { std.sys.Stdio.eprintln("bloodward: self-test: $why"); return 1 }
         return 0
     }
+    if args.validate {
+        let .Some(path) = args.config else { std.sys.Stdio.eprintln("bloodward: --validate needs --config"); return 1 }
+        return if command.is_valid(path)? { 0 } else { 1 }
+    }
     let request = backend.drm.backend_request(std.sys.Env.var("WLR_BACKENDS"), std.sys.Env.var("WLR_HEADLESS_OUTPUTS"))
     boot(true, args.config, request)?
 }

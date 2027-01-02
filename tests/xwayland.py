@@ -16,6 +16,10 @@ import tempfile
 import time
 
 
+# `compat` also runs against Sway 1.12, to show that what it expects is Sway's.
+SWAY = sys.argv[1].endswith("/sway")
+
+
 def await_value(probe, timeout=10):
     until = time.monotonic() + timeout
     while time.monotonic() < until:
@@ -317,11 +321,13 @@ def selections(ipc, path, children):
                 send_selection(x, board_id, target, data, incr, targets_only=True, extra_targets=extra_targets)
                 await_value(lambda: mime in subprocess.run(["wl-paste", "--list-types", *flags], env=env, timeout=2,
                                                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.splitlines() or None)
-                with subprocess.Popen(["wl-paste", "--no-newline", "--type", mime, *flags],
-                                      env=env, stdout=subprocess.PIPE) as paste:
+                # Into a file: a pipe may hold as little as 4 KiB, and nobody reads it until all is sent.
+                with tempfile.TemporaryFile() as pasted, subprocess.Popen(
+                        ["wl-paste", "--no-newline", "--type", mime, *flags], env=env, stdout=pasted) as paste:
                     send_selection(x, board_id, target, data, incr)
-                    assert paste.communicate(timeout=5)[0] == data
-                    assert paste.returncode == 0
+                    assert paste.wait(timeout=5) == 0
+                    pasted.seek(0)
+                    assert pasted.read() == data
                 if incr:
                     with receive_together(ipc.parent / "wayland-1", [mime, other_mime]) as readers:
                         for atom, payload, reader in zip((target, *extra_targets), (b"first", b"second"), readers):
@@ -675,6 +681,187 @@ def manage_windows(ipc, path, children):
     until(lambda: not nodes())
 
 
+def compat(ipc, path, children):
+    """What i3's rules and commands do to X11 windows. It holds for Sway 1.12 as well, but where it says `SWAY`."""
+    x = X11(path)
+    # A client may look for an atom that only the window manager makes.
+    kind_names = ["NORMAL", "DIALOG", "UTILITY", "TOOLBAR", "SPLASH", "MENU", "DROPDOWN_MENU", "POPUP_MENU", "TOOLTIP", "NOTIFICATION", "DOCK", "DESKTOP", "COMBO", "DND"]
+    for name in [f"_NET_WM_WINDOW_TYPE_{kind}" for kind in kind_names] + ["_NET_WM_STRUT_PARTIAL", "_NET_WM_ICON", "_NET_STARTUP_ID", "_NET_WM_STATE_HIDDEN", "WM_CHANGE_STATE", "WM_SIZE_HINTS"]:
+        assert struct.unpack_from("<I", x.ask(16, 1, struct.pack("<HH", len(name), 0) + name.encode()), 8)[0], name
+    assert x.atom("_NET_WM_MOVERESIZE") in x.get(x.root, "_NET_SUPPORTED")
+
+    def command(text, ok=True):
+        run_command(ipc, text, ok)
+
+    def until(probe):
+        await_value(lambda: True if probe() else None, timeout=5)
+
+    def node(window):
+        return await_value(lambda: x11_nodes(ipc).get(window))
+
+    def opened(*args, **properties):
+        """A window that is in the tree. wlroots loses about 1 map in 25, and then another window has to do."""
+        while True:
+            window, until = x.window(*args, **properties), time.monotonic() + (1 if SWAY else 10)
+            while time.monotonic() < until:
+                if window in x11_nodes(ipc):
+                    return window
+                time.sleep(0.02)
+            assert SWAY, "the window never came"
+            x.send(4, 0, struct.pack("<I", window))
+
+    def content(window):
+        n = node(window)
+        rect, inner = n["rect"], n["window_rect"]
+        return rect["x"] + inner["x"], rect["y"] + inner["y"], inner["width"], inner["height"]
+
+    def workspaces():
+        return json.loads(ipc_request(ipc, 1))
+
+    def place(window):
+        """The workspace that has the window, or `__i3_scratch`."""
+        def find(n, at=None):
+            at = n["name"] if n["type"] == "workspace" else at
+            return at if n["window"] == window else next(filter(None, (find(c, at) for c in n["nodes"] + n["floating_nodes"])), None)
+        return find(json.loads(ipc_request(ipc, 4)))
+
+    def here():
+        return next(w["name"] for w in workspaces() if w["focused"])
+
+    def close(*windows):
+        for window in windows:
+            x.send(4, 0, struct.pack("<I", window))
+        until(lambda: not set(windows) & set(x11_nodes(ipc)))
+
+    def kinds(*names):
+        return X11.ATOM, [x.atom(f"_NET_WM_WINDOW_TYPE_{name}") for name in names]
+
+    def sizes(flags, low=(0, 0), high=(0, 0)):
+        return "WM_SIZE_HINTS", [flags, 0, 0, 0, 0, *low, *high] + [0] * 9
+
+    # Rules by every X11 criterion, before the map and after a change.
+    for rule in ['for_window [class="^Rule$" instance="^one$"] mark --add by-class', "for_window [class=Rule instance=one] floating enable", "for_window [class=Rule instance=one] border none",
+                 'for_window [window_role="^editor$"] mark --add by-role', "for_window [window_type=utility] mark --add by-type",
+                 'for_window [title="^late$"] mark --add by-title', 'assign [class="^Away$"] workspace number 5', 'assign [window_role="^far$"] 6']:
+        command(rule)
+    ruled = opened(b"ruled", b"one\0Rule\0", WM_WINDOW_ROLE=(X11.STRING, b"editor"))
+    other = opened(b"other", b"two\0Rule\0", _NET_WM_WINDOW_TYPE=kinds("UTILITY"))
+    if SWAY:  # for the same reason
+        x.set(ruled, "WM_WINDOW_ROLE", X11.STRING, b"editor")
+        until(lambda: len(node(ruled)["marks"]) == 2)
+    assert (node(ruled)["type"], node(ruled)["border"], sorted(node(ruled)["marks"])) == ("floating_con", "none", ["by-class", "by-role"])
+    assert (node(other)["type"], node(other)["marks"]) == ("floating_con", ["by-type"])
+    x.set(other, "WM_NAME", X11.STRING, b"late")
+    until(lambda: node(other)["marks"] == ["by-type", "by-title"])
+    x.set(other, "WM_CLASS", X11.STRING, b"one\0Rule\0")
+    until(lambda: node(other)["marks"] == ["by-type", "by-title", "by-class"])
+    away, far = opened(b"away", b"a\0Away\0"), opened(b"far", WM_WINDOW_ROLE=(X11.STRING, b"far"))
+    # wlroots does not read a role that was there before the map. ref: wlroots/xwayland/xwm.c:xwayland_surface_associate
+    assert (place(away), "6" if SWAY else place(far), here()) == ("5", "6", "1") and not node(away)["visible"] and not node(away)["focused"]
+    close(ruled, other, away, far)
+
+    # What floats by itself, and what IPC calls it.
+    both, low = (1 << 4 | 1 << 5), 1 << 4
+    for properties, floats, kind in [
+            ({}, False, None), ({"WM_NORMAL_HINTS": sizes(both, (200, 100), (200, 100))}, True, None), ({"WM_NORMAL_HINTS": sizes(both, (200, 100), (900, 100))}, True, None),
+            ({"WM_NORMAL_HINTS": sizes(both, (200, 100), (900, 800))}, False, None), ({"WM_NORMAL_HINTS": sizes(low, (200, 100))}, False, None),
+            ({"_NET_WM_STATE": (X11.ATOM, [x.atom("_NET_WM_STATE_MODAL")])}, True, None), ({"WM_TRANSIENT_FOR": (X11.WINDOW, [x.root])}, False, None),
+            ({"_NET_WM_WINDOW_TYPE": kinds("DOCK", "DIALOG")}, True, "unknown"), *[({"_NET_WM_WINDOW_TYPE": kinds(k)}, f, k.lower() if known else "unknown") for k, f, known in [
+                ("NORMAL", False, True), ("DIALOG", True, True), ("UTILITY", True, True), ("TOOLBAR", True, True), ("SPLASH", True, True), ("MENU", False, True), ("DROPDOWN_MENU", False, True),
+                ("POPUP_MENU", False, True), ("TOOLTIP", False, True), ("NOTIFICATION", False, True), ("DOCK", False, False), ("DESKTOP", False, False), ("COMBO", False, False), ("DND", False, False)]]]:
+        if SWAY and "_NET_WM_STATE" in properties:  # wlroots may write over what the client asked for before it reads that
+            continue
+        window = opened(b"kind", size=(200, 100), **properties)
+        n = node(window)
+        assert (n["type"] == "floating_con", n["window_properties"].get("window_type")) == (floats, kind), (properties, n)
+        assert n["window_properties"].get("transient_for") is None
+        if floats:
+            until(lambda: x.box(window) == content(window))
+            assert x.box(window)[2:] == (200, 100)
+        close(window)
+
+    # Who asks for the focus gets what `focus_on_window_activation` says, and `urgent` ends with the focus.
+    a, b = opened(b"a", b"a\0A\0"), opened(b"b", b"b\0B\0")
+    for policy, shown, focus, urgent in [("none", True, False, False), ("urgent", True, False, True), ("focus", True, True, False), ("smart", True, True, False),
+                                         ("none", False, False, False), ("urgent", False, False, True), ("focus", False, True, False), ("smart", False, False, True)]:
+        command(f"focus_on_window_activation {policy}; [id={b}] focus")
+        if not shown:
+            command(f"[id={a}] move to workspace 2; [id={b}] focus")
+        until(lambda: x.focus() == b)
+        x.message(a, "_NET_ACTIVE_WINDOW", 1)
+        x.box(a)
+        if focus or urgent:
+            until(lambda: node(a)["focused"] == focus and node(a)["urgent"] == urgent)
+        else:
+            time.sleep(0.2)
+        assert (node(a)["focused"], node(a)["urgent"]) == (focus, urgent), (policy, shown)
+        command(f"[id={a}] focus")
+        until(lambda: x.focus() == a)
+        if node(a)["urgent"]:  # until `force_display_urgency_hint` is over
+            until(lambda: not node(a)["urgent"])
+        if not shown:
+            command(f"[id={a}] move to workspace 1; workspace 1")
+    command(f"[id={b}] focus")
+    x.set(a, "WM_HINTS", "WM_HINTS", [1 << 8] + [0] * 8)
+    until(lambda: node(a)["urgent"])
+    x.set(a, "WM_HINTS", "WM_HINTS", [0] * 9)
+    until(lambda: not node(a)["urgent"])
+    x.set(a, "WM_HINTS", "WM_HINTS", [1 << 8] + [0] * 8)
+    until(lambda: node(a)["urgent"])
+    command("[urgent=latest] focus")
+    until(lambda: x.focus() == a and not node(a)["urgent"])
+    close(a, b)
+
+    # Where commands put a window is where X11 has it, with the topmost one that shows on top.
+    a, b = opened(b"a", b"a\0A\0"), opened(b"b", b"b\0B\0")
+    def laid_out(*windows):
+        until(lambda: all(x.box(w) == content(w) for w in windows))
+    for layout in ["tabbed", "stacking"]:
+        command(f"[id={a}] focus; layout {layout}")
+        until(lambda: x.box(a) == x.box(b))
+        laid_out(a, b)
+        for window, hidden in [(b, a), (a, b)]:
+            command(f"[id={window}] focus")
+            until(lambda: x.focus() == window and x.stacking().index(window) > x.stacking().index(hidden))
+            assert node(window)["visible"] and not node(hidden)["visible"]
+    command(f"[id={a}] focus; layout splith; resize set width 30 ppt")
+    until(lambda: abs(x.box(a)[2] - (x.box(a)[2] + x.box(b)[2]) * 0.3) < 8)
+    laid_out(a, b)
+    command("layout toggle split; resize grow height 50 px")
+    laid_out(a, b)
+    full = x.atom("_NET_WM_STATE_FULLSCREEN")
+    for how in ["fullscreen", "fullscreen toggle global"]:
+        command(f"[id={a}] {how}")
+        until(lambda: full in x.get(a, "_NET_WM_STATE"))
+        until(lambda: x.box(a)[:2] == (0, 0) and x.stacking().index(a) > x.stacking().index(b))
+        laid_out(a)
+        command(f"[id={a}] {how}")
+        until(lambda: full not in x.get(a, "_NET_WM_STATE"))
+    command(f"[id={a}] floating enable; [id={a}] resize set 400 px 250 px; [id={a}] move absolute position 120 90")
+    until(lambda: abs(x.box(a)[2] - 400) < 8 and x.stacking().index(a) > x.stacking().index(b))
+    laid_out(a)
+    # Without a button down there is nothing to drag with.
+    before = x.box(a)
+    for direction in range(12):
+        x.message(a, "_NET_WM_MOVERESIZE", 130, 100, direction, 1, 1)
+    if not SWAY:  # Sway starts one all the same
+        ipc_request(ipc, 7)
+        assert x.box(a) == before == content(a)
+    command(f"[id={a}] move scratchpad")
+    # The focus goes to the group that `b` is in. Nobody has the keyboard then, but Sway tells `b` that it has.
+    until(lambda: x.focus() == (b if SWAY else 1) and place(a) == "__i3_scratch")
+    command("scratchpad show")
+    until(lambda: x.focus() == a and place(a) == "1" and node(a)["visible"])
+    laid_out(a)
+    command(f"[id={a}] move to workspace 3")
+    until(lambda: x.focus() not in (0, a) and place(a) == "3")
+    command("workspace 3")
+    until(lambda: x.focus() == a and x.get(x.root, "_NET_ACTIVE_WINDOW") == [a] and not node(b)["visible"])
+    close(a, b)
+    assert not x.errors, x.errors
+    x.conn.close()
+
+
 def run(mode, blocked, fake=None, expected=None, clean_exit=False, reload=False, ignore_sigchld=False, scenario=None):
     with tempfile.TemporaryDirectory(prefix="bw-xwl-") as temp:
         root = Path(temp)
@@ -728,7 +915,7 @@ def run(mode, blocked, fake=None, expected=None, clean_exit=False, reload=False,
                 assert number != blocked
                 path = Path(f"/tmp/.X11-unix/X{number}")
                 lock = Path(f"/tmp/.X{number}-lock")
-                assert path.is_socket() and lock.read_text() == f"{server.pid:10d}\n"
+                assert path.is_socket() and lock.read_text() == f"{server.pid:10d}" + ("\0" if SWAY else "\n")
                 if expected is not None:
                     assert number == expected, f"did not reclaim stale display :{expected} (got :{number})"
                 if fake and fake.startswith("hung"):
@@ -839,7 +1026,7 @@ else:
     sys.exit("no free display for the test")
 try:
     cases = sys.argv[2:] or ["disable", "enable", "force", "crash", "exit-zero", "ignored-sigchld",
-                           "hung-signal", "hung-timeout", "stale", "clean", "reload", "windows", "selections", "stalled"]
+                           "hung-signal", "hung-timeout", "stale", "clean", "reload", "windows", "compat", "selections", "stalled"]
     for case in cases:
         if case == "stale":
             # Reuse the exact slot we acquired above; never overwrite a foreign lock or socket.
@@ -861,6 +1048,8 @@ try:
             run("enable", blocked, clean_exit=True)
         elif case == "windows":
             run("enable", blocked, scenario=manage_windows)
+        elif case == "compat":
+            run("enable", blocked, scenario=compat)
         elif case == "selections":
             run("enable", blocked, scenario=selections)
         elif case == "stalled":

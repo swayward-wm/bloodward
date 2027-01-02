@@ -394,9 +394,12 @@ priv fn SessionConfig.output_part(c: SessionConfig, mut o: OutputConfig, name: s
             o.transform = .Some(turn)
             return if relative { 2 } else { 1 }
         },
+        // Only `allow_tearing` toggles without an output that is there, and then it is on. In Sway it always is.
+        // ref: sway/commands/output/allow_tearing.c
         "power" | "dpms" | "adaptive_sync" | "allow_tearing" | "hdr" => {
             let was = false
-            if std.text.eq_ignore_ascii_case(value, "toggle") && key != "allow_tearing" {
+            if key == "allow_tearing" { was = if now is .Some(old) { old.allow_tearing ?? false } else { false } }
+            else if std.text.eq_ignore_ascii_case(value, "toggle") {
                 if all { fail bloodward.tree.Refused.Invalid("Cannot apply toggle to all outputs") }
                 let .Some(old) = now else { fail bloodward.tree.Refused.Failure("Cannot apply toggle to unknown output ${o.selector}") }
                 was = match key { "adaptive_sync" => old.adaptive_sync ?? false, "hdr" => old.hdr ?? false, _ => old.power ?? true }
@@ -897,7 +900,9 @@ test "command output settings parse into typed fields, and a refused one keeps n
     c.output(raw_words("HEADLESS-1 hdr toggle allow_tearing toggle"), physical)?
     r = output_rule(c, "HEADLESS-1", "Acme")
     assert r.subpixel == .Some(.None) && r.color_profile == .Some(.Icc { path: "/x.icc" }) && r.scale_filter == .Some(.Nearest)
-    assert r.max_render_time == .Some(0) && r.adaptive_sync == .Some(false) && r.hdr == .Some(false) && r.allow_tearing == .Some(true) && r.background == .Some(.Solid(.{ rgba: 0x0a0b0cff }))
+    assert r.max_render_time == .Some(0) && r.adaptive_sync == .Some(false) && r.hdr == .Some(false) && r.allow_tearing == .Some(false) && r.background == .Some(.Solid(.{ rgba: 0x0a0b0cff }))
+    c.output(raw_words("HEADLESS-1 allow_tearing toggle"), physical)?
+    assert output_rule(c, "HEADLESS-1", "Acme").allow_tearing == .Some(true)
     // ref: sway/commands/output/transform.c, wlroots/types/output/transform.c:wlr_output_transform_compose
     for (old, by, way, want) in [(Transform.Normal, "90", "clockwise", Transform.Turn90), (.Turn90, "90", "anticlockwise", .Normal), (.Flipped90, "90", "clockwise", .Flipped), (.Flipped, "90", "anticlockwise", .Flipped90), (.Turn270, "flipped", "clockwise", .Flipped270)] {
         c.outputs = [.{ selector: "HEADLESS-1", transform: .Some(old) }]

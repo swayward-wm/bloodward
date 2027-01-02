@@ -34,7 +34,12 @@ priv fn Wheel.turn(mut w: Wheel, value120: i32, value: f64) -> Click {
 
 @derive(Copy) struct Held { button: u32, times: u32 }
 /// The press that began an implicit grab. Its serial lets the client start a drag, a move or a resize.
-@derive(Copy) struct Grab { button: u32, serial: u32 }
+/// `lock_gen` is the lock generation that it is from, or nothing if the session was locked.
+@derive(Copy, Eq) pub struct Grab { button: u32, serial: u32, lock_gen: Option<u64> }
+/// A client asks to drag its window, or the window's `edges`: 1 is the top, 2 the bottom, 4 the left and 8 the right.
+@derive(Copy) pub struct Wish { pub view: u64, pub edges: u32, pub grab: Grab }
+/// How a client names the press that it drags with. X11 has no serials, but names the window that was pressed, and the button or 0.
+@derive(Copy) pub enum Claim { Serial { client: u64, serial: u32 }, Window { surface: u64, button: u32 } }
 
 /// What to draw at the pointer.
 @derive(Copy, Eq) pub enum Cursor {
@@ -53,6 +58,9 @@ pub struct State {
     entered: u32 = 0
     held: Vec<Held> = []
     grab: Option<Grab> = .None
+    /// The input router takes it, and the views whose drag has to end.
+    pub wish: Option<Wish> = .None
+    pub unwished: Vec<u64> = []
     wheels: [Wheel; 2] = [Wheel {}, Wheel {}]
     /// The pointers that got an event since the last frame, and those that got an `axis_source`.
     unframed: Vec<u64> = []
@@ -186,8 +194,28 @@ pub fn button(mut s: bloodward.wayland.State, time: u32, button: u32, press: blo
     }
     let .Some(f) = heard(mut s) else { return }
     let serial = s.seat.serial_for(f.client)
-    if press == .Pressed && s.pointer.held.len() == 1 { s.pointer.grab = .Some(Grab { button, serial }) }
+    if press == .Pressed && s.pointer.held.len() == 1 { s.pointer.grab = .Some(Grab { button, serial, lock_gen: if s.lock_gate.allows_normal() { .Some(s.lock_gate.lock_gen) } else { .None } }) }
     for p in s.pointer.objects { if p.client == f.client { bloodward.wl.WlPointer { raw: p.raw }.send_button(serial, time, button, press.code()); note(mut s.pointer.unframed, p.raw) } }
+}
+
+/// Whether a window may be dragged with this press: it is still down, and alone, and no lock was there then or since.
+fn holds(s: bloodward.wayland.State, grab: Grab) -> bool {
+    s.pointer.grab == .Some(grab) && s.pointer.held.len() == 1 && s.lock_gate.allows_normal() && grab.lock_gen == .Some(s.lock_gate.lock_gen)
+}
+/// Only who saw the button go down may drag, and only until it is up.
+/// ref: sway/desktop/xdg_shell.c:handle_request_move, sway/desktop/xwayland.c:handle_request_move
+pub fn wish(mut s: bloodward.wayland.State, claim: Claim, view: u64, edges: u32) {
+    let (.Some(grab), .Some(f)) = (s.pointer.grab, s.pointer.focus) else { return }
+    let saw = match claim {
+        .Serial { client, serial } => f.client == client && serial == grab.serial,
+        .Window { surface, button } => f.surface.raw == surface && (button == 0 || button == grab.button),
+    }
+    if saw && holds(s, grab) { s.pointer.wish = .Some(.{ view, edges, grab }) }
+}
+/// Ends the drag of a window, whether it has begun or not.
+pub fn unwish(mut s: bloodward.wayland.State, view: u64) {
+    if s.pointer.wish is .Some(w) && w.view == view { s.pointer.wish = .None }
+    if !s.pointer.unwished.contains(view) { s.pointer.unwished.push(view) }
 }
 
 /// The button that `origin` holds down, if it is the only one and its press had this serial. `count`
@@ -257,7 +285,7 @@ test "pointer wheel gathers fine steps into whole clicks" {
 test "pointer grab ends with its own button, whatever else is held" {
     let p = State.new()
     assert p.count(1, .Pressed)
-    p.grab = .Some(Grab { button: 1, serial: 5 })
+    p.grab = .Some(Grab { button: 1, serial: 5, lock_gen: .Some(0) })
     assert p.count(2, .Pressed) && p.count(2, .Released) && p.grab is .Some(_)
     assert p.count(2, .Pressed) && p.count(1, .Released)
     assert p.grab is .None && p.held.len() == 1

@@ -10,6 +10,8 @@ pub const VERSION: str = "0.1.0"
 pub struct Args {
     /// Specify a config file.
     @cli.Command(short: "c", value_name: "config") pub config: Option<str>
+    /// Check the validity of the config file, then quit.
+    @cli.Command(short: "C") pub validate: bool
     /// Show the version number and quit.
     @cli.Command(short: "v") pub version: bool
     /// Print the IPC socket path from SWAYSOCK, then quit.
@@ -154,7 +156,10 @@ pub fn Session.sync(mut s: Session, mut shell: bloodward.protocols.xdg_shell.Sta
             .Map { from: .X11 { pid, width, height, .. }, .. } => (pid, (width, height)),
             _ => (0i32, (0i32, 0i32)),
         }
-        if u.change is .Resized { width, height } { if s.client_resized(u.view, width, height, mut b, now) { bloodward.protocols.xdg_shell.keep_size(mut shell, u.view, (width, height)) } }
+        if u.change is .Resized { width, height } {
+            if s.resizes(shell, u.view) { bloodward.protocols.xdg_shell.unheard(mut shell, u.view) }
+            else if s.client_resized(u.view, width, height, mut b, now) { bloodward.protocols.xdg_shell.keep_size(mut shell, u.view, (width, height)) }
+        }
         try { s.follow(u, pid, size, mut b, now)? } catch { e => std.sys.Stdio.eprintln("bloodward: cannot update a window: $e") }
     }
     s.settle(now)
@@ -164,6 +169,10 @@ pub fn Session.sync(mut s: Session, mut shell: bloodward.protocols.xdg_shell.Sta
 priv fn natural_size(shell: bloodward.protocols.xdg_shell.State, view: u64) -> (i32, i32) {
     for x in shell.surfaces { if x.raw == view { return x.drawn } }
     (0, 0)
+}
+/// Whether a window is to get a size that it has not heard of. Then what it drew is out of date.
+fn Session.resizes(s: Session, shell: bloodward.protocols.xdg_shell.State, view: u64) -> bool {
+    s.views.lookup(view) is .Some(k) && s.tree.containers_map.get_view(k) is .Some(c) && bloodward.protocols.xdg_shell.outdated(shell, view, c.pending.content.width.to_i32(), c.pending.content.height.to_i32())
 }
 /// A floating window takes the size that its client draws. The client needs no configure for that, so
 /// whatever changed before goes out first. Answers whether the window had a size on screen to change.
@@ -1406,5 +1415,34 @@ test "GET_TREE projects a floating stack as Sway does" {
         ] { assert json.contains(want) }
         assert bloodward.ipc.query(s, bloodward.ipc.GET_MARKS, "") == .Some(r#"["m-one","m-two"]"#)
         assert bloodward.ipc.query(s, 99, "") is .None
+    }
+}
+
+test "a window that still draws an older size does not undo a resize" {
+    provide { bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
+        let outputs = two_outputs()
+        let (s, b) = (Session.open(.None, mut outputs)?, bloodward.tree.Barrier.new())
+        defer bloodward.tree.Barrier.close(move b, mut s.tree)
+        s.map(2, 1, (400, 300), "dialog", "app", false, .None, .Fixed)?
+        assert !s.run("border none").contains("false") // the frame is as large as the content
+        let .Some(k) = s.views.lookup(2) else { assert false; return }
+        let shell = bloodward.protocols.xdg_shell.State { surfaces: [.{ raw: 2, wl: 3, base: 4, role: 5, state: .Mapped(.Idle), size: (400, 300), known: (400, 300), asked: 9 }] }
+        // What runs first, the width that the last configure had, whether the client has answered that, the width
+        // that it draws, and the width that the window then has.
+        let steps: Vec<(str, i32, bool, i32, f64)> = [
+            ("", 400, true, 420, 420.0), ("", 420, true, 420, 420.0) // it likes another size better
+            ("resize set 500 px 300 px", 420, true, 430, 500.0) // the new size is yet to go out
+            ("", 500, false, 430, 500.0), ("", 500, true, 430, 430.0) // the same size counts once it is the answer
+            ("resize set 600 px 300 px", 600, false, 500, 600.0), ("", 600, false, 430, 600.0), ("", 600, true, 600, 600.0) // it obeys, one after the other
+            ("resize set 700 px 300 px", 700, false, 600, 700.0), ("", 700, true, 600, 700.0) // it never draws another size, and gets the room all the same
+        ]
+        for (line, told, answered, drawn, want) in steps {
+            if !line.is_empty() { assert !s.run(line).contains("false") }
+            shell.surfaces[0].size = (told, 300)
+            shell.surfaces[0].serials = if answered { [] } else { [9] }
+            shell.note_size(0, .Some((drawn, 300)))
+            s.sync(mut shell, mut b, 0)
+            assert s.tree.containers_map.get_view(k) is .Some(c) && c.pending.content.width == want
+        }
     }
 }

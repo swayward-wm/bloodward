@@ -9,11 +9,11 @@ namespace bloodward.xwayland.xwm
     WmProtocols, WmDeleteWindow, WmTakeFocus, WmState, WmClass, WmName, WmWindowRole, WmHints, WmNormalHints, WmTransientFor, WmS0
     Utf8String, MotifWmHints, WlSurfaceId, WlSurfaceSerial
     Clipboard, Targets, Incr, Text, SelectionProperty, ResourceManager, Timestamp
-    NetSupported, NetSupportingWmCheck, NetActiveWindow, NetCloseWindow, NetClientList, NetClientListStacking, NetWmName, NetWmPid, NetWmState, NetWmWindowType
+    NetSupported, NetSupportingWmCheck, NetActiveWindow, NetCloseWindow, NetClientList, NetClientListStacking, NetWmName, NetWmPid, NetWmState, NetWmWindowType, NetWmMoveresize
     Fullscreen, Modal, DemandsAttention, Focused, MaximizedVert, MaximizedHorz
     Type(bloodward.tree.WindowType), XResPid
 }
-const ATOMS: [(Atom, std.ffi.CStr); 51] = [
+const ATOMS: [(Atom, std.ffi.CStr); 52] = [
     (.WmProtocols, c"WM_PROTOCOLS"), (.WmDeleteWindow, c"WM_DELETE_WINDOW"), (.WmTakeFocus, c"WM_TAKE_FOCUS"), (.WmState, c"WM_STATE")
     (.WmClass, c"WM_CLASS"), (.WmName, c"WM_NAME"), (.WmWindowRole, c"WM_WINDOW_ROLE"), (.WmHints, c"WM_HINTS"), (.WmNormalHints, c"WM_NORMAL_HINTS")
     (.WmTransientFor, c"WM_TRANSIENT_FOR"), (.WmS0, c"WM_S0"), (.Utf8String, c"UTF8_STRING"), (.MotifWmHints, c"_MOTIF_WM_HINTS")
@@ -26,6 +26,7 @@ const ATOMS: [(Atom, std.ffi.CStr); 51] = [
     (.NetWmState, c"_NET_WM_STATE"), (.Fullscreen, c"_NET_WM_STATE_FULLSCREEN"), (.Modal, c"_NET_WM_STATE_MODAL")
     (.DemandsAttention, c"_NET_WM_STATE_DEMANDS_ATTENTION"), (.Focused, c"_NET_WM_STATE_FOCUSED")
     (.MaximizedVert, c"_NET_WM_STATE_MAXIMIZED_VERT"), (.MaximizedHorz, c"_NET_WM_STATE_MAXIMIZED_HORZ"), (.NetWmWindowType, c"_NET_WM_WINDOW_TYPE")
+    (.NetWmMoveresize, c"_NET_WM_MOVERESIZE")
     (.Type(.Normal), c"_NET_WM_WINDOW_TYPE_NORMAL"), (.Type(.Dialog), c"_NET_WM_WINDOW_TYPE_DIALOG"), (.Type(.Utility), c"_NET_WM_WINDOW_TYPE_UTILITY")
     (.Type(.Toolbar), c"_NET_WM_WINDOW_TYPE_TOOLBAR"), (.Type(.Splash), c"_NET_WM_WINDOW_TYPE_SPLASH"), (.Type(.Menu), c"_NET_WM_WINDOW_TYPE_MENU")
     (.Type(.DropdownMenu), c"_NET_WM_WINDOW_TYPE_DROPDOWN_MENU"), (.Type(.PopupMenu), c"_NET_WM_WINDOW_TYPE_POPUP_MENU"), (.Type(.Tooltip), c"_NET_WM_WINDOW_TYPE_TOOLTIP")
@@ -33,6 +34,13 @@ const ATOMS: [(Atom, std.ffi.CStr); 51] = [
     (.Type(.Dnd), c"_NET_WM_WINDOW_TYPE_DND")
 ]
 const FIRST_FEATURE: u64 = 23
+/// Names that mean nothing to us, but a client may look one up without making it, and give up if it is not there.
+/// Those of Xdnd are not here, as we cannot do that. ref: wlroots/xwayland/xwm.c:atom_map
+const NAMES: [std.ffi.CStr; 21] = [
+    c"_NET_WM_WINDOW_TYPE_DOCK", c"_NET_WM_STRUT_PARTIAL", c"_NET_WM_ICON", c"_NET_WM_PING", c"_NET_WM_CM_S0", c"_NET_WM_WINDOW_OPACITY", c"_NET_WORKAREA"
+    c"_NET_WM_STATE_HIDDEN", c"_NET_WM_STATE_STICKY", c"_NET_WM_STATE_SHADED", c"_NET_WM_STATE_SKIP_TASKBAR", c"_NET_WM_STATE_SKIP_PAGER", c"_NET_WM_STATE_ABOVE", c"_NET_WM_STATE_BELOW"
+    c"_NET_STARTUP_ID", c"_NET_STARTUP_INFO", c"_NET_STARTUP_INFO_BEGIN", c"WM_CHANGE_STATE", c"WM_SIZE_HINTS", c"CLIPBOARD_MANAGER", c"DELETE"
+]
 /// What `Window.learn` understands.
 const PROPERTIES: [Atom; 12] = [.WmClass, .WmName, .NetWmName, .WmWindowRole, .WmTransientFor, .WmProtocols, .WmHints, .WmNormalHints, .MotifWmHints, .NetWmState, .NetWmWindowType, .NetWmPid]
 // Atoms that every X11 server has.
@@ -41,7 +49,7 @@ const XA_WINDOW: u32 = 33
 
 // ---- the connection
 
-@derive(Copy) pub struct Wm { pub conn: bloodward.ffi.XcbConnection, root: u32, owner: u32, ids: [u32; 51], selection_event: u8, res: bool }
+@derive(Copy) pub struct Wm { pub conn: bloodward.ffi.XcbConnection, root: u32, owner: u32, ids: [u32; 52], selection_event: u8, res: bool }
 fn Wm.id(wm: Wm, a: Atom) -> u32 { for i in 0..ATOMS.len() { if ATOMS[i].0 == a { return wm.ids[i] } }; 0 }
 fn Wm.atom(wm: Wm, id: u32) -> Option<Atom> { for i in 0..ATOMS.len() { if wm.ids[i] == id { return .Some(ATOMS[i].0) } }; .None }
 
@@ -78,10 +86,11 @@ pub fn connect(move fd: std.os.Fd, mode: bloodward.xwayland.Mode) -> Wm needs { 
     if root == 0 { fail bloodward.xwayland.StartError.WmSetup }
     checked(c, bloodward.ffi.Xcb.change_window_attributes_checked(c, root, CW_EVENT_MASK, [1 << 20 | 1 << 19]))? // SubstructureRedirect, SubstructureNotify
     checked(c, bloodward.ffi.Xcb.redirect_subwindows_checked(c, root, 1))? // manually: we paint them
-    let ids = [0u32; 51]
+    let ids = [0u32; 52]
     let asked: Vec<bloodward.ffi.XcbCookie> = []
     for (_, name) in ATOMS { asked.push(bloodward.ffi.Xcb.intern_atom(c, 0, name.len().to_u16(), name)) }
     for i in 0..asked.len() { if bloodward.ffi.Xcb.intern_atom_reply(c, asked[i], .None) is .Some(reply) { ids[i] = bloodward.ffi.Xcb.reply_atom(reply) } } // `reply_atom` frees it
+    for name in NAMES { bloodward.ffi.Xcb.discard_reply(c, bloodward.ffi.Xcb.intern_atom(c, 0, name.len().to_u16(), name).sequence) }
     if ids.any({ id => id == 0 }) { fail bloodward.xwayland.StartError.WmSetup }
     // In lazy mode the WM must not count as an active client, or -terminate never fires.
     let (xfixes, selection_event) = extension(c, c"XFIXES")
@@ -148,6 +157,9 @@ fn no_limits() -> ((i32, i32), (i32, i32)) { ((0, 0), (0, 0)) }
 /// Who should have the X11 focus. Under a lock that is not even the window under the pointer.
 @derive(Copy, Eq) enum Goal { Nobody, Locked, Window(u32) }
 
+/// Why an unmanaged window should get the keyboard.
+@derive(Copy, Eq) enum Plea { Mapped, Asked }
+
 /// What a full socket held up.
 @derive(Copy) enum Late { Place(bloodward.tree.Rect), Close }
 
@@ -177,8 +189,8 @@ pub struct State {
     /// The socket is full: Xwayland does not read. Nothing may be sent until it does.
     pub stuck: bool = false
     late: Vec<(u32, Late)> = []
-    /// An unmanaged window that just mapped and wants the keyboard. The input router takes it.
-    pub fresh: Option<bloodward.wl.WlSurface> = .None
+    /// Who wants the keyboard, and the last one gets it. See `take_fresh`.
+    fresh: Vec<(u32, Plea)> = []
     /// Xcb may hold more events that no poll would report.
     pub behind: bool = false
 }
@@ -224,6 +236,8 @@ fn Window.wants_keys(w: Window) -> bool { !w.facts.types.any({ t => t is .Combo 
 
 // Retain the XWM focus policy: XRes fills in reported identity, not permission to claim focus.
 fn State.pid_of(x: State, window: u32) -> i32 { if x.windows.get_view(window) is .Some(w) { w.client_pid } else { 0 } }
+/// Whether two windows say that they are of one process.
+priv fn State.kin(x: State, a: u32, b: u32) -> bool { x.pid_of(a) != 0 && x.pid_of(a) == x.pid_of(b) }
 fn Window.pid(w: Window) -> i32 { if w.client_pid > 0 { w.client_pid } else { w.res_pid } }
 fn Window.title(w: Window) -> str { w.net_name.clone() ?? w.wm_name.clone() ?? "" }
 /// The window that this one is a dialog of, unless that would make a circle.
@@ -281,8 +295,8 @@ priv fn show(mut s: bloodward.wayland.State, window: u32, surface: u64) {
     set_stage(mut s, window, .Shown { surface })
     let (.Some(w), .Some(facts)) = (s.xwm.windows.get_view(window), s.xwm.facts(window)) else { return }
     if w.ownership == .Unmanaged {
-        if w.wants_keys() { s.xwm.fresh = .Some(.{ raw: surface }) }
         s.xwm.menus.push(window)
+        plead(mut s, window, .Mapped)
         s.xwm.sort_menus(window)
         return
     }
@@ -301,6 +315,26 @@ priv fn hide(mut s: bloodward.wayland.State, window: u32) {
     report(mut s, window, .Unmap)
     s.xwm.clients.retain { k => k != window }
     s.xwm.menus.retain { k => k != window }
+    s.xwm.fresh.retain { f => f.0 != window }
+    s.pointer.unwished.retain { view => view != view_of(window) }
+}
+/// A lock turns this down, so that nothing from then can take the keyboard after it.
+priv fn plead(mut s: bloodward.wayland.State, window: u32, why: Plea) {
+    if !s.lock_gate.allows_normal() || !s.xwm.menus.contains(window) { return }
+    s.xwm.fresh.retain { f => f != (window, why) }
+    s.xwm.fresh.push((window, why))
+}
+/// The unmanaged window that gets the keyboard now. One that asks may only take it from a window of its own
+/// process. Who has the focus is up to the tree: what X11 was last told may be old.
+/// ref: sway/sway/desktop/xwayland.c:unmanaged_handle_request_activate
+pub fn take_fresh(mut s: bloodward.wayland.State, session: bloodward.command.Session) -> Option<bloodward.wl.WlSurface> {
+    let (pleas, focus, out) = (std.mem.take(mut s.xwm.fresh), goal(s, session), Option<bloodward.wl.WlSurface>.None)
+    if focus == .Locked { return .None }
+    for (window, why) in pleas {
+        let allowed = why == .Mapped || focus is .Window(k) && s.xwm.kin(k, window)
+        if allowed && s.xwm.windows.get_view(window) is .Some(w) && w.stage is .Shown { surface } && w.wants_keys() { out = .Some(.{ raw: surface }) }
+    }
+    out
 }
 /// ref: sway/sway/desktop/xwayland.c:wants_floating
 fn Window.kind(w: Window, parent: Option<u32>) -> bloodward.protocols.xdg_shell.Kind {
@@ -540,7 +574,13 @@ priv fn message(mut s: bloodward.wayland.State, wm: Wm, window: u32, kind: u32, 
     match wm.atom(kind) {
         .Some(.WlSurfaceSerial) => s.xwl_shell.window_offer(window, .Serial(bloodward.xwayland.shell.serial(data[0], data[1]))),
         .Some(.WlSurfaceId) => s.xwl_shell.window_offer(window, .Legacy(data[0])),
-        .Some(.NetActiveWindow) => report(mut s, window, .Activate),
+        .Some(.NetActiveWindow) => if s.xwm.menus.contains(window) { plead(mut s, window, .Asked) } else { report(mut s, window, .Activate) },
+        // The edges clockwise from the top left, and then a move. 9 and 10 need a keyboard, and 11 ends a drag.
+        // ref: wlroots/xwayland/xwm.c:xwm_handle_net_wm_moveresize_message
+        .Some(.NetWmMoveresize) => if surface_of(s.xwm, view_of(window)) is .Some(surface) {
+            if data[2] == 11 { bloodward.wayland.pointer.unwish(mut s, view_of(window)) }
+            else if data[2] < 9 { bloodward.wayland.pointer.wish(mut s, .Window { surface, button: button_code(data[3]) }, view_of(window), [5u32, 1, 9, 8, 10, 2, 6, 4, 0][data[2].to_u64()]) }
+        },
         .Some(.NetCloseWindow) => { let _ = close(mut s.xwm, view_of(window)) },
         // Remove, add or toggle. The next toggle may come before the tree has followed this one.
         // ref: wlroots/xwayland/xwm.c:xwm_handle_net_wm_state_message
@@ -560,6 +600,10 @@ priv fn message(mut s: bloodward.wayland.State, wm: Wm, window: u32, kind: u32, 
     }
 }
 
+/// The evdev code of an X11 button. 0 stays 0, for any. 4 to 7 scroll, and nobody can hold those down.
+/// ref: xserver/hw/xwayland/xwayland-input.c:pointer_handle_button
+priv fn button_code(button: u32) -> u32 { match button { 0 => 0, 1 => 272, 2 => 274, 3 => 273, n if n < 8 => std.u32.MAX, n => n.saturating_add(267) } }
+
 /// Clients may move the X11 focus between windows of one process, and to a menu that has the keyboard.
 /// Anything else is undone, and under a lock everything is.
 /// ref: wlroots/xwayland/xwm.c:xwm_handle_focus_in
@@ -571,7 +615,7 @@ priv fn focus_in(mut s: bloodward.wayland.State, wm: Wm, e: bloodward.ffi.XcbEve
         .Locked => false,
         .Nobody | .Window(_) if s.xwm.menus.contains(e.first) => s.xwm.windows.get_view(e.first) is .Some(w) && w.wants_keys(),
         .Nobody => false,
-        .Window(k) => s.xwm.pid_of(k) != 0 && s.xwm.pid_of(k) == s.xwm.pid_of(e.first),
+        .Window(k) => s.xwm.kin(k, e.first),
     }
     if allowed && s.lock_gate.allows_normal() { s.xwm.stray = .Some(e.first); s.xwm.refocus = false } else { aim(mut s.xwm, wm) }
 }
@@ -641,6 +685,7 @@ priv fn aim(mut x: State, wm: Wm) needs { bloodward.ffi.Xcb } {
 fn goal(s: bloodward.wayland.State, session: bloodward.command.Session) -> Goal {
     if !s.lock_gate.allows_normal() { return .Locked }
     let .Some(.Container(k)) = session.tree.seat_focus(session.tree.default_seat) else { return .Nobody }
+    // For a focused group that is nobody. Sway gives it to the last window in there, which then looks as if it had the keyboard.
     if session.tree.containers_map.get_view(k) is .Some(c) && c.view_id is .Some(view) && surface_of(s.xwm, view) is .Some(_) && window_of(view) is .Some(window) { .Window(window) } else { .Nobody }
 }
 /// The windows from the bottom up. X11 delivers the pointer to the topmost window at its place, and

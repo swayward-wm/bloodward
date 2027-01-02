@@ -398,7 +398,7 @@ passing.
 | `p4-xwl-core` | 03 `p4-xwayland-core` | `p3-gate` | `src/ffi/xcb.blood` (286), extend `src/ffi/shim.c` (14 + 3 from unused Phase 3 shim allowance), `src/xwayland/{server,shell}.blood` (800), `package.blood` (6), `flake.nix`, `tests/xwayland.py`, `tests/verify/xwl_pairing_tests.blood` (100), `benches/xwl.blood` (30) | 1,106 | 130 |
 | `p4-xwm` | 03 `p4-xwayland-core` | `p4-xwl-core` | `src/xwayland/xwm.blood` (1,150), extend `src/tree/transaction.blood` with geometry readiness (50) and `tests/verify/transaction_tests.blood` with Xwayland views once they exist (20). Wires X11 views into the session, IPC, criteria, input, renderer and taskbars | 1,200 | 20 |
 | `p4-xwl-props` | 03 `p4-xwayland-ipc-clip` | `p4-xwm` | `src/xwayland/{properties,selection}.blood` | 800 | 0 |
-| `p4-i3-suite` | 03 §3.3 | `p4-xwl-props` | oracle repo: `contrib/i3-suite-run` (with `--candidate`), `i3/adapters/bloodward/` | 0 | 0 |
+| `p4-i3-suite` | 03 §3.3 | `p4-xwl-props` | oracle repo: `contrib/i3-suite-run` (with `--candidate`), `i3/adapters/bloodward/`. Here: `tests/xwayland.py`, and fixes for what the suite and the comparison with Sway found | 93 | 122 |
 | `p4-gate` | 03 §4 | `p4-i3-suite` | oracle repo: `pins.toml`, committed `bloodward` snapshots; full ladder and launch checklist (§7) | 0 | 0 |
 
 ```sh
@@ -413,7 +413,9 @@ blood test -k transaction                          # extend with Xwayland views 
 python3 tests/xwayland.py build/bw-asan windows    # X11 clients in the tree: layout, focus, dialogs, menus, kill
 python3 tests/xwayland.py build/bw-asan stalled    # an Xwayland that stops reading blocks nothing, and is replaced
 # p4-xwl-props: window_properties match Sway; copy and paste both ways
-# p4-i3-suite: rung O3 (§5.2)
+# p4-i3-suite: rung O3 (§5.2), and the same X11 script against both compositors
+python3 tests/xwayland.py build/bw-asan compat
+WLR_BACKENDS=headless WLR_RENDERER=pixman python3 tests/xwayland.py "$SWAY" compat
 # p4-gate
 scripts/verify-gates.sh
 ```
@@ -527,6 +529,7 @@ extra is charged to this ledger, as 02 requires.
 - Over cap: simplify first. If that fails, take lines from the reserve in a commit that
   edits these tables. Record the phase's actual count at each phase gate. By §4.1, Phase 2 ended
   at 15,476 lines of its 18,216, and Phase 3 at 29,547 of its 30,466.
+  The 215 lines of `p4-i3-suite` come out of what the other Phase 4 units left unused.
   Phase 4 takes 200 lines from the reserve for the bounded Xwayland lifecycle and
   surface pairing in `p4-xwl-core`. The X11 transaction model remains in `p4-xwm`,
   where X11 views and their geometry waits first exist.
@@ -629,9 +632,12 @@ run wire-fuzz --budget local --out "$OUT/wire-fuzz.toml"
   --candidate "$BW_SHA" --generator v3 --seed 0 --seeds 32 --steps 40 --out "$OUT/random-v3.toml"
 
 # O3 (Phase 4): i3's 242 X11 test files, serial, inside the oracle container.
-# Run twice; the two results must agree.
-./contrib/i3-suite-run --compositor bloodward --binary "$BW" --candidate "$BW_SHA" \
-  --shard 1/1 --out "$OUT/i3.toml" --work-dir "$OUT/i3-work"
+# Run twice; the two results must agree. /tmp would not do for the checkout: each test has its own.
+podman run --rm --memory 4g --memory-swap 4g --security-opt label=disable \
+  -v "$PWD:/oracle" -v "$BW_CHECKOUT:/bw:ro" -v /nix/store:/nix/store:ro -v "$OUT:/out" sway-ipc-oracle \
+  sh -c 'git config --system --add safe.directory /bw; ./contrib/i3-suite-run --compositor bloodward \
+    --binary /bw/build/bloodward --candidate "$(git -C /bw rev-parse HEAD)" --parallel 1 --shard 1/1 \
+    --out /out/i3.toml --work-dir /out/i3-work'
 ```
 
 - **O1 and O2 pass** with a nonzero row count per corpus, no crash, no harness error, and
@@ -641,14 +647,14 @@ run wire-fuzz --budget local --out "$OUT/wire-fuzz.toml"
   passes here. That is the target because Sway does not pass everything: its committed
   result has 1,641 passes, 667 failures, 20 skips and 1,401 unreached.
 
-**Approved deviations, with the rows each one cost at the Phase 3 gate.** Anything else that
-mismatches is a bug.
+**Approved deviations, with the rows each one costs.** Anything else that mismatches is a bug.
 
 | Deviation | Rows | Until |
 |---|---|---|
 | The focus never stays on a window that the scratchpad hides. Sway leaves it there when a child of the group is fullscreen, and then cannot switch workspaces | state 5 | kept |
 | A closed window does not hold up the transaction for 200 ms (02, 04 §1) | random-v1 1, random-v2 1 | kept |
 | A half-closed or oversized IPC stream is disconnected, and a reply to invalid UTF-8 is valid JSON (02) | wire-fuzz 4 | kept |
+| `include` runs no command substitution (02). Fedora's stock Sway config has an `include '$(...)'`, which is reported and skipped | i3 `313-include.t` 10 | kept |
 
 One more state row mismatches, `floating_split_on_fresh_workspace_representation`: the fixture was
 recorded with another `foot`. The pinned Sway fails it here too, with the same box as `bloodward`.
@@ -656,19 +662,54 @@ recorded with another `foot`. The pinned Sway fails it here too, with the same b
 Not counted are rows that change from run to run: a transaction that waits for `foot` ends after
 200 ms, and the oracle reads the tree after 150 ms.
 
+**Bugs of Sway and wlroots that `bloodward` does not copy.** When Sway is clearly wrong, do what is right
+and add a line here. `tests/xwayland.py compat` runs against both and marks with `SWAY` what differs. None
+of these costs a row.
+
+| Sway 1.12 | `bloodward` | Seen in |
+|---|---|---|
+| A floating client that still answers an older configure undoes a `resize` that came since, for good | A size counts as the client's wish only if it answers the last one that it was given | `floating_toggle_ppt_resize`: Sway fails 3 runs in 40, `bloodward` failed 13 and now none |
+| `focus parent` gives the X11 focus and `_NET_ACTIVE_WINDOW` to the last window of the group, which gets no keys | Nobody has the X11 focus then, as in i3 | `compat` |
+| A `WM_WINDOW_ROLE` set before the map is not read, so `for_window` and `assign` by `window_role` miss | Read with the other properties | `compat` |
+| `_NET_WM_STATE` may be written over before it is read, so a modal dialog may tile | Read first | `compat` |
+| About 1 X11 map in 25 is lost when the buffer comes before the association (R4) | Mapped once all is there | `compat`, and the re-map lines of the i3 suite |
+| `_NET_WM_MOVERESIZE` with no button down starts a drag that nothing ends | Refused, as is one for a window that was not pressed, or with another button | `compat`, `xwm` tests |
+| `_NET_WM_MOVERESIZE_CANCEL` does nothing | Ends the drag of that window | `xwm` and `seat_ops` tests |
+| A press on a lock surface can start a drag once the session is unlocked | A press from before or under a lock drags nothing after it | `lock_ops` tests |
+| `allow_tearing toggle` always denies, and `output ... allow_tearing toggle` always allows | Both toggle. With no such output, as in a config, the latter allows | `command/` tests |
+| `-C` accepts a config that ends inside a block, and an `include` that is not UTF-8 | Refused | `config validation` |
+
+By choice, not for a bug: `_NET_WM_PID` counts before what XRes says (03 §3.4), and
+`_NET_WM_STATE_DEMANDS_ATTENTION` makes a window urgent, which Sway leaves out.
+
+**Known gaps,** which no corpus sees:
+
+- Sway opens a window on the workspace from which `exec` started it. Here `exec foot; workspace 2` opens it on 2.
+- Without `-c`, no config is looked for. Sway tries `~/.config/sway/config` and others.
+- No drag and drop between X11 and Wayland clients (Xdnd), and an X11 client cannot iconify itself (`WM_CHANGE_STATE`).
+
 Run the oracle inside this repository's `nix develop`. Without `pkg-config`, the runner reports the 230
 rows of its own fixture client as `not applicable`, and still looks fine.
 
-| Corpus | Phase 3, before `p3-gate` (match / mismatch) | Phase 3 |
-|---|---:|---:|
-| state | 4,936 / 51 | 4,980 / 6, and 1 unstable |
-| events | 45 / 0 | 45 / 0 |
-| i3-derived | 4,160 / 0 | 4,160 / 0 |
-| random-v1 | 499 / 1 | 499 / 1 |
-| random-v2 | 868 / 132 | 999 / 1 |
-| random-v3 | 20 / 12 | 32 / 0 |
-| command-fuzz | 449 / 0 | 449 / 0 |
-| wire-fuzz | 12 / 4 | 12 / 4 |
+| Corpus | Phase 3, before `p3-gate` (match / mismatch) | Phase 3 | `p4-i3-suite` |
+|---|---:|---:|---:|
+| state | 4,936 / 51 | 4,980 / 6, and 1 unstable | 4,981 / 6 |
+| events | 45 / 0 | 45 / 0 | 45 / 0 |
+| i3-derived | 4,160 / 0 | 4,160 / 0 | 4,160 / 0 |
+| random-v1 | 499 / 1 | 499 / 1 | 499 / 1 |
+| random-v2 | 868 / 132 | 999 / 1 | 999 / 1 |
+| random-v3 | 20 / 12 | 32 / 0 | 32 / 0 |
+| command-fuzz | 449 / 0 | 449 / 0 | 449 / 0 |
+| wire-fuzz | 12 / 4 | 12 / 4 | 12 / 4 |
+
+| O3: i3's 242 files | pass | fail | skip | unreached | Stable passes of Sway that are missing |
+|---|---:|---:|---:|---:|---:|
+| Sway 1.12, as committed | 1,641 | 667 | 20 | 1,401 | |
+| `bloodward`, before `p4-i3-suite` | 1,651 | 628 | 20 | 1,456 | 16 of 1,517 |
+| `bloodward`, `p4-i3-suite` | 1,666 | 665 | 20 | 1,404 | 1 of 1,517: the `include` above |
+
+The first 128 files ran twice, serially, and agree. The other 114 ran once, in four shards, so
+`p4-gate` still owes O3 its two full serial runs. No window needed the adapter's re-map.
 
 `p3-gate` cleared the rows that the missing `xdg-decoration` had cost, and `p3-drm` those of
 `create_output`.

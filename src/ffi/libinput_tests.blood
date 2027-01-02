@@ -1,0 +1,4 @@
+namespace bloodward.ffi
+
+/// No device of libinput, but one that differs from others.
+fn InputDevice.fake(raw: u64) -> InputDevice { .{ raw } }

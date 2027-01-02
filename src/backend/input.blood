@@ -686,7 +686,8 @@ pub struct Router {
     origin: bloodward.command.Pointer = .{ x: 0.0, y: 0.0 }
     seat_op: SeatOp = .Default
     previous_hover: Option<bloodward.tree.NodeRef> = .None
-    buttons: Vec<u32> = []
+    /// What each device has down, but for what is in `consumed`.
+    buttons: Vec<MouseButton> = []
     consumed: Vec<MouseButton> = [] // compositor presses, even after their operation ends
     fingers: Vec<Finger> = []
     gesture: Gesture = .Idle
@@ -879,8 +880,8 @@ priv fn Router.button(mut r: Router, mut s: bloodward.wayland.State, mut session
         if press == .Pressed { r.consumed.push(button) }
         return
     }
-    if press == .Released && !r.buttons.contains(code) { return }
-    let bound = r.chord(session, under, from.id, code, press)
+    if press == .Released && !r.buttons.contains(button) { return }
+    let bound = r.chord(session, under, from.id, button, press)
     if bound is .Some(b) { run(mut session, s.lock_gate, b, under.window()) }
     if bound is .None && press == .Pressed && r.buttons.len() == 1 && r.begin_seat_op(mut s, mut session, under, r.mouse_mods(), button) {
         r.buttons.clear()
@@ -891,10 +892,12 @@ priv fn Router.button(mut r: Router, mut s: bloodward.wayland.State, mut session
     if bound is .None || press == .Released { r.click(mut s, mut session, barrier, at, code, press) }
 }
 /// Adds a button to those that are down, or takes it away, and finds the binding for that.
-priv fn Router.chord(mut r: Router, session: bloodward.command.Session, under: Under, device: str, code: u32, press: bloodward.wayland.seat.Press) -> Option<bloodward.command.Binding> needs { XkbState } {
-    if press == .Pressed { r.buttons.push(code); r.buttons.sort() }
-    let found = pick_button(bindings(session), r.buttons, press, r.mouse_mods(), under, device)
-    if press == .Released && r.buttons.find_index({ b => b == code }) is .Some(i) { let _ = r.buttons.try_remove(i) }
+priv fn Router.chord(mut r: Router, session: bloodward.command.Session, under: Under, device: str, button: MouseButton, press: bloodward.wayland.seat.Press) -> Option<bloodward.command.Binding> needs { XkbState } {
+    if press == .Pressed { r.buttons.push(button) }
+    let codes = r.buttons.map { b => b.code }
+    codes.sort()
+    let found = pick_button(bindings(session), codes, press, r.mouse_mods(), under, device)
+    if press == .Released && r.buttons.find_index({ b => b == button }) is .Some(i) { let _ = r.buttons.try_remove(i) }
     found
 }
 priv fn Router.mouse_mods(r: Router) -> u32 needs { XkbState } {
@@ -952,7 +955,7 @@ priv fn Router.scroll(mut r: Router, mut s: bloodward.wayland.State, mut session
     let taken: Vec<bloodward.command.Binding> = []
     let under = look(s, session, barrier, session.pointer)
     if e.value != 0.0 {
-        let button = SCROLL_UP + 2 * e.axis.code() + if e.value < 0.0 { 0 } else { 1 }
+        let button = MouseButton { code: SCROLL_UP + 2 * e.axis.code() + if e.value < 0.0 { 0 } else { 1 }, device: from.device }
         for press in [bloodward.wayland.seat.Press.Pressed, .Released] { if r.chord(session, under, from.id, button, press) is .Some(b) { taken.push(b) } }
     }
     for b in taken { run(mut session, s.lock_gate, b, under.window()) }
@@ -1001,11 +1004,16 @@ fn Router.follow(mut r: Router, mut s: bloodward.wayland.State, session: bloodwa
     r.check_seat_op(mut s, session)
     r.end_stale(s, session)
     let _ = bloodward.wayland.seat.heard(mut s) // drops a focus from before a lock
-    if s.seat.now & bloodward.wl.WL_SEAT_CAPABILITY_KEYBOARD == 0 { r.followed = .None; return }
+    if s.seat.now & bloodward.wl.WL_SEAT_CAPABILITY_KEYBOARD == 0 {
+        let _ = std.mem.replace(mut s.layer_shell.fresh, .None)
+        let _ = bloodward.xwayland.xwm.take_fresh(mut s, session)
+        r.followed = .None
+        return
+    }
     let here = focus_of(session)
     if here != r.tree_focus { r.tree_focus = here; r.panel = .None }
     if std.mem.replace(mut s.layer_shell.fresh, .None) is .Some(new) && (bloodward.protocols.layer_shell.on_top(s.layer_shell, new.raw) || !(r.panel is .Some(old) && bloodward.protocols.layer_shell.on_top(s.layer_shell, old.raw))) { r.panel = .Some(new) }
-    if std.mem.replace(mut s.xwm.fresh, .None) is .Some(menu) { r.panel = .Some(menu) }
+    if bloodward.xwayland.xwm.take_fresh(mut s, session) is .Some(menu) { r.panel = .Some(menu) }
     if r.panel is .Some(p) && !bloodward.xwayland.xwm.takes_keys(s.xwm, p.raw) && (!bloodward.protocols.layer_shell.can_focus(s.layer_shell, p.raw) || hidden(s, session, barrier, p.raw)) { r.panel = .None }
     let want = wanted(s, session, barrier, r.panel)
     if want == r.followed && (want is .None || s.seat.focus.is_some()) { return }
@@ -1130,6 +1138,7 @@ pub fn Input.refresh(mut i: Input, mut s: bloodward.wayland.State, mut session: 
         i.settle(mut s)
         i.report(mut session)
     }
+    i.router.grant(mut s, mut session)
     i.router.follow(mut s, session, barrier)
     // A drag hears of every motion, even one that goes nowhere, and would answer each turn with another.
     if s.seat.now & bloodward.wl.WL_SEAT_CAPABILITY_POINTER == 0 || s.data.drag.is_some() { return }

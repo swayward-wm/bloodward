@@ -89,13 +89,13 @@ test "xwm a window that X11 takes back leaves the tree, whoever manages it" {
         s.xwm.windows.insert(id, sample(ownership))
         show(mut s, id, id.to_u64() + 65)
     }
-    assert s.shell.updates.len() == 1 && menus(s).len() == 1 && s.xwm.fresh == .Some(.{ raw: 71 }) && takes_keys(s.xwm, 71) && !takes_keys(s.xwm, 70)
+    assert s.shell.updates.len() == 1 && menus(s).len() == 1 && s.xwm.fresh == [(6u32, Plea.Mapped)] && takes_keys(s.xwm, 71) && !takes_keys(s.xwm, 70)
     // It becomes unmanaged on screen: off the tree at once, and back as a menu with the next `sync`.
     own(mut s, 5, .Unmanaged)
     assert s.shell.updates.len() == 2 && s.shell.updates[1].change is .Unmap && s.xwm.clients.is_empty()
     assert s.xwm.windows.get_view(5) is .Some(w) && w.stage == .Mapping { until: 0 }
     gone(mut s, 6)
-    assert menus(s).is_empty() && s.shell.updates.len() == 2
+    assert menus(s).is_empty() && s.shell.updates.len() == 2 && s.xwm.fresh.is_empty()
     own(mut s, 5, .Managed)
     show(mut s, 5, 70)
     provide { bloodward.wl.Shim, std.os.Libc } { reset(mut s) }
@@ -130,7 +130,7 @@ priv fn wire() -> Wire needs { std.sys.ProcSys, std.sys.Threads, bloodward.wl.Sh
     let (server, told) = std.sys.Thread.join(move greeter)
     errdefer std.os.close_quiet(move server)
     if !told { fail std.sys.IoError { kind: .Invalid, path: "X11 setup" } }
-    let ids = [0u32; 51]
+    let ids = [0u32; 52]
     for i in 0..ids.len() { ids[i] = 100 + i.to_u32() }
     let wm = Wm { conn, root: 1, owner: 2, ids, selection_event: 0, res: false }
     let outputs: Vec<bloodward.wayland.output.Output> = [bloodward.backend.drm.create_headless(1)]
@@ -286,5 +286,92 @@ test "xwm never waits for an Xwayland that does not read, and then sends it all"
         assert !w.s.xwm.stuck && w.s.xwm.late.is_empty() && focused(heard) == [5u32] && !w.s.xwm.windows.contains(7)
         let places = heard.filter({ r => r[0] & 0xff == CONFIGURE_WINDOW && r[2] & 0xffff == 31 })
         assert places.map({ r => r[1] }) == [5u32, 7] && places[0][3] == 1999 && heard.any({ r => r[0] & 0xff == 113 && r[1] == 5 })
+    }
+}
+
+test "xwm a window asks for a drag only with the button that its client has down" {
+    provide { bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.ffi.Xcb, bloodward.wayland.xkb.Xkb, bloodward.ffi.Pango, std.os.Libc, std.sys.Host, std.sys.ProcSys, std.sys.Threads.Live, std.Unsafe } {
+        let w = wire()?
+        defer w.close()
+        bloodward.wayland.compositor.on_compositor(mut w.s, 9, .{ raw: 90 }, .CreateSurface { id: .{ raw: 67 } })
+        let kind = w.wm.id(.NetWmMoveresize)
+        // What was pressed on which surface, and what the window asks for with which X11 button. 65 is another window of the same client.
+        for (surface, held, direction, button, want) in [
+            (67u64, 272u32, 0u32, 1u32, Option.Some(5u32)), (67, 272, 1, 1, .Some(1)), (67, 272, 2, 1, .Some(9)), (67, 272, 3, 1, .Some(8)), (67, 272, 4, 1, .Some(10)), (67, 272, 5, 1, .Some(2)), (67, 272, 6, 1, .Some(6)), (67, 272, 7, 1, .Some(4))
+            (67, 272, 8, 1, .Some(0)), (67, 272, 9, 1, .None), (67, 272, 11, 1, .None), (67, 272, 0xffff_ffff, 1, .None), (65, 272, 8, 1, .None), (65, 272, 8, 0, .None)
+            (67, 272, 8, 0, .Some(0)), (67, 272, 8, 3, .None), (67, 273, 8, 3, .Some(0)), (67, 274, 8, 2, .Some(0)), (67, 275, 8, 8, .Some(0)), (67, 272, 8, 5, .None), (67, 272, 8, 0xffff_ffff, .None)
+        ] {
+            let grab = bloodward.wayland.pointer.Grab { button: held, serial: 3, lock_gen: .Some(0) }
+            w.s.pointer.focus = .Some(.{ surface: .{ raw: surface }, client: 9 })
+            w.s.pointer.held = [.{ button: held, times: 1 }]
+            w.s.pointer.grab = .Some(grab)
+            w.s.pointer.wish = .None
+            w.says([[33 | 32 << 8, 7, kind, 0, 0, direction, button, 1]])?
+            assert w.s.pointer.wish.map({ move x => x.edges }) == want
+            if w.s.pointer.wish is .Some(x) { assert x.view == view_of(7) && x.grab == grab }
+        }
+        // A cancel takes back what the window asked for, but not what another one did. Views that go leave nothing behind.
+        w.s.pointer.focus = .Some(.{ surface: .{ raw: 67 }, client: 9 })
+        w.s.pointer.held = [.{ button: 272, times: 1 }]
+        w.s.pointer.grab = .Some(.{ button: 272, serial: 3, lock_gen: .Some(0) })
+        w.s.pointer.unwished.clear()
+        for (window, left) in [(5u32, true), (7, false), (7, false)] {
+            w.says([[33 | 32 << 8, 7, kind, 0, 0, 8, 1, 1], [33 | 32 << 8, window, kind, 0, 0, 11, 1, 1]])?
+            assert w.s.pointer.wish.is_some() == left && w.s.pointer.unwished.contains(view_of(window))
+        }
+        assert w.s.pointer.unwished == [view_of(5), view_of(7)]
+        w.says([[17, 1, 5, 0, 0, 0, 0, 0]])?
+        assert w.s.pointer.unwished == [view_of(7)]
+    }
+}
+
+test "xwm a menu takes the keyboard from its own process only" {
+    provide { bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.ffi.Xcb, bloodward.wayland.xkb.Xkb, bloodward.ffi.Pango, std.os.Libc, std.sys.Host, std.sys.ProcSys, std.sys.Threads.Live, std.Unsafe } {
+        let w = wire()?
+        defer w.close()
+        w.maps(6, .Unmanaged)
+        let _ = w.s.xwm.windows.modify(7) { x => x.client_pid = 40 }
+        let (menu, ask) = (Option.Some(bloodward.wl.WlSurface { raw: 66 }), [33u32 | 32 << 8, 6, w.wm.id(.NetActiveWindow), 1, 0, 0, 0, 0])
+        assert take_fresh(mut w.s, w.session) == menu // it just mapped
+        for (pid, fresh) in [(40i32, menu), (41, .None), (0, .None)] {
+            let _ = w.s.xwm.windows.modify(6) { x => x.client_pid = pid }
+            w.says([ask])?
+            assert take_fresh(mut w.s, w.session) == fresh && w.s.xwm.fresh.is_empty() && w.s.xwm.goal == .Window(7)
+        }
+        // The focus moved in the tree, and X11 has not heard of it: the menu of the old window gets nothing, and that of the new one does.
+        assert !w.session.run("[id=5] focus").contains("false")
+        for (pid, other, fresh) in [(40i32, 41i32, Option<bloodward.wl.WlSurface>.None), (41, 41, menu)] {
+            let _ = w.s.xwm.windows.modify(5) { x => x.client_pid = other }
+            let _ = w.s.xwm.windows.modify(6) { x => x.client_pid = pid }
+            w.says([ask])?
+            assert w.s.xwm.goal == .Window(7) && take_fresh(mut w.s, w.session) == fresh
+        }
+        // One that may not have it does not stand in the way of one that may.
+        w.maps(8, .Unmanaged)
+        let _ = take_fresh(mut w.s, w.session)
+        w.says([ask, [ask[0], 8, ask[2], 1, 0, 0, 0, 0]])?
+        assert take_fresh(mut w.s, w.session) == menu
+        // Under a lock nobody may ask, nor after it with what was asked before.
+        for phase in [bloodward.wayland.LockPhase.Arming, .Locked, .Abandoned] {
+            w.says([ask])?
+            plead(mut w.s, 6, .Mapped)
+            w.s.lock_gate.phase = phase
+            assert take_fresh(mut w.s, w.session) is .None && w.s.xwm.fresh.is_empty()
+            w.says([ask])?
+            plead(mut w.s, 6, .Mapped)
+            w.s.lock_gate.phase = .Open
+            assert take_fresh(mut w.s, w.session) is .None
+        }
+    }
+}
+
+test "xwm no window has the X11 focus while a group has the focus" {
+    provide { bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.ffi.Xcb, bloodward.wayland.xkb.Xkb, bloodward.ffi.Pango, std.os.Libc, std.sys.Host, std.sys.ProcSys, std.sys.Threads.Live, std.Unsafe } {
+        let w = wire()?
+        defer w.close()
+        for (line, want) in [("[id=5] focus; layout stacking", [5u32]), ("focus parent", [1]), ("focus child", [5])] {
+            assert !w.session.run(line).contains("false")
+            assert focused(w.turn()) == want.to_vec()
+        }
     }
 }
