@@ -240,7 +240,7 @@ pub fn OutputConfig.advertised_scale(r: OutputConfig, fallback: i32) -> i32 {
     std.num.min((r.scale ?? fallback.to_f64()).ceil(), 2147483647.0).to_i32()
 }
 
-priv fn OutputConfig.output_geometry(r: OutputConfig, mut o: bloodward.wayland.output.Output) -> (bloodward.tree.Rect, f64) {
+fn OutputConfig.output_geometry(r: OutputConfig, mut o: bloodward.wayland.output.Output) -> (bloodward.tree.Rect, f64) {
     let scale = r.scale ?? o.scale.to_f64()
     if r.mode is .Some((w, h, hz)) { o.width = w; o.height = h; o.refresh_mhz = hz }
     o.scale = r.advertised_scale(o.scale)

@@ -1,7 +1,8 @@
 namespace bloodward.protocols.fractional_scale
 
 @derive(Copy) struct Subscription { id: bloodward.wl.WpFractionalScaleV1, last: u32 = 0 }
-pub struct State { surfaces: Map<u64, Subscription> = Map.new(), exact: Map<u64, u32> = Map.new() }
+/// `usual` is the scale to expect of a surface that is on no output yet.
+pub struct State { surfaces: Map<u64, Subscription> = Map.new(), exact: Map<u64, u32> = Map.new(), usual: Option<f64> = .None }
 pub fn State.new() -> State { State {} }
 
 pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
@@ -22,7 +23,7 @@ pub fn sync(mut s: State, surface: u64, scale: f64) needs { bloodward.wl.Shim } 
 }
 
 pub fn hint(mut s: State, surface: u64, integer: i32) needs { bloodward.wl.Shim } {
-    let n = s.exact.get_cloned(surface) ?? units(integer.to_f64())
+    let n = s.exact.get_cloned(surface) ?? units(s.usual ?? integer.to_f64())
     send(mut s, surface, n)
 }
 

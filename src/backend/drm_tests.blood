@@ -1,0 +1,54 @@
+namespace bloodward.backend.drm
+
+priv fn lit_screen() -> Scanout { .{ route: .{ connector: 0, crtc: 0, primary: 0, cursor: .None, mode: 0 }, connector: 70, crtc: 1, black: .{ fb: 0, handle: 0 }, flip: .Presented } }
+
+test "drm a gamma table that waits for a flip still has an owner to tell when it is refused" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = bloodward.protocols.output_wire.open()?
+        defer bloodward.protocols.output_wire.close(move r)
+        bloodward.protocols.gamma_control.advertise(mut r.s)
+        let (manager, _) = bloodward.protocols.output_wire.wire_bind(mut r, "zwlr_gamma_control_manager_v1", 1)
+        bloodward.protocols.gamma_control.size_changed(mut r.s.gamma_control, 1, 2)
+        let control = r.make(manager, 0, [r.bind("wl_output", 4)])
+        let owner = r.s.gamma_control.owners.keys_view()[0]
+        let change = bloodward.protocols.gamma_control.Change { output: 1, ramp: .Channels([1, 2, 3, 4, 5, 6]), owner: .Some(owner) }
+        let o = lit_screen()
+        let (asked, seen) = (0u64, Vec.new<u16>())
+        o.flip = .Modeset(4)
+        assert o.load_gamma(.Some(change.clone()), 2) { _ => asked += 1; false } && asked == 0 && o.gamma == .Stale
+        o.flip = .Presented
+        assert !o.load_gamma(.Some(change.clone()), 2) { t => asked += 1; seen = t.to_vec(); false }
+        assert asked == 1 && seen == [1, 2, 3, 4, 5, 6] && o.gamma == .Refused
+        bloodward.protocols.gamma_control.failed(mut r.s.gamma_control, change)
+        assert bloodward.protocols.output_wire.names(r.hear()) == "$control.1" // failed
+        // It is not tried again before there is a new table. That of the next scanout loads.
+        assert o.load_gamma(.Some(change.clone()), 2) { _ => asked += 1; true } && asked == 1 && o.gamma == .Refused
+        let next = lit_screen()
+        assert next.load_gamma(.Some(change.clone()), 2) { _ => asked += 1; true } && asked == 2 && next.gamma == .Set
+        // Without an owner, or for a table of another size, the identity.
+        let plain = lit_screen()
+        assert plain.load_gamma(.Some(.{ output: 1, ramp: .Reset, owner: .None }), 2) { t => seen = t.to_vec(); true } && seen == [0, 65535, 0, 65535, 0, 65535]
+    }
+}
+
+test "drm a flip that a seat or topology change overtook discards its feedback and covers nothing" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = bloodward.protocols.output_wire.open()?
+        defer bloodward.protocols.output_wire.close(move r)
+        bloodward.protocols.presentation_time.advertise(mut r.s)
+        let (manager, _) = bloodward.protocols.output_wire.wire_bind(mut r, "wp_presentation", 2)
+        bloodward.protocols.presentation_time.enable(mut r.s.presentation_time)
+        let wl = r.make(r.bind("wl_compositor", 6), 0)
+        r.s.lock_gate.lock_gen = 3
+        for (standing, op) in [(Standing.Invalidated, 2u32), (.Current, 1)] {
+            let (feedback, raw) = (r.fresh(), r.surface().raw)
+            let _ = r.ask(manager, 1, [wl, feedback])
+            let frame = [bloodward.protocols.presentation_time.Sample { surface: raw, revision: 5 }]
+            bloodward.protocols.presentation_time.committed(mut r.s.presentation_time, raw, .Visible(5))
+            bloodward.protocols.presentation_time.sampled(mut r.s.presentation_time, 1, frame)
+            finish(mut r.s, 1, .Lock(3), frame, standing, .{ timestamp: .{ seconds: 1, nanoseconds: 2 }, refresh_ns: 3, sequence: 4, flags: FLIP_KIND })
+            assert r.hear().any({ e => e.object == feedback && e.op == op }) && r.s.presentation_time.feedback.is_empty()
+            assert r.s.lock_gate.is_covered(1) == (standing == .Current)
+        }
+    }
+}

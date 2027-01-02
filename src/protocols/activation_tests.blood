@@ -1,0 +1,54 @@
+namespace bloodward.protocols.activation
+
+/// Commits a token, perhaps with a serial and a surface. Returns it, and what `activate` then takes.
+priv fn mint(mut r: bloodward.protocols.output_wire.Rig, manager: u32, wl: u32, proof: Option<(u32, u32)>) -> (u32, Vec<u32>) needs { bloodward.wl.Shim, std.os.Libc, std.sys.Stdio } {
+    let id = r.make(manager, 1)
+    if proof is .Some((serial, seat)) { let _ = r.ask(id, 0, [serial, seat]); let _ = r.ask(id, 2, [wl]) }
+    let done = r.ask(id, 3, [])
+    let args = done[0].args.clone()
+    assert bloodward.protocols.output_wire.names(done) == "$id.0" && args[0] == 33
+    args.push(wl)
+    (id, args)
+}
+test "activation tokens focus once, from a focused surface, within their lifetime and not under a lock" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = bloodward.protocols.output_wire.open()?
+        defer bloodward.protocols.output_wire.close(move r)
+        let _ = bloodward.wl.Shim.global(bloodward.wl.WL_SEAT, 9, 0)
+        let (seat, _) = bloodward.protocols.output_wire.wire_bind(mut r, "wl_seat", 9)
+        advertise(mut r.s)
+        let (manager, _) = bloodward.protocols.output_wire.wire_bind(mut r, "xdg_activation_v1", 1)
+        let wl = r.make(r.bind("wl_compositor", 6), 0)
+        let h = r.surface()
+        let serial = r.s.seat.serial_for(r.s.surfaces.objects.values_view()[0].client)
+        r.s.shell.surfaces.push(.{ raw: 77, wl: h.raw, base: 0, state: .Mapped(.Idle) })
+        for (focus, sure, want) in [(false, true, Option<Grade>.None), (false, false, .Some(.Urgent)), (true, true, .Some(.Focus))] {
+            let _ = bloodward.wayland.seat.focus(mut r.s, if focus { .Some(h) } else { .None })
+            let (_, args) = mint(mut r, manager, wl, if sure { .Some((serial, seat)) } else { .None })
+            for _ in 0..2u64 { assert r.ask(manager, 2, args).is_empty() } // the second time it is unknown
+            let got = resolve(mut r.s.activation, r.s.lock_gate, 5)
+            assert got.len() == (if want is .Some(_) { 1u64 } else { 0u64 })
+            if want is .Some(grade) { assert got[0].view == 77 && got[0].grade == grade }
+        }
+        for (phase, now, count) in [(bloodward.wayland.LockPhase.Arming, 6u64, 0u64), (.Open, 5 + LIFETIME_NS, 0), (.Open, 6, 1)] {
+            let (_, args) = mint(mut r, manager, wl, .Some((serial, seat)))
+            assert resolve(mut r.s.activation, r.s.lock_gate, 5).is_empty() && r.s.activation.tokens.len() == 1
+            r.s.lock_gate.phase = phase
+            let _ = r.ask(manager, 2, args)
+            r.s.lock_gate.phase = .Open
+            assert resolve(mut r.s.activation, r.s.lock_gate, now).len() == count && r.s.activation.tokens.is_empty()
+        }
+        // Asked for before the lock, in the same batch. The unlock does not bring it back.
+        let (_, args) = mint(mut r, manager, wl, .Some((serial, seat)))
+        let _ = r.ask(manager, 2, args)
+        assert r.s.activation.requests.len() == 1
+        r.s.lock_gate.phase = .Arming
+        assert resolve(mut r.s.activation, r.s.lock_gate, 5).is_empty()
+        r.s.lock_gate.phase = .Open
+        assert resolve(mut r.s.activation, r.s.lock_gate, 5).is_empty()
+        let (id, _) = mint(mut r, manager, wl, .Some((serial, seat)))
+        assert resolve(mut r.s.activation, r.s.lock_gate, 5).is_empty() && resolve(mut r.s.activation, r.s.lock_gate, 5 + LIFETIME_NS).is_empty() && r.s.activation.tokens.is_empty()
+        r.s.shell.surfaces.clear()
+        assert r.ask(id, 3, []).any({ e => e.object == 1 && e.op == 0 && e.args[0] == id && e.args[1] == 0 }) // committed twice
+    }
+}

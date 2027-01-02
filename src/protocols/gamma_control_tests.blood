@@ -1,0 +1,49 @@
+namespace bloodward.protocols.gamma_control
+
+priv fn lend_ramp(mut s: bloodward.wayland.State, target: u64, bytes: [u8]) needs { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.os.Libc } fails { std.os.Errno, std.Malformed } {
+    let fd = bloodward.wayland.xkb.Xkb.memfd_create(c"gamma-test", 1)?
+    std.os.write_raw_all(fd, bytes)?
+    let batch = bloodward.ffi.Batch.new()
+    batch.push(bloodward.ffi.EV_REQUEST, bloodward.wl.ZWLR_GAMMA_CONTROL_V1, 0, 0, target, [fd.to_u64()], [])
+    request(mut s, batch.events[0], batch.args_of(batch.events[0]), [])?
+    assert (try std.os.Libc.fcntl(fd, 1, 0)).is_err()
+}
+
+test "gamma control is exclusive, closes the ramp fd and resets on eviction" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.os.Libc, std.sys.Host } {
+        let r = bloodward.protocols.output_wire.open()?
+        defer bloodward.protocols.output_wire.close(move r)
+        advertise(mut r.s)
+        let (manager, _) = bloodward.protocols.output_wire.wire_bind(mut r, "zwlr_gamma_control_manager_v1", 1)
+        let output = r.bind("wl_output", 4)
+        size_changed(mut r.s.gamma_control, 1, 1)
+        let control = r.fresh()
+        let initial = r.ask(manager, 0, [control, output])
+        assert bloodward.protocols.output_wire.names(initial) == "$control.0" && initial[0].args[0] == 1
+        let duplicate = r.fresh()
+        assert bloodward.protocols.output_wire.names(r.ask(manager, 0, [duplicate, output])) == "$duplicate.1"
+        // The socket Rig has no fd passing; drive the decoded set_gamma dispatch.
+        let raw = r.s.gamma_control.owners.keys_view()[0]
+        lend_ramp(mut r.s, raw, [1, 2, 3, 4, 5, 6])?
+        let updates = take_changes(mut r.s.gamma_control)
+        assert updates.len() == 1 && updates[0].output == 1
+        assert updates[0].ramp is .Channels(entries) && entries == [0x0201u16, 0x0403, 0x0605].to_vec()
+        failed(mut r.s.gamma_control, updates[0])
+        assert bloodward.protocols.output_wire.names(r.hear()) == "$control.1"
+        let reset = take_changes(mut r.s.gamma_control)
+        assert reset.len() == 1 && reset[0].ramp is .Reset
+        lend_ramp(mut r.s, raw, [1, 2, 3, 4, 5, 6])? // inert resource still owns the received fd
+        assert take_changes(mut r.s.gamma_control).is_empty()
+    }
+}
+
+test "gamma ramps reject both short and overlong regular files" {
+    provide { bloodward.wayland.xkb.Xkb, std.os.Libc } {
+        let raw = bloodward.wayland.xkb.Xkb.memfd_create(c"gamma-size-test", 1)?
+        let fd = std.os.from_raw(raw)
+        defer std.os.close_quiet(move fd)
+        assert (try read_ramp(fd, 1)) is .Err(ReadError.IncorrectLength)
+        std.os.write_raw_all(raw, [1u8, 2, 3, 4, 5, 6, 7])?
+        assert (try read_ramp(fd, 1)) is .Err(ReadError.IncorrectLength)
+    }
+}

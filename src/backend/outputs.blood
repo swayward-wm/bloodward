@@ -1,0 +1,175 @@
+// What the output protocols say, kept in step with the tree and the hardware, and what their
+// clients ask for. Everything here runs once per turn of the event loop.
+namespace bloodward.backend.outputs
+
+/// What a client asked for. Hardware may take a few turns to answer, so each waits for the one before.
+enum Ask { Layout(bloodward.protocols.output_management.Transaction), Power(bloodward.protocols.output_power.Change) }
+/// The one under way, and the rules to go back to if the hardware refuses.
+struct Job { ask: Ask, before: Vec<bloodward.command.OutputConfig> }
+
+pub struct State {
+    queue: Vec<Ask> = []
+    job: Option<Job> = .None
+    known: Vec<u64> = []
+    /// The `Session.outputs_epoch` and the lit outputs that clients last heard about.
+    epoch: Option<u64> = .None
+    lit: Option<Vec<u64>> = .None
+}
+
+/// Tells clients where the outputs are, and the tree what panels keep free. Call before the tree lays
+/// windows out. `lit` is the outputs that the hardware scans out, or `.None` without hardware.
+pub fn sync(mut d: State, mut s: bloodward.wayland.State, mut session: bloodward.command.Session, lit: Option<Vec<u64>>) needs { bloodward.wl.Shim, std.sys.Stdio } {
+    // A job ends before its outcome is published: that makes what clients know of the outputs stale.
+    if d.job is .None && (d.epoch != .Some(session.outputs_epoch) || d.lit != lit) {
+        d.epoch = .Some(session.outputs_epoch)
+        d.lit = lit.clone()
+        publish(mut d, mut s, session)
+    }
+    if session.tree.focused_workspace() is .Some(k) && session.tree.workspaces_map.get_view(k) is .Some(w) && w.output is .Some(at) && session.tree.outputs_map.get_view(at) is .Some(out) {
+        s.fractional_scale.usual = .Some(out.scale)
+        if session.physical_outputs.find({ o => o.name == out.name }) is .Some(o) { s.layer_shell.home = .Some(o.number) }
+    }
+    for i in 0..session.physical_outputs.len() {
+        let (number, name) = (session.physical_outputs[i].number, session.physical_outputs[i].name.clone())
+        let .Some(r) = session.output_box(name) else { continue }
+        let free = bloodward.protocols.layer_shell.usable_area(s.layer_shell, number) ?? r
+        let gaps: bloodward.tree.SideGaps = .{ top: free.y - r.y, left: free.x - r.x, right: r.x + r.width - free.x - free.width, bottom: r.y + r.height - free.y - free.height }
+        session.reserve(number, gaps) catch { e => std.sys.Stdio.eprintln("bloodward: cannot make room for a panel: $e") }
+    }
+}
+
+priv fn publish(mut d: State, mut s: bloodward.wayland.State, session: bloodward.command.Session) needs { bloodward.wl.Shim } {
+    let heads: Vec<bloodward.protocols.output_management.Head> = []
+    let old = std.mem.replace(mut d.known, session.physical_outputs.map { o => o.number })
+    for n in old { if !d.known.contains(n) { forget(mut s, n) } }
+    for physical in session.physical_outputs {
+        let (n, o, box) = (physical.number, session.shown_output(physical), session.output_box(physical.name))
+        if s.outputs.list.find_index({ x => x.number == n }) is .Some(i) && s.outputs.list[i] != o { s.outputs.list[i] = o.clone(); bloodward.wayland.output.changed(s.outputs, n) }
+        bloodward.protocols.xdg_output.sync(mut s.xdg_output, n, box)
+        bloodward.protocols.layer_shell.sync_output(mut s, n, box)
+        let scale = session.output_scale(physical.name) ?? 1.0
+        let on = if d.lit is .Some(all) { all.contains(n) } else { box is .Some(_) && (bloodward.command.output_rule(session.settings, o.name, o.identifier).power ?? true) }
+        bloodward.protocols.output_power.changed(mut s.output_power, n, .Some(if on { .On } else { .Off }))
+        if o.gamma_size != 0 { bloodward.protocols.gamma_control.size_changed(mut s.gamma_control, n, o.gamma_size) } // one that is off keeps its table
+        // Only hardware has a renderer to copy from.
+        bloodward.protocols.screencopy.source_changed(mut s.screencopy, n, if on && d.lit is .Some(_) { .Some(.{ width: o.width, height: o.height, scale }) } else { .None })
+        heads.push(head(o, box, scale))
+    }
+    bloodward.protocols.output_management.sync(mut s.output_management, move heads)
+}
+/// An output was unplugged.
+priv fn forget(mut s: bloodward.wayland.State, n: u64) needs { bloodward.wl.Shim } {
+    bloodward.protocols.xdg_output.forget(mut s.xdg_output, n)
+    bloodward.protocols.layer_shell.sync_output(mut s, n, .None)
+    bloodward.protocols.output_power.changed(mut s.output_power, n, .None)
+    bloodward.protocols.gamma_control.size_changed(mut s.gamma_control, n, 0)
+    bloodward.protocols.screencopy.source_changed(mut s.screencopy, n, .None)
+    bloodward.protocols.presentation_time.output_removed(mut s.presentation_time, n)
+}
+
+/// ref: sway/desktop/output.c:update_output_manager_config. One that is only switched off counts as on.
+priv fn head(o: bloodward.wayland.output.Output, box: Option<bloodward.tree.Rect>, scale: f64) -> bloodward.protocols.output_management.Head {
+    let now: bloodward.protocols.output_management.Timing = .{ width: o.width, height: o.height, refresh_mhz: o.refresh_mhz }
+    let modes: Vec<bloodward.protocols.output_management.Mode> = o.modes.map { m => .{ timing: .{ width: m.width, height: m.height, refresh_mhz: m.refresh_mhz }, preference: if m.preferred { .Preferred } else { .Ordinary } } }
+    if box is .Some(_) && !modes.any({ m => m.timing == now }) { modes.push(.{ timing: now, preference: .Ordinary }) }
+    .{
+        number: o.number, name: o.name.clone(), description: o.description.clone(), physical_mm: o.physical_mm, make: o.make.clone(), model: o.model.clone(), modes: move modes
+        serial_number: if o.serial == "Unknown" { .None } else { .Some(o.serial.clone()) }
+        active: if box is .Some(r) { .Some(.{ mode: now, position: (r.x, r.y), transform: o.transform, scale: (scale * 256.0).round().to_i32_sat(), adaptive_sync: .Disabled }) } else { .None }
+    }
+}
+
+/// Tells each surface of the windows on screen which outputs show it, and at what scale. Call once the
+/// transaction that puts them there is through. Panels and lock screens hear of their output elsewhere.
+pub fn place_surfaces(mut s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier) needs { bloodward.wl.Shim } {
+    let popups = bloodward.protocols.xdg_shell.popup_children(s.shell)
+    for k in session.views.keys_view() {
+        let .Some((root, _, _)) = bloodward.protocols.xdg_shell.render_origin(s.shell, k) else { continue }
+        place(mut s, session, popups, k, root, session.view_outputs(barrier, k))
+    }
+    for o in session.physical_outputs {
+        for kind in [bloodward.protocols.layer_shell.Layer.Background, .Bottom, .Top, .Overlay] {
+            for item in bloodward.protocols.layer_shell.mapped(s.layer_shell, o.number, kind) { place(mut s, session, popups, item.role, item.wl, [o.number]) }
+        }
+        if s.lock_gate.surfaces.lookup(o.number) is .Some(lock) { fit(mut s, session, lock.raw, [o.number]) }
+    }
+}
+/// A surface, what hangs on it, and its popups. `role` is what popups call their parent.
+priv fn place(mut s: bloodward.wayland.State, session: bloodward.command.Session, popups: Map<u64, Vec<bloodward.protocols.xdg_shell.PopupSurface>>, role: u64, root: u64, outputs: Vec<u64>) needs { bloodward.wl.Shim } {
+    let todo = [(role, root)].to_vec()
+    while todo.try_pop() is .Some((parent, wl)) {
+        for part in bloodward.wayland.subcompositor.layers(s, wl) { fit(mut s, session, part.surface, outputs) }
+        if popups.get_view(parent) is .Some(list) { for p in list { todo.push((p.view, p.wl)) } }
+    }
+}
+priv fn fit(mut s: bloodward.wayland.State, session: bloodward.command.Session, surface: u64, outputs: Vec<u64>) needs { bloodward.wl.Shim } {
+    bloodward.wayland.compositor.show_on(mut s, .{ raw: surface }, outputs)
+    let scale = 0.0f64
+    for o in session.physical_outputs { if outputs.contains(o.number) { scale = std.f64.max(scale, session.output_scale(o.name) ?? 0.0) } }
+    if scale > 0.0 { bloodward.protocols.fractional_scale.sync(mut s.fractional_scale, surface, scale) } // on none, it keeps the last one
+}
+
+/// Serves `wlr-output-management` and `wlr-output-power-management`: starts what clients asked for, and
+/// answers once the hardware did. Call after `sync` ran for the newest state. True if the event loop
+/// should come around again before it waits.
+pub fn serve(mut d: State, mut s: bloodward.wayland.State, mut session: bloodward.command.Session, backend: bloodward.backend.drm.OutputBackend) -> bool needs { bloodward.wl.Shim } {
+    Vec.drain_with(bloodward.protocols.output_management.take_transactions(mut s.output_management)) { move t => d.queue.push(.Layout(move t)) }
+    for c in bloodward.protocols.output_power.take_changes(mut s.output_power) { d.queue.push(.Power(c)) }
+    let verdict: Option<bool> = match backend { .Drm(hw) => hw.verdict(session.settings), .Headless => .Some(true) }
+    if d.job is .Some(_) {
+        let .Some(took) = verdict else { return false }
+        let .Some(Job { ask, before }) = move std.mem.replace(mut d.job, .None) else { return false }
+        if !took { session.restore_outputs(before) }
+        // A command may have switched the output off in the meantime.
+        answer(mut s, ask, took && !(ask is .Power(c) && !can_power(session, c)))
+        d.epoch = .None
+        return true
+    }
+    let .Some(ask) = d.queue.try_remove(0) else { return false }
+    let plan = try { rules(ask, s, session, backend is .Drm(_))? }
+    if ask is .Layout(t) && (plan is .Err(_) || t.operation == .Test) {
+        // Each head may be fine alone, and yet there may be too few CRTCs for all of them.
+        answer(mut s, ask, plan is .Ok(r) && match backend { .Drm(hw) => hw.can_route(session.settings_with(r)), .Headless => true })
+        return true
+    }
+    let begun = try { session.configure_outputs(plan?)? }
+    match move begun { .Ok(before) => d.job = .Some(Job { ask: move ask, before }), .Err(_) => answer(mut s, ask, false) }
+    true
+}
+priv fn answer(mut s: bloodward.wayland.State, ask: Ask, took: bool) needs { bloodward.wl.Shim } {
+    match ask {
+        .Layout(t) => bloodward.protocols.output_management.complete(mut s.output_management, t, if took { .Succeeded } else { .Failed }),
+        .Power(c) => bloodward.protocols.output_power.complete(mut s.output_power, c, if took { .Applied } else { .Failed }),
+    }
+}
+
+/// Power alone does not light an output that is switched off.
+priv fn can_power(session: bloodward.command.Session, c: bloodward.protocols.output_power.Change) -> bool {
+    c.mode == .Off || session.physical_outputs.find({ o => o.number == c.output }) is .Some(o) && session.output_box(o.name) is .Some(_)
+}
+
+/// The `output` rules that do what was asked. Fails if an output is gone, or cannot do it.
+/// ref: sway/desktop/output.c:output_manager_apply
+priv fn rules(ask: Ask, s: bloodward.wayland.State, session: bloodward.command.Session, hardware: bool) -> Vec<bloodward.command.OutputConfig> fails { std.Malformed } {
+    let out: Vec<bloodward.command.OutputConfig> = []
+    match ask {
+        .Power(c) if !can_power(session, c) => fail std.Malformed { at: c.output },
+        .Power(c) => out.push(.{ selector: (session.physical_outputs.find({ o => o.number == c.output }) ?? fail std.Malformed { at: c.output }).name.clone(), power: .Some(c.mode == .On) }),
+        .Layout(t) => {
+            if !bloodward.protocols.output_management.current(s.output_management, t) { fail std.Malformed { at: 0 } }
+            for n in t.heads.keys_view() {
+                let (.Some(o), .Some(want)) = (session.physical_outputs.find({ o => o.number == n }), t.heads.lookup(n)) else { fail std.Malformed { at: n } }
+                let .Enable(e) = want else { out.push(.{ selector: o.name.clone(), enabled: .Some(false) }); continue }
+                let timing: Option<bloodward.protocols.output_management.Timing> = if e.mode is .Some(.Advertised(m) | .Custom(m)) { .Some(m) } else { .None }
+                if timing is .Some(m) && hardware && !o.modes.any({ x => (x.width, x.height, x.refresh_mhz) == (m.width, m.height, m.refresh_mhz) }) { fail std.Malformed { at: n } }
+                // Neither the renderer nor KMS turns the picture yet, and nothing varies the refresh rate.
+                if e.adaptive_sync == .Some(.Enabled) || hardware && (e.transform ?? 0) != 0 { fail std.Malformed { at: n } }
+                out.push(.{
+                    selector: o.name.clone(), enabled: .Some(true), position: e.position, scale: e.scale.map({ move f => (f.to_f64() / 256.0 * 120.0).round() / 120.0 })
+                    mode: timing.map({ move m => (m.width, m.height, m.refresh_mhz) }), transform: if e.transform is .Some(t) { .Some(bloodward.command.TRANSFORMS[t.to_u64()]) } else { .None }
+                })
+            }
+        },
+    }
+    out
+}

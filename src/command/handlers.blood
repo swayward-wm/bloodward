@@ -87,7 +87,7 @@ pub fn Session.tree_command(mut s: Session, verb: TreeVerb, words: [str], at: Ta
             .Border => {
                 let k = view(s, at, "Only views can have borders")?
                 // No client has an xdg-decoration object yet, so none can draw its own frame on request.
-                s.tree.set_border(mut s.arranger, k, args[0], if args.len() == 2 { .Some(leading_i32(args[1]).0) } else { .None }, false)?
+                s.tree.set_border(mut s.arranger, k, args[0], if args.len() == 2 { .Some(leading_i32(args[1]).0) } else { .None })?
             },
             .TitleFormat => s.tree.set_title_format(container(at, .Invalid("Only valid containers can have a title_format"))?, join_words(args)),
             .Opacity => opacity_command(mut s, args, container(at, .Failure("No current container"))?)?,

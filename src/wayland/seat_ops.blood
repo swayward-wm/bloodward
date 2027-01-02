@@ -291,7 +291,7 @@ priv fn drop_at(t: bloodward.tree.Tree, source: std.SlotMap.Key<bloodward.tree.C
     let (target, part) = match hit {
         .Workspace(ws) => return .Some(.Workspace(ws)),
         .Window { container, part, .. } => (container, part),
-        .Nothing | .Lock(_) => return .None,
+        .Nothing | .Lock(_) | .Layer { .. } => return .None,
     }
     if !t.is_live_container(target) || t.in_fullscreen(target) || floating_root(t, target).is_some() { return .None }
     let .Some(c) = t.containers_map.get_view(target) else { return .None }
@@ -440,6 +440,7 @@ fn Router.focus_on_motion(mut r: Router, mut s: bloodward.command.Session, hit: 
         },
         _ => return,
     }
+    r.panel = .None // even if the tree had the focus there all along
     s.tree.set_focus(mut s.arranger, s.tree.default_seat, target) catch { e => std.sys.Stdio.eprintln("bloodward: cannot focus hovered node: $e") }
 }
 

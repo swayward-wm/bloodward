@@ -2,10 +2,14 @@ namespace bloodward.protocols.xdg_shell
 
 /// Windows of a fixed width or height float, and so do dialogs. `parent` is a view.
 @derive(Copy, Eq) pub enum Kind { Normal, Fixed, Dialog { parent: u64 } }
+/// `csd`: the client wants to draw its own frame. `negotiable`: it has an object to be told otherwise.
+@derive(Copy, Eq) pub struct Frame { pub csd: bool = false, pub negotiable: bool = false }
 /// What a mapped toplevel did, for the tree to follow. `view` is its xdg_surface.
 pub enum Change {
-    Map { client: u64, title: str, app_id: str, kind: Kind, fullscreen: bool, output: Option<str> }
+    Map { client: u64, title: str, app_id: str, kind: Kind, fullscreen: bool, output: Option<str>, frame: Frame }
     Unmap
+    Csd(bool)
+    Negotiable(bool)
     /// The window that it is a dialog of.
     Parent(Option<u64>)
     Title(str)
@@ -46,7 +50,7 @@ enum SurfaceState {
 }
 
 @derive(Copy, Eq)
-pub struct ToplevelFlags { pub active: bool = false, pub fullscreen: bool = false, pub tiled: bool = false }
+pub struct ToplevelFlags { pub active: bool = false, pub fullscreen: bool = false, pub tiled: bool = false, pub csd: bool = false }
 
 struct Surface {
     raw: u64
@@ -196,9 +200,14 @@ fn parent_for(xs: Vec<Surface>, own: u64, candidate: u64) -> (u64, Option<Fault>
     (candidate, .None)
 }
 
-pub fn schedule_decoration(mut shell: State, top: u64) {
-    if shell.surfaces.find_index({ x => x.role == top }) is .Some(i) { shell.surfaces[i].schedule() }
+/// The client changed its mind about who draws the frame, or can no longer be told. A mapped window
+/// gets the answer once the tree has it.
+pub fn wants_csd(mut shell: State, top: u64, csd: bool) {
+    let i = shell.surfaces.find_index({ x => x.role == top && top != 0 }) ?? return
+    shell.surfaces[i].schedule()
+    shell.tell(i, .Csd(csd))
 }
+pub fn negotiable(mut shell: State, top: u64, yes: bool) { if shell.surfaces.find_index({ x => x.role == top && top != 0 }) is .Some(i) { shell.tell(i, .Negotiable(yes)) } }
 
 pub fn on_toplevel(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.XdgToplevel, move req: bloodward.wl.XdgToplevelRequest) needs { bloodward.wl.Shim } {
     let .Some(i) = s.shell.surfaces.find_index { x => x.role == me.raw } else {
@@ -392,10 +401,9 @@ pub fn on_commit(mut s: bloodward.wayland.State, client: u64, surface: u64, buff
     let parent_index = s.shell.surfaces.find_index { y => p != 0 && y.raw == p && y.state != .Unconstructed }
     let parent_mapped: Option<bool> = if parent_index is .Some(j) { .Some(s.shell.surfaces[j].state is .Mapped(_)) } else { bloodward.protocols.layer_shell.popup_parent(s.layer_shell, p) }
     let (raw, role, parent) = (x.raw, x.role, x.parent)
-    let ack = x.pending_ack
+    let frame = decoration_for_view(s, raw)
     let outcome = commit(mut s.shell.surfaces[i], Commit { buffer: buffer.is_some(), parent_mapped })
     if outcome is .Rejected(e) { report(mut s, client, e, c"invalid xdg commit"); return }
-    if ack is .Some(serial) { bloodward.protocols.xdg_decoration.apply(mut s.xdg_decoration, role, serial) }
     match outcome {
         .Unmap => {
             bloodward.protocols.xdg_decoration.unmap(mut s.xdg_decoration, role)
@@ -404,7 +412,7 @@ pub fn on_commit(mut s: bloodward.wayland.State, client: u64, surface: u64, buff
         },
         .Map => {
             let x = s.shell.surfaces[i]
-            s.shell.tell(i, .Map { client, title: x.title.clone() ?? "", app_id: x.app_id.clone() ?? "", kind: s.shell.kind(i), fullscreen: x.flags.fullscreen, output: x.fullscreen_output.clone() })
+            s.shell.tell(i, .Map { client, title: x.title.clone() ?? "", app_id: x.app_id.clone() ?? "", kind: s.shell.kind(i), fullscreen: x.flags.fullscreen, output: x.fullscreen_output.clone(), frame })
             s.shell.note_size(i, buffer)
         },
         .MappedCommit => {
@@ -441,17 +449,15 @@ pub fn set_states(mut shell: State, state: u64 -> ToplevelFlags) {
     }
 }
 
-/// Render origin is relative to the client's committed window geometry.
-/// The decoration preference a tree view should use for its frame/geometry policy.
-/// Modern decorations take precedence over KDE's legacy per-surface request.
-pub fn decoration_for_view(s: bloodward.wayland.State, view: u64) -> Option<bloodward.protocols.xdg_decoration.Mode> {
-    let x = s.shell.surfaces.find({ x => x.raw == view }) ?? return .None
-    if bloodward.protocols.xdg_decoration.object(s.xdg_decoration, x.role).is_some() {
-        return bloodward.protocols.xdg_decoration.mode(s.xdg_decoration, x.role)
-    }
-    bloodward.protocols.kde_decoration.preference(s.kde_decoration, x.wl)
+/// What the client asked for counts, whatever it was told. KDE's older protocol only counts without the newer one.
+/// ref: sway/desktop/xdg_shell.c:handle_map
+pub fn decoration_for_view(s: bloodward.wayland.State, view: u64) -> Frame {
+    let x = s.shell.surfaces.find({ x => x.raw == view }) ?? return .{}
+    if bloodward.protocols.xdg_decoration.object(s.xdg_decoration, x.role).is_none() { return .{ csd: bloodward.protocols.kde_decoration.client_side(s.kde_decoration, x.wl) } }
+    .{ csd: bloodward.protocols.xdg_decoration.requested(s.xdg_decoration, x.role) == .Some(.ClientSide), negotiable: true }
 }
 
+/// Render origin is relative to the client's committed window geometry.
 pub fn render_origin(s: State, view: u64) -> Option<(u64, i32, i32)> {
     let .Some(x) = s.surfaces.find({ x => x.raw == view && x.state is .Mapped(_) }) else { return .None }
     let (left, top) = if x.geometry is .Some(g) { (g.x, g.y) } else { (0i32, 0i32) }
@@ -556,10 +562,9 @@ fn send(mut s: bloodward.wayland.State, j: u64) -> Option<u32> needs { bloodward
         s.shell.surfaces[j].popup = .Some(bloodward.protocols.xdg_popup.clear_token(p))
     } else {
         let top = bloodward.wl.XdgToplevel { raw: x.role }
-        let presentation: bloodward.protocols.xdg_decoration.Presentation = if x.state is .Mapped(_) {
-            if x.flags.tiled { .Tiled } else { .Floating }
-        } else if s.shell.kind(j) == .Normal { .Tiled } else { .Floating }
-        bloodward.protocols.xdg_decoration.configure(mut s.xdg_decoration, top.raw, presentation, c.serial)
+        let mode: bloodward.protocols.xdg_decoration.Mode = if x.state is .Mapped(_) { if x.flags.csd { .ClientSide } else { .ServerSide } }
+            else { bloodward.protocols.xdg_decoration.negotiate(bloodward.protocols.xdg_decoration.requested(s.xdg_decoration, top.raw), if s.shell.kind(j) == .Normal { .Tiled } else { .Floating }) }
+        bloodward.protocols.xdg_decoration.configure(mut s.xdg_decoration, top.raw, mode)
         if c.capabilities { top.send_wm_capabilities([3u8, 0, 0, 0]) } // Sway advertises fullscreen only.
         top.send_configure(c.size.0, c.size.1, c.states.view_of())
     }

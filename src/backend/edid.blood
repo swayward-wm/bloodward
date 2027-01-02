@@ -10,6 +10,14 @@ pub fn drm_subpixel(n: u32) -> Subpixel {
     }
 }
 
+pub fn Subpixel.wire(s: Subpixel) -> u32 {
+    match s {
+        .Unknown => bloodward.wl.WL_OUTPUT_SUBPIXEL_UNKNOWN, .None => bloodward.wl.WL_OUTPUT_SUBPIXEL_NONE,
+        .HorizontalRgb => bloodward.wl.WL_OUTPUT_SUBPIXEL_HORIZONTAL_RGB, .HorizontalBgr => bloodward.wl.WL_OUTPUT_SUBPIXEL_HORIZONTAL_BGR,
+        .VerticalRgb => bloodward.wl.WL_OUTPUT_SUBPIXEL_VERTICAL_RGB, .VerticalBgr => bloodward.wl.WL_OUTPUT_SUBPIXEL_VERTICAL_BGR,
+    }
+}
+
 pub struct DisplayInfo {
     pub make: str = "Unknown"
     pub model: str = "Unknown"

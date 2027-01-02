@@ -1,0 +1,58 @@
+namespace bloodward.protocols.pointer_constraints
+
+test "pointer_constraints lock, confine and report relative motion for the focus only" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = bloodward.protocols.output_wire.open()?
+        defer bloodward.protocols.output_wire.close(move r)
+        let _ = bloodward.wl.Shim.global(bloodward.wl.WL_SEAT, 9, 0)
+        let (seat, _) = bloodward.protocols.output_wire.wire_bind(mut r, "wl_seat", 9)
+        let _ = bloodward.wl.Shim.global(bloodward.wl.ZWP_POINTER_CONSTRAINTS_V1, 1, 0)
+        let (manager, _) = bloodward.protocols.output_wire.wire_bind(mut r, "zwp_pointer_constraints_v1", 1)
+        let _ = bloodward.wl.Shim.global(bloodward.wl.ZWP_RELATIVE_POINTER_MANAGER_V1, 1, 0)
+        let (relatives, _) = bloodward.protocols.output_wire.wire_bind(mut r, "zwp_relative_pointer_manager_v1", 1)
+        let comp = r.bind("wl_compositor", 6)
+        let (pointer, wl) = (r.make(seat, 0), r.make(comp, 0))
+        let h = r.surface()
+        let _ = r.s.surfaces.objects.modify(h.raw) { o => o.buffer = .Some(.{ raw: 999, width: 100, height: 50, format: .Argb8888 }) }
+        let motion = r.make(relatives, 1, [pointer])
+        relative(mut r.s, 1, 1.0, 1.0, (1.0, 1.0))
+        assert r.hear().is_empty()
+        bloodward.wayland.pointer.enter(mut r.s, .Some(h), 10.0, 10.0)
+        let _ = bloodward.wayland.seat.focus(mut r.s, .Some(h))
+        let _ = r.hear()
+        relative(mut r.s, 0x1_0000_0002, 1.5, -1.0, (2.0, -2.0))
+        let moved = r.hear()
+        assert moved.len() == 1 && moved[0].object == motion && moved[0].args == [1u32, 2, 384, 0xffff_ff00, 512, 0xffff_fe00].to_vec()
+        // Confined to the left half, which ends at x = 50.
+        let half = r.make(comp, 1)
+        let _ = r.ask(half, 1, [0, 0, 50, 50])
+        let confined = r.make(manager, 2, [wl, pointer, half, 2])
+        assert limit(r.s, 500.0, 5.0) == (500.0, 5.0)
+        sync(mut r.s); sync(mut r.s)
+        assert bloodward.protocols.output_wire.names(r.hear()) == "$confined.0"
+        let (dx, dy) = limit(r.s, 500.0, 5.0)
+        assert dx > 39.9 && dx < 40.0 && dy == 5.0 && limit(r.s, -3.0, 2.0) == (-3.0, 2.0)
+        r.s.lock_gate.phase = .Arming
+        sync(mut r.s)
+        assert bloodward.protocols.output_wire.names(r.hear().filter({ e => e.object == confined })) == "$confined.1" && limit(r.s, 500.0, 0.0) == (500.0, 0.0)
+        relative(mut r.s, 1, 1.0, 1.0, (1.0, 1.0))
+        assert r.hear().is_empty()
+        r.s.lock_gate.phase = .Open
+        let _ = r.ask(confined, 0, [])
+        // A oneshot lock, whose hint counts from the next commit.
+        bloodward.wayland.pointer.enter(mut r.s, .Some(h), 10.0, 10.0)
+        let _ = bloodward.wayland.seat.focus(mut r.s, .Some(h))
+        let held = r.make(manager, 1, [wl, pointer, 0, 1])
+        sync(mut r.s)
+        assert r.hear().any({ e => e.object == held && e.op == 0 }) && limit(r.s, 5.0, 5.0) == (0.0, 0.0)
+        let _ = r.ask(held, 1, [20 * 256, 30 * 256])
+        on_commit(mut r.s.pointer_constraints, h.raw)
+        let _ = bloodward.wayland.seat.focus(mut r.s, .None)
+        sync(mut r.s)
+        assert r.hear().any({ e => e.object == held && e.op == 1 }) && r.s.pointer_constraints.constraints.is_empty()
+        assert take_warp(mut r.s.pointer_constraints) is .Some(w) && w.x == 20.0 && w.y == 30.0 && take_warp(mut r.s.pointer_constraints) is .None
+        let _ = r.make(manager, 1, [wl, pointer, 0, 2])
+        let twice = r.fresh()
+        assert r.ask(manager, 2, [twice, wl, pointer, 0, 2]).any({ e => e.object == 1 && e.op == 0 && e.args[1] == bloodward.wl.ZWP_POINTER_CONSTRAINTS_V1_ERROR_ALREADY_CONSTRAINED })
+    }
+}

@@ -185,7 +185,7 @@ The tables below are the authority; the graph is drawn from them.
 | `p1-tree-model` | `verify` in `test_deps` | 4 |
 | `p1-layout-txn` | `symbols` and `libs` for Pango, PangoCairo, Cairo and GObject | 6 |
 | `p2-cmd-registry` | `regex` in `deps` | 4 |
-| `p3-ffi` | `symbols` and `libs` for libseat, libudev, libinput, libdrm, GBM, EGL, GLESv2, libdisplay-info and Xcursor; `mmap` and `munmap` for `p3-wayland-full` | 20 |
+| `p3-ffi` | `symbols` and `libs` for libseat, libudev, libinput, libdrm, GBM, EGL, GLESv2, libdisplay-info and Xcursor. `p3-gate` dropped `mmap` and `munmap`, which nothing used | 20 |
 | `p4-xwl-core` | `symbols` and `libs` for XCB, its ICCCM, EWMH and errors helpers | 6 |
 
 ### 3.1 Phase 0: toolchain and FFI spike
@@ -306,7 +306,7 @@ blood bench benches/core.blood --samples 50
 | `p3-proto-shell` | 03 `p3-proto-shell-buf` | `p3-render` | `src/protocols/{layer_shell,xdg_output,xdg_decoration,kde_decoration,dmabuf,viewporter,fractional_scale,single_pixel}.blood` | 1,300 | 0 |
 | `p3-proto-output` | 03 | `p3-render` | `src/protocols/{output_management,output_power,gamma_control,screencopy,presentation_time}.blood` | 1,160 | 0 |
 | `p3-proto-desktop` | 03, 04 §1 | `p3-input` | `src/protocols/{session_lock,idle,primary_selection,data_control,activation,pointer_constraints,shortcuts_inhibit}.blood`, `tests/verify/session_lock_tests.blood` | 1,260 | 120 |
-| `p3-gate` | 03 `p3-gates-perf` | `p3-seat-ops`, `p3-proto-shell`, `p3-proto-output`, `p3-proto-desktop` | `scripts/verify-gates.sh` | 0 | 210 |
+| `p3-gate` | 03 `p3-gates-perf` | `p3-seat-ops`, `p3-proto-shell`, `p3-proto-output`, `p3-proto-desktop` | `scripts/verify-gates.sh`, new `src/backend/outputs.blood` and `src/ipc/devices.blood`, and the hooks that the protocol units left for the event loop, the renderer, DRM and the input router | 0, and about 500 that the phase had left | 210 |
 
 **Session lock.** The lock touches most of this phase, so its shared state lands first. `p3-ffi`
 adds `src/wayland/lock_gate.blood` and one `LockGate` field in the server state:
@@ -373,6 +373,20 @@ Live checks on a TTY, recorded in the unit's evidence:
 | `p3-proto-output` | `wlr-randr`, `kanshi`, `wlopm`, `wlsunset`, `grim` |
 | `p3-proto-desktop` | `swaylock` (also `kill -9` it: the screen stays locked and red), `swayidle`, `wl-copy`, `wl-paste` |
 | `p3-gate` | under `swaylock`: `grim` fails, including a capture already waiting; keys reach no other client; `swaymsg` focus changes nothing; hotplug and a VT switch show no desktop frame |
+
+`p3-gate` ran the last three rows in a QEMU guest with a virtio GPU, seatd and the ASan build,
+not on a real GPU:
+
+- `grim` and QEMU's own screenshot of the scanout are the same, pixel for pixel. Under `swaylock`, and
+  after a `kill -9` of it, `grim` fails.
+- While locked, the scanout is the lock client's one color, or `#990000` once it was killed. That holds
+  across a VT switch, and across unplugging the connector and plugging it back in.
+- `wlr-randr` sets modes, scale 1.5 and positions, and a mode that the monitor lacks fails. `wlopm`,
+  `waybar`, key bindings, layout switching and presentation feedback work.
+
+Still open, because that guest cannot show them: real AMD, Intel and NVIDIA GPUs (R9), gamma tables
+(virtio has none) and a client that draws on the GPU. `output transform` does not turn the picture on
+DRM, so `wlr-output-management` refuses it there.
 
 **Exit:** a usable daily session on one GPU, rung O2 still passing, every gate in §5
 passing.
@@ -506,8 +520,8 @@ extra is charged to this ledger, as 02 requires.
 
 - A cap is a ceiling, not a target.
 - Over cap: simplify first. If that fails, take lines from the reserve in a commit that
-  edits these tables. Record the phase's actual count at each phase gate. Phase 2 ended at
-  15,476 lines of its 18,216, by §4.1.
+  edits these tables. Record the phase's actual count at each phase gate. By §4.1, Phase 2 ended
+  at 15,476 lines of its 18,216, and Phase 3 at 29,547 of its 30,466.
 - **Never delete a test to make room.** Cut scope.
 - If the reserve drops below 500, stop and ask the maintainer what to cut. Candidates, in
   order: `kde-server-decoration`, the X11 clipboard bridge, the legacy (non-atomic) KMS
@@ -619,19 +633,37 @@ run wire-fuzz --budget local --out "$OUT/wire-fuzz.toml"
   passes here. That is the target because Sway does not pass everything: its committed
   result has 1,641 passes, 667 failures, 20 skips and 1,401 unreached.
 
-**Approved deviations, with the rows each one cost at the Phase 2 gate.** Anything else that
+**Approved deviations, with the rows each one cost at the Phase 3 gate.** Anything else that
 mismatches is a bug.
 
 | Deviation | Rows | Until |
 |---|---|---|
-| No `xdg-decoration`: no window can have the border `csd`, clients that never ask for a frame get one, and `foot` draws a title bar of its own. That one changes its size, and its redraw can outlast a transaction | state 46, random-v2 132, v3 12 | `p3-proto-shell` |
-| `create_output` needs a backend that makes outputs while running | command-fuzz 5 | `p3-drm` |
 | The focus never stays on a window that the scratchpad hides. Sway leaves it there when a child of the group is fullscreen, and then cannot switch workspaces | state 5 | kept |
 | A closed window does not hold up the transaction for 200 ms (02, 04 §1) | random-v1 1, random-v2 1 | kept |
 | A half-closed or oversized IPC stream is disconnected, and a reply to invalid UTF-8 is valid JSON (02) | wire-fuzz 4 | kept |
 
+One more state row mismatches, `floating_split_on_fresh_workspace_representation`: the fixture was
+recorded with another `foot`. The pinned Sway fails it here too, with the same box as `bloodward`.
+
 Not counted are rows that change from run to run: a transaction that waits for `foot` ends after
 200 ms, and the oracle reads the tree after 150 ms.
+
+Run the oracle inside this repository's `nix develop`. Without `pkg-config`, the runner reports the 230
+rows of its own fixture client as `not applicable`, and still looks fine.
+
+| Corpus | Phase 3, before `p3-gate` (match / mismatch) | Phase 3 |
+|---|---:|---:|
+| state | 4,936 / 51 | 4,980 / 6, and 1 unstable |
+| events | 45 / 0 | 45 / 0 |
+| i3-derived | 4,160 / 0 | 4,160 / 0 |
+| random-v1 | 499 / 1 | 499 / 1 |
+| random-v2 | 868 / 132 | 999 / 1 |
+| random-v3 | 20 / 12 | 32 / 0 |
+| command-fuzz | 449 / 0 | 449 / 0 |
+| wire-fuzz | 12 / 4 | 12 / 4 |
+
+`p3-gate` cleared the rows that the missing `xdg-decoration` had cost, and `p3-drm` those of
+`create_output`.
 
 `--compositor bloodward` works only after `p1-oracle` (`sway-ipc-run`) and `p4-i3-suite`
 (`i3-suite-run`).
@@ -666,6 +698,23 @@ when the compositor never starts, dies, never polls, or uses CPU during the wind
 over 3 seconds.
 
 **Frame time:** at most 1.0 ms p99 of compositor CPU on a 10-window workspace.
+
+Measured at the Phase 3 gate, on x86_64:
+
+| What | Measured | Limit |
+|---|---:|---:|
+| Stripped, `--opt 3` / `--opt s` | 2.70 / 2.05 MiB | 4.0 / 3.0 MiB |
+| Headless, idle: `Private_Dirty` / `VmRSS` | 5.5 / 20.5 MiB | 6 / 28 MiB |
+| Headless, 50 windows and 100 queries | 6.4 / 21.3 MiB | 12 / 35 MiB |
+| Drift after 200 more windows | 0.4% / 0.1% | 1% |
+| Poll calls and CPU ticks in 10 idle seconds | 0 / 0 | 0 / 0 |
+| `bench_damage_ring_union` | 0.29 µs | 1 µs |
+| `bench_tree_layout_50` | 4.5 µs | 15 µs |
+| `bench_cmd_parse_criteria` | 4.0 µs | 5 µs |
+| `bench_ipc_get_tree_json` | 78.6 µs | 80 µs |
+
+Not measured: both DRM rows of the memory table, and the frame time. They need a real GPU.
+`bench_ipc_get_tree_json` has no room left, and one run in four went over.
 
 ---
 

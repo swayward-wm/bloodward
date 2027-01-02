@@ -1,0 +1,28 @@
+namespace bloodward.protocols.shortcuts_inhibit
+
+test "shortcuts_inhibit holds for the focus, as the settings allow, and not under a lock" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = bloodward.protocols.output_wire.open()?
+        defer bloodward.protocols.output_wire.close(move r)
+        let _ = bloodward.wl.Shim.global(bloodward.wl.WL_SEAT, 9, 0)
+        let (seat, _) = bloodward.protocols.output_wire.wire_bind(mut r, "wl_seat", 9)
+        advertise(mut r.s)
+        let (manager, _) = bloodward.protocols.output_wire.wire_bind(mut r, "zwp_keyboard_shortcuts_inhibit_manager_v1", 1)
+        let wl = r.make(r.bind("wl_compositor", 6), 0)
+        let h = r.surface()
+        r.s.shell.surfaces.push(.{ raw: 77, wl: h.raw, base: 0 })
+        let id = r.make(manager, 1, [wl, seat])
+        sync(mut r.s) { _ => true }
+        assert bloodward.protocols.output_wire.names(r.hear()) == "$id.0" && !inhibits(r.s)
+        let _ = bloodward.wayland.seat.focus(mut r.s, .Some(h))
+        assert inhibits(r.s)
+        r.s.lock_gate.phase = .Locked
+        assert !inhibits(r.s)
+        r.s.lock_gate.phase = .Open
+        sync(mut r.s) { view => view != 77 }
+        assert bloodward.protocols.output_wire.names(r.hear()) == "$id.1" && !inhibits(r.s)
+        r.s.shell.surfaces.clear()
+        let again = r.fresh()
+        assert r.ask(manager, 1, [again, wl, seat]).any({ e => e.object == 1 && e.op == 0 && e.args[1] == bloodward.wl.ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1_ERROR_ALREADY_INHIBITED })
+    }
+}

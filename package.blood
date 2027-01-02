@@ -5,7 +5,7 @@ Package {
     ffi: Ffi {
         symbols: ["bw_*", "xkb_*", "free", "memfd_create", "wl_client_get_credentials", "pango_*", "cairo_*", "g_object_*", "FcFini",
             "libseat_*", "drm*", "gbm_*", "egl*", "gl*", "libinput_*", "udev_*", "di_info_*",
-            "Xcursor*", "mmap", "munmap", "@indirect"
+            "Xcursor*", "@indirect"
         ]
         linux: Link {
             c_sources: ["src/ffi/shim.c"]

@@ -661,11 +661,24 @@ priv fn containers_in_branch(t: Tree, root: std.SlotMap.Key<Container>, mut keys
     }
 }
 
-/// `border KIND [WIDTH]`. `can_csd` is whether the client has an xdg-decoration object, and so
-/// can be asked to draw its own frame. Tell it when `using_csd` changes.
+/// The client itself wants to draw its frame, or no longer does. A tiled window keeps its border.
+/// ref: sway/tree/view.c:view_update_csd_from_client, sway/xdg_decoration.c:set_xdg_decoration_mode
+pub fn Tree.client_csd(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, on: bool) {
+    let floating = floats(t, k)
+    edit(mut t, k) { mut c =>
+        if on && c.pending.border != .Csd { c.saved_border = c.pending.border; if floating { c.pending.border = .Csd } }
+        if !on && c.pending.border == .Csd { c.pending.border = c.saved_border }
+        c.using_csd = on
+        c.told_csd = on && floating
+    }
+    t.arrange_container(mut a, k)
+}
+
+/// `border KIND [WIDTH]`. Only a client with an xdg-decoration object can be asked to draw its own frame.
 /// ref: sway/commands/border.c:cmd_border, border_toggle, set_border
-pub fn Tree.set_border(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, kind: str, width: Option<i32>, can_csd: bool) fails { Refused } {
+pub fn Tree.set_border(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, kind: str, width: Option<i32>) fails { Refused } {
     let .Some(c) = t.containers_map.get_view(k) else { return }
+    let can_csd = c.can_csd
     if c.view_id is .None { fail Refused.Invalid("Only views can have borders") }
     let border: Border = match kind {
         "none" => .None, "normal" => .Normal, "pixel" => .Pixel,
@@ -677,6 +690,8 @@ pub fn Tree.set_border(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Containe
     let floating = floats(t, k)
     edit(mut t, k) { mut c =>
         if border == .Csd && !c.using_csd { c.saved_border = c.pending.border }
+        // Also for a tiled client that wanted this all along and was told no. Sway only passes on a change of `using_csd`.
+        c.told_csd = border == .Csd
         c.using_csd = border == .Csd
         // A tiled window keeps its border while the client draws one too.
         if border != .Csd || floating { c.pending.border = border }
@@ -871,17 +886,23 @@ test "marks, borders and titles" {
     assert t.container_by_mark("n") == .Some(one)
     t.unmark(.None, .None)?
     assert t.mark_owner.is_empty()
-    t.set_border(mut a, two, "toggle", .None, false)?
+    t.set_border(mut a, two, "toggle", .None)?
     assert t.containers_map.get_view(two) is .Some(c) && c.pending.border == .None
-    t.set_border(mut a, two, "pixel", .Some(5), false)?
+    t.set_border(mut a, two, "pixel", .Some(5))?
     assert boxes(t, two) == (rect(635, 0, 635, 1408), rect(640, 5, 625, 1398))
-    t.set_border(mut a, two, "csd", .None, true)?
-    assert t.containers_map.get_view(two) is .Some(c) && c.using_csd && c.pending.border == .Pixel
-    assert (try t.set_border(mut a, two, "csd", .None, false)) is .Err(Refused.Invalid(_))
+    edit(mut t, two) { mut c => c.can_csd = true }
+    t.set_border(mut a, two, "csd", .None)?
+    assert t.containers_map.get_view(two) is .Some(c) && c.using_csd && c.told_csd && c.pending.border == .Pixel
+    for (x, want) in [(false, Border.Pixel), (true, .Pixel)] { t.client_csd(mut a, two, x); assert t.containers_map.get_view(two) is .Some(c) && c.pending.border == want && c.using_csd == x && !c.told_csd }
+    // It wants to draw its frame, but was told no since it is tiled. Asked for by name, it gets to.
+    t.set_border(mut a, two, "csd", .None)?
+    assert t.containers_map.get_view(two) is .Some(c) && c.using_csd && c.told_csd && c.pending.border == .Pixel
+    edit(mut t, two) { mut c => c.can_csd = false }
+    assert (try t.set_border(mut a, two, "csd", .None)) is .Err(Refused.Invalid(_))
     t.add_floating(ws, two)?
     edit(mut t, two) { mut c => c.pending.geom = .{ x: 100.0, y: 100.0, width: 210.0, height: 110.0 } }
     t.arrange_container(mut a, two)
-    t.set_border(mut a, two, "normal", .Some(2), true)? // the client stays where it is
+    t.set_border(mut a, two, "normal", .Some(2))? // the client stays where it is
     assert boxes(t, two) == (rect(103, 78, 204, 129), rect(105, 105, 200, 100))
     t.policy.pango_markup = true
     t.set_title_format(one, "%title 100% [%app_id] %shell%")
@@ -903,8 +924,13 @@ test "a split gives a floating window its own border back" {
     let (t, a, ws) = fixture_tree()?
     let two = open_view(mut t, mut a, "2")?
     t.add_floating(ws, two)?
-    t.set_border(mut a, two, "pixel", .Some(3), true)?
-    t.set_border(mut a, two, "csd", .None, true)?
+    edit(mut t, two) { mut c => c.can_csd = true }
+    t.client_csd(mut a, two, true)
+    assert t.containers_map.get_view(two) is .Some(c) && c.pending.border == .Csd && c.saved_border == .Normal && c.told_csd
+    t.client_csd(mut a, two, false)
+    assert t.containers_map.get_view(two) is .Some(c) && c.pending.border == .Normal && !c.using_csd && !c.told_csd
+    t.set_border(mut a, two, "pixel", .Some(3))?
+    t.set_border(mut a, two, "csd", .None)?
     assert t.containers_map.get_view(two) is .Some(c) && c.pending.border == .Csd
     t.split_node(mut a, .Container(two), .Some(.Vert))?
     assert t.containers_map.get_view(two) is .Some(c) && c.pending.border == .Pixel && c.using_csd && parent_con(t, two) is .Some(wrap) && t.container_is_floating(wrap)

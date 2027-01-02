@@ -100,8 +100,16 @@ test "wire: KDE echoes mode and xdg-decoration configures before xdg-surface" {
         assert got[0].args == [2u32] // tiled toplevel overrides the CSD request
         let view = r.s.shell.surfaces[0].raw
         let _ = r.ask(xdg, 4, [got[3].args[0]])
-        assert bloodward.protocols.xdg_shell.decoration_for_view(r.s, view) == .None
-        let _ = r.ask(wl, 6, [])
-        assert bloodward.protocols.xdg_shell.decoration_for_view(r.s, view) == .Some(.ServerSide)
+        assert bloodward.protocols.xdg_shell.decoration_for_view(r.s, view) == .{ csd: true, negotiable: true } // what it asked for, not what it got
+        // Once it is mapped, the tree decides and each request reaches it.
+        r.s.shell.surfaces[0].state = .Mapped(.Idle)
+        r.s.shell.surfaces[0].flags.csd = true
+        let _ = r.ask(deco, 1, [2]); let _ = r.ask(deco, 2, [])
+        bloodward.protocols.xdg_shell.flush_configures(mut r.s)
+        assert r.hear().any({ e => e.object == deco && e.op == 0 && e.args == [1u32].to_vec() })
+        let _ = r.ask(deco, 0, [])
+        assert bloodward.protocols.xdg_shell.decoration_for_view(r.s, view) == .{ csd: true } // back to KDE's, which said client
+        let told = r.s.shell.updates.map { u => match u.change { .Csd(on) => "csd $on", .Negotiable(on) => "negotiable $on", _ => "other" } }
+        assert told == ["csd false", "csd false", "negotiable false"]
     }
 }

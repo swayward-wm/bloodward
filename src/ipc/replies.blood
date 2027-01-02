@@ -39,8 +39,8 @@ pub fn query(s: bloodward.command.Session, kind: u32, payload: str) -> Option<st
         GET_CONFIG => std.json.encode(ConfigText { config: s.config_text.clone() }),
         SYNC => r#"{"success": false}"#, // Sway chose not to support it
         GET_BINDING_STATE => std.json.encode(ModeName { name: s.mode.clone() }),
-        GET_INPUTS => "[]", // headless has no devices
-        GET_SEATS => seats(s.tree),
+        GET_INPUTS => inputs(s.devices),
+        GET_SEATS => seats(s.tree, s.devices),
         _ => return .None,
     })
 }
@@ -326,12 +326,19 @@ priv fn scratchpad(mut w: std.json.Writer, s: bloodward.command.Session) {
     w.end_object()
 }
 
-/// Headless outputs have no EDID and no mode list.
-/// ref: sway/ipc-json.c:ipc_json_describe_wlr_output
-priv fn put_wlr_output(mut w: std.json.Writer) {
+/// The output behind the one in the tree, as clients see it.
+priv fn physical(s: bloodward.command.Session, name: str) -> bloodward.wayland.output.Output {
+    if s.physical_outputs.find({ o => o.name == name }) is .Some(o) { s.shown_output(o) } else { .{ number: 0, name: name.clone(), description: "", width: 0, height: 0, refresh_mhz: 0, scale: 1 } }
+}
+/// ref: sway/ipc-json.c:ipc_json_output_mode_aspect_ratio_description
+priv fn aspect_name(a: bloodward.wayland.output.Aspect) -> str { match a { .Unstated => "none", .Ratio4x3 => "4:3", .Ratio16x9 => "16:9", .Ratio64x27 => "64:27", .Ratio256x135 => "256:135" } }
+/// Headless outputs have no EDID and no mode list. Sway names no aspect ratios for an output that is
+/// off, and the physical size of none.
+/// ref: sway/ipc-json.c:ipc_json_describe_wlr_output, ipc_json_output_mode_description
+priv fn put_wlr_output(mut w: std.json.Writer, o: bloodward.wayland.output.Output, on: bool) {
     w.field_bool("primary", false)
-    for name in ["make", "model", "serial"] { w.field_str(name, "Unknown") }
-    w.field_array("modes") { _ => () }
+    for (name, value) in [("make", o.make.clone()), ("model", o.model.clone()), ("serial", o.serial.clone())] { w.field_str(name, value) }
+    w.field_array("modes") { mut w => for m in o.modes { w.object() { mut w => w.field_i64("width", m.width.to_i64()); w.field_i64("height", m.height.to_i64()); w.field_i64("refresh", m.refresh_mhz.to_i64()); if on { w.field_str("picture_aspect_ratio", aspect_name(m.aspect)) } } } }
     w.field_object("features") { mut w =>
         w.field_bool("adaptive_sync", false)
         w.field_bool("hdr", false)
@@ -353,7 +360,8 @@ priv fn output(mut w: std.json.Writer, s: bloodward.command.Session, k: std.Slot
     }
     let deco = Decoration.from_arranger(s.arranger)
     begin(mut w, t, deco, node) { mut w => if !listing { for ws in o.workspaces { workspace(mut w, t, deco, ws, false) } } }
-    put_wlr_output(mut w)
+    let real = physical(s, o.name)
+    put_wlr_output(mut w, real, true)
     w.field_bool("non_desktop", false)
     w.field_bool("active", true)
     w.field_bool("dpms", power)
@@ -368,26 +376,27 @@ priv fn output(mut w: std.json.Writer, s: bloodward.command.Session, k: std.Slot
     w.field_str("adaptive_sync_status", "disabled")
     if o.active_workspace is .Some(wk) && t.workspaces_map.get_view(wk) is .Some(ws) { w.field_str("current_workspace", ws.name) }
     let (logical_w, logical_h) = if transform.is_sideways() { (o.rect.height, o.rect.width) } else { (o.rect.width, o.rect.height) }
-    let (width, height, refresh) = rule.mode ?? ((logical_w.to_f64() * o.scale).round().to_i32(), (logical_h.to_f64() * o.scale).round().to_i32(), 0)
+    let (width, height, refresh) = if s.output_factory is .Drm { (real.width, real.height, real.refresh_mhz) } else { rule.mode ?? ((logical_w.to_f64() * o.scale).round().to_i32(), (logical_h.to_f64() * o.scale).round().to_i32(), 0) }
     w.field_object("current_mode") { mut w =>
         w.field_i64("width", width.to_i64())
         w.field_i64("height", height.to_i64())
         w.field_i64("refresh", refresh.to_i64())
+        if real.modes.find({ m => (m.width, m.height, m.refresh_mhz) == (width, height, refresh) }) is .Some(m) { w.field_str("picture_aspect_ratio", aspect_name(m.aspect)) }
     }
     w.field_i64("max_render_time", (rule.max_render_time ?? 0).to_i64())
     w.field_bool("allow_tearing", rule.allow_tearing ?? false)
     w.field_bool("hdr", false)
     if listing {
         w.field_bool("focused", workspace_output(t, t.focused_workspace()) == .Some(k))
-        w.field_str("subpixel_hinting", if rule.subpixel is .Some(order) { match order { .None => "none", .Rgb => "rgb", .Bgr => "bgr", .Vrgb => "vrgb", .Vbgr => "vbgr" } } else { "unknown" })
+        w.field_str("subpixel_hinting", ["unknown", "none", "rgb", "bgr", "vrgb", "vbgr"][std.num.min(real.subpixel, 5).to_u64()])
     }
     w.end_object()
 }
 
 /// ref: sway/ipc-json.c:ipc_json_describe_disabled_output
-priv fn disabled_output(mut w: std.json.Writer, o: bloodward.tree.Output) {
+priv fn disabled_output(mut w: std.json.Writer, s: bloodward.command.Session, o: bloodward.tree.Output) {
     w.begin_object()
-    put_wlr_output(mut w)
+    put_wlr_output(mut w, physical(s, o.name), false)
     w.field_bool("non_desktop", false)
     w.field_str("type", "output")
     w.field_str("name", o.name)
@@ -402,7 +411,7 @@ priv fn outputs(s: bloodward.command.Session) -> str {
     let w = std.json.Writer.new()
     w.array() { mut w =>
         for k in s.tree.outputs { output(mut w, s, k, true) }
-        for k in s.tree.all_outputs { if s.tree.outputs_map.get_view(k) is .Some(o) && !o.enabled { disabled_output(mut w, o) } }
+        for k in s.tree.all_outputs { if s.tree.outputs_map.get_view(k) is .Some(o) && !o.enabled { disabled_output(mut w, s, o) } }
     }
     w.finish()
 }
@@ -564,19 +573,20 @@ priv fn put_view(mut w: std.json.Writer, t: bloodward.tree.Tree, k: std.SlotMap.
     }
 }
 
-/// `capabilities` counts attached devices, and headless has none, although wl_seat offers a
-/// keyboard and pointer so that clients can start.
+/// `capabilities` counts attached devices, which all belong to the first seat. Headless has none,
+/// although wl_seat offers a keyboard and pointer so that clients can start.
 /// ref: sway/ipc-json.c:ipc_json_describe_seat
-priv fn seats(t: bloodward.tree.Tree) -> str {
-    let w = std.json.Writer.new()
+priv fn seats(t: bloodward.tree.Tree, devices: [InputDevice]) -> str {
+    let (w, all) = (std.json.Writer.new(), 0u64)
+    for d in devices { all = all | match d.kind { .Pointer | .Touchpad => 1, .Keyboard => 2, .Touch => 4, .TabletTool | .TabletPad | .Switch => 0 } }
     w.array() { mut w =>
         for k in t.seats_map.keys_view() {
             let .Some(seat) = t.seats_map.get_view(k) else { continue }
             w.object() { mut w =>
                 w.field_str("name", seat.name)
-                w.field_u64("capabilities", 0)
+                w.field_u64("capabilities", if k == t.default_seat { all } else { 0 })
                 w.field_u64("focus", if t.seat_focus(k) is .Some(n) { node_id(t, n) } else { 0 })
-                w.field_array("devices") { _ => () }
+                w.field_array("devices") { mut w => if k == t.default_seat { for d in devices { write_device(mut w, d) } } }
             }
         }
     }
@@ -666,6 +676,26 @@ test "ipc output power off preserves active output and physical mode" {
     assert o.get("transform")?.as_str() == .Some("90")
     assert o.get("current_mode")?.get("width")?.as_i64() == .Some(1920)
     assert o.get("current_mode")?.get("refresh")?.as_i64() == .Some(60000)
+}
+
+test "ipc outputs show what the monitor says of itself" {
+    let s = bloodward.command.Session { tree: bloodward.tree.Tree.new(), config_path: "", config_text: "", output_factory: .Drm }
+    let panel: bloodward.wayland.output.Output = .{
+        number: 1, name: "DP-1", description: "", identifier: "Acme Wide 7", make: "Acme", model: "Wide", serial: "7", subpixel: 4, width: 2560, height: 1440, refresh_mhz: 143_912, scale: 1
+        modes: [.{ width: 2560, height: 1440, refresh_mhz: 143_912, preferred: true }, .{ width: 1920, height: 1080, refresh_mhz: 60_000, aspect: .Ratio16x9 }]
+    }
+    s.attach_output(move panel)?
+    s.settings.outputs = [.{ selector: "DP-1", mode: .Some((1, 2, 3)) }] // the monitor has no such mode
+    assert s.apply_outputs().success
+    let o = std.json.Value.parse(query(s, GET_OUTPUTS, "") ?? "[]")?.at(0)?
+    assert ["make", "model", "serial", "subpixel_hinting"].map({ key => (try o.get(key)).ok().and_then({ move v => v.as_str() }) ?? "" }) == ["Acme", "Wide", "7", "vrgb"]
+    assert o.get("modes")?.len() == 2 && o.get("modes")?.at(1)?.get("height")?.as_i64() == .Some(1080)
+    assert o.get("current_mode")?.get("width")?.as_i64() == .Some(2560) && o.get("current_mode")?.get("refresh")?.as_i64() == .Some(143_912)
+    assert o.get("modes")?.at(1)?.get("picture_aspect_ratio")?.as_str() == .Some("16:9") && o.get("current_mode")?.get("picture_aspect_ratio")?.as_str() == .Some("none")
+    s.settings.outputs.push(.{ selector: "DP-1", enabled: .Some(false) })
+    assert s.apply_outputs().success
+    let off = std.json.Value.parse(query(s, GET_OUTPUTS, "") ?? "[]")?.at(0)?
+    assert off.get("make")?.as_str() == .Some("Acme") && off.get("modes")?.len() == 2 && (try off.get("modes")?.at(1)?.get("picture_aspect_ratio")).is_err()
 }
 
 test "ipc outputs match their identifier, not their description" {

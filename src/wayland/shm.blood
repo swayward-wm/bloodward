@@ -160,6 +160,12 @@ priv fn State.reap_pool(mut s: State, raw: u64) needs { std.os.Libc } {
     std.os.close_quiet(std.os.from_raw(pool.fd))
 }
 
+/// Lets go of the pools of clients that are still there when the compositor ends.
+pub fn State.close(mut s: State) needs { std.os.Libc } {
+    s.pools.for_each(|_, p| { p.source.close(); std.os.close_quiet(std.os.from_raw(p.fd)) })
+    s.pools.clear()
+}
+
 pub fn buffer(s: State, raw: u64) -> Option<Buffer> {
     let .Some(stored) = s.buffers.get_cloned(raw) else { return .None }
     .Some(Buffer { raw, width: stored.layout.width, height: stored.layout.height, format: stored.layout.format })
@@ -183,6 +189,29 @@ pub fn with_pixels<R>(mut s: State, raw: u64, use: |[u8], Layout| -> R) -> Optio
             .Some(use(s.scratch.view_of(), stored.layout))
         },
     }
+}
+
+/// Copies the part of a picture in `box` into a buffer of just that size. Its rows are `width` pixels
+/// of four bytes. This goes through the pool's fd: writing to a mapping could raise SIGBUS, and ours
+/// is read-only. Answers whether all of it got there.
+pub fn write_pixels(s: State, raw: u64, picture: [u8], width: i32, box: bloodward.tree.Rect) -> bool needs { std.os.Libc } {
+    let .Some(stored) = s.buffers.get_cloned(raw) else { return false }
+    let .Some(pool) = s.pools.get_cloned(stored.pool) else { return false }
+    let l = stored.layout
+    if stored.object == .Destroyed || (l.width, l.height) != (box.width, box.height) || box.x < 0 || box.y < 0 || box.x + box.width > width { return false }
+    let (row, pitch, file) = (box.width.to_u64() * 4, width.to_u64() * 4, std.os.from_raw(pool.fd))
+    defer let_go(move file)
+    for y in 0..box.height.to_u64() {
+        let (from, to) = ((box.y.to_u64() + y) * pitch + box.x.to_u64() * 4, stored.offset.to_u64() + y * l.stride.to_u64())
+        if from + row > picture.len() { return false }
+        let done = 0u64
+        while done < row {
+            let n = file.pwrite(picture[from + done..from + row], to + done) ?? 0
+            if n == 0 { return false }
+            done += n
+        }
+    }
+    true
 }
 
 /// Fills `out` with `len` bytes of a file that may have shrunk or may fail to read.

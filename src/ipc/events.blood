@@ -107,8 +107,7 @@ pub enum Event {
     Binding(BindingEvent)
     Shutdown
     Tick(TickEvent)
-    // The device snapshot has the same backend-dependent fields as GET_INPUTS.
-    Input { change: InputChange, device: std.json.Value }
+    Input { change: InputChange, device: InputDevice }
     BarStateUpdate { id: str, visible_by_modifier: bool }
 }
 priv fn Event.kind(e: Event) -> EventKind {
@@ -151,7 +150,7 @@ pub fn Event.frame(e: Event, t: bloodward.tree.Tree) -> EventFrame {
                 w.field_bool("first", tick is .First)
                 w.field_str("payload", if tick is .Sent(payload) { payload } else { "" })
             },
-            .Input { change, device } => { w.field_str("change", change.wire()); w.field("input", device) },
+            .Input { change, device } => { w.field_str("change", change.wire()); w.key("input"); write_device(mut w, device) },
             .BarStateUpdate { id, visible_by_modifier } => { w.field_str("id", id); w.field_bool("visible_by_modifier", visible_by_modifier) },
             .BarConfigUpdate { .. } => (), // written as a bare bar object above
         }

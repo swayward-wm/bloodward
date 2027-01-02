@@ -197,6 +197,8 @@ pub fn on_handle(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.Z
         if req is .Destroy { bloodward.wl.Shim.destroy(me.raw) }
         return
     }
+    // No taskbar moves the focus or a window behind the lock screen.
+    if !s.lock_gate.allows_normal() && !(req is .Destroy) { return }
     let action: Action = match req {
         .Destroy => { bloodward.wl.Shim.destroy(me.raw); return },
         .SetRectangle { width, height, .. } if width < 0 || height < 0 => {
@@ -243,6 +245,11 @@ test "foreign toplevel requests reach open windows only" {
         on_handle(mut s, 9, .{ raw: 8 }, .Close)
         assert s.toplevels.requests.is_empty()
         on_handle(mut s, 9, .{ raw: 3 }, .SetFullscreen { output: .None })
+        for phase in [bloodward.wayland.LockPhase.Arming, .Locked, .Abandoned] {
+            s.lock_gate.phase = phase
+            for req in [bloodward.wl.ZwlrForeignToplevelHandleV1Request.Activate { seat: .{ raw: 4 } }, .Close, .SetFullscreen { output: .None }, .UnsetFullscreen] { on_handle(mut s, 9, .{ raw: 3 }, move req) }
+        }
+        s.lock_gate.phase = .Open
         assert s.toplevels.requests.len() == 1 && s.toplevels.requests[0].view == 5 && s.toplevels.requests[0].action is .SetFullscreen { output: .None }
         gone(mut s, bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1, 1)
         gone(mut s, bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1, 2)

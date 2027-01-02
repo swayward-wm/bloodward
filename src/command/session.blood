@@ -32,6 +32,11 @@ pub struct Session {
     pub modes: Vec<str> = ["default"]
     pub mode: str = "default"
     pub physical_outputs: Vec<bloodward.wayland.output.Output> = []
+    /// What panels keep free on each side of an output, by its number.
+    reserved: Map<u64, bloodward.tree.SideGaps> = Map.new<u64, bloodward.tree.SideGaps>()
+    /// Changes whenever something about the outputs may have.
+    pub outputs_epoch: u64 = 0
+    pub devices: Vec<bloodward.ipc.InputDevice> = []
     applied_rules: Map<u64, Vec<u64>> = Map.new<u64, Vec<u64>>()
     /// Windows that `kill` has to ask to close.
     closing: Vec<u64> = []
@@ -80,6 +85,8 @@ pub fn Session.attach_output(mut s: Session, move o: bloodward.wayland.output.Ou
 pub fn Session.detach_output(mut s: Session, number: u64) fails { bloodward.tree.TreeError } {
     let .Some(i) = s.physical_outputs.find_index({ o => o.number == number }) else { return }
     s.tree.output_begin_destroy(mut s.arranger, s.tree.all_outputs[i])?
+    let _ = s.reserved.remove(number)
+    s.outputs_epoch += 1
     let _ = (try s.physical_outputs.remove(i)).ok()
 }
 
@@ -202,11 +209,13 @@ priv fn Session.take_changes(mut s: Session, now: u64) {
 }
 
 fn Session.follow(mut s: Session, u: bloodward.protocols.xdg_shell.Update, pid: i32, size: (i32, i32), mut b: bloodward.tree.Barrier, now: u64) needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } fails { bloodward.tree.TreeError } {
-    if u.change is .Map { title, app_id, kind, fullscreen, output, .. } { s.map(u.view, pid, size, title, app_id, fullscreen, output, kind)?; return }
+    if u.change is .Map { title, app_id, kind, fullscreen, output, frame, .. } { s.map(u.view, pid, size, title, app_id, fullscreen, output, kind, frame)?; return }
     let .Some(k) = s.views.lookup(u.view) else { return }
     match u.change {
         .Unmap => { let _ = s.views.remove(u.view); s.unmap(k)? },
         .Parent(parent) => s.set_parent(k, parent),
+        .Csd(on) => s.tree.client_csd(mut s.arranger, k, on),
+        .Negotiable(yes) => { let _ = (try s.tree.containers_map.update(k) { mut c => c.can_csd = yes }).ok() },
         .Title(text) => {
             let .Some(c) = s.tree.containers_map.get_view(k) else { return }
             if c.title == text { return }
@@ -251,12 +260,13 @@ priv fn Session.move_to(mut s: Session, k: std.SlotMap.Key<bloodward.tree.Contai
 /// Puts a new window after the focused one and focuses it, unless a fullscreen window is in the
 /// way. One that asks to be fullscreen on `output` goes there instead.
 /// ref: sway/tree/view.c:view_map
-fn Session.map(mut s: Session, view: u64, pid: i32, size: (i32, i32), title: str, app_id: str, fullscreen: bool, output: Option<str>, kind: bloodward.protocols.xdg_shell.Kind = .Normal) needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } fails { bloodward.tree.TreeError } {
+fn Session.map(mut s: Session, view: u64, pid: i32, size: (i32, i32), title: str, app_id: str, fullscreen: bool, output: Option<str>, kind: bloodward.protocols.xdg_shell.Kind = .Normal, frame: bloodward.protocols.xdg_shell.Frame = .{}) needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } fails { bloodward.tree.TreeError } {
     let k = s.tree.create_view(view, title, app_id)?
     s.views.insert(view, k)
     let (border, width) = if kind == .Normal { s.settings.border } else { s.settings.floating_border }
     s.tree.containers_map.update(k) { mut c =>
         c.pid = pid
+        c.using_csd = frame.csd; c.can_csd = frame.negotiable
         c.natural_width = size.0; c.natural_height = size.1
         c.pending.border = border; c.pending.border_thickness = width
         c.current.border = .None; c.current.border_thickness = 0 // until the barrier publishes it
@@ -438,6 +448,9 @@ pub fn Session.view_state(s: Session, view: u64) -> (bool, bool) {
     }
     (active, s.tree.containers_map.get_view(k) is .Some(c) && c.pending.fullscreen_mode != .None)
 }
+
+/// Whether the client is to draw its own frame.
+pub fn Session.draws_csd(s: Session, view: u64) -> bool { s.views.lookup(view) is .Some(k) && s.tree.containers_map.get_view(k) is .Some(c) && c.can_csd && c.told_csd }
 
 /// Windows in a floating group are tiled too.
 /// ref: sway/tree/view.c:view_set_tiled
@@ -1210,6 +1223,22 @@ test "dialogs float, and take the size that their client draws" {
         assert !s.run("split v").contains("false")
         s.map(4, 1, (400, 300), "last", "app", false, .None, .Fixed)?
         assert sketch(s) == "1[tiled dialog:56x66 V[app]:406x306 last:406x306] 2[]"
+    }
+}
+
+test "border csd reaches a tiled client that had wanted it in vain" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
+        let outputs = two_outputs()
+        let s = Session.open(.None, mut outputs)?
+        let shell = bloodward.protocols.xdg_shell.State { surfaces: [.{ raw: 1, wl: 2, base: 3, role: 4, state: .Mapped(.Idle) }] }
+        s.map(1, 1, (0, 0), "a", "a", false, .None, .Normal, .{ csd: true, negotiable: true })?
+        for (line, csd) in [("nop", false), ("border csd", true), ("border csd", true), ("border pixel", false)] {
+            let before = shell.surfaces[0].flags.csd
+            assert !s.run(line).contains("false") && s.draws_csd(1) == csd
+            shell.surfaces[0].state = .Mapped(.Idle)
+            bloodward.protocols.xdg_shell.set_states(mut shell) { view => .{ csd: s.draws_csd(view) } }
+            assert shell.surfaces[0].state == (if csd == before { .Mapped(.Idle) } else { .Mapped(.Queued) }) // a configure is due
+        }
     }
 }
 

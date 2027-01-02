@@ -36,7 +36,9 @@ struct Surface {
     rect: bloodward.tree.Rect = bloodward.tree.Rect {}
     last_size: Option<(i32, i32)> = .None
 }
-pub struct State { surfaces: Vec<Surface> = [], areas: Map<u64, bloodward.tree.Rect> = Map.new() }
+/// `fresh` is a panel that just mapped and takes keys, until the seat has looked at it. `home` is the
+/// output for panels that name none.
+pub struct State { surfaces: Vec<Surface> = [], areas: Map<u64, bloodward.tree.Rect> = Map.new(), pub fresh: Option<bloodward.wl.WlSurface> = .None, pub home: Option<u64> = .None }
 pub fn State.new() -> State { State {} }
 
 pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
@@ -62,7 +64,7 @@ fn create(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, id: bloodward.
         bloodward.wayland.reject(mut s, e.client, e.target, bloodward.wl.ZWLR_LAYER_SHELL_V1_ERROR_ALREADY_CONSTRUCTED, c"surface already has a buffer")
         return
     }
-    let n: Option<u64> = if output is .Some(o) { s.outputs.bound.lookup(o.raw) } else if s.outputs.list.is_empty() { .None } else { .Some(s.outputs.list[0].number) }
+    let n: Option<u64> = if output is .Some(o) { s.outputs.bound.lookup(o.raw) } else if s.layer_shell.home is .Some(at) && s.outputs.list.any({ o => o.number == at }) { .Some(at) } else if s.outputs.list.is_empty() { .None } else { .Some(s.outputs.list[0].number) }
     let initial = Layout { kind: k }
     s.layer_shell.surfaces.push(Surface { id, wl, output: n, initial_layer: k, pending: initial, current: initial })
     if n is .Some(number) { arrange(mut s, number) }
@@ -161,6 +163,9 @@ pub fn on_commit(mut s: bloodward.wayland.State, client: u64, raw: u64, buffer: 
         bloodward.protocols.xdg_shell.dismiss_layer_popups(mut s.shell, role)
         bloodward.wayland.compositor.show_on(mut s, .{ raw }, [])
     }
+    let x = s.layer_shell.surfaces[i]
+    // ref: sway/desktop/layer_shell.c:handle_map
+    if x.phase == .Mapped && phase != .Mapped && x.current.keyboard != .None && (x.current.kind == .Top || x.current.kind == .Overlay) { s.layer_shell.fresh = .Some(.{ raw }) }
     if n is .Some(number) { arrange(mut s, number) }
 }
 
@@ -248,9 +253,9 @@ pub fn sync_output(mut s: bloodward.wayland.State, output: u64, full: Option<blo
 pub fn usable_area(s: State, output: u64) -> Option<bloodward.tree.Rect> { s.areas.get_cloned(output) }
 
 /// The seat may focus OnDemand roles through normal pointer focus; Exclusive roles
-/// in the top/overlay layers take precedence until they unmap or change mode.
-pub fn exclusive_focus(s: State, output: u64) -> Option<bloodward.wl.WlSurface> {
-    for kind in [Layer.Overlay, .Top] {
+/// in `above`, the layers on top of the windows, take precedence until they unmap or change mode.
+pub fn exclusive_focus(s: State, output: u64, above: [Layer]) -> Option<bloodward.wl.WlSurface> {
+    for kind in above {
         for i in 0..s.surfaces.len() {
             let x = s.surfaces[s.surfaces.len() - i - 1]
             if x.output == .Some(output) && x.phase == .Mapped && x.current.kind == kind && x.current.keyboard == .Exclusive {
@@ -263,6 +268,9 @@ pub fn exclusive_focus(s: State, output: u64) -> Option<bloodward.wl.WlSurface> 
 pub fn can_focus(s: State, wl: u64) -> bool {
     s.surfaces.any({ x => x.wl == wl && x.phase == .Mapped && x.current.keyboard != .None })
 }
+
+pub fn output_of(s: State, wl: u64) -> Option<u64> { if s.surfaces.find({ x => x.wl == wl }) is .Some(x) { x.output } else { .None } }
+pub fn on_top(s: State, wl: u64) -> bool { s.surfaces.any({ x => x.wl == wl && x.phase == .Mapped && x.current.kind == .Overlay }) }
 
 @derive(Copy) pub struct Item { pub wl: u64, pub role: u64, pub rect: bloodward.tree.Rect }
 pub fn mapped(s: State, output: u64, kind: Layer) -> Vec<Item> {

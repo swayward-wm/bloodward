@@ -51,7 +51,7 @@ priv fn set_floating(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>
     if on {
         let had_focus = t.seat_focus(seat) == .Some(.Container(k))
         t.add_floating(ws, k)?
-        if csd { edit(mut t, k) { mut c => c.saved_border = c.pending.border; c.pending.border = .Csd } }
+        if csd { edit(mut t, k) { mut c => c.saved_border = c.pending.border; c.pending.border = .Csd; c.told_csd = true } }
         default_size(mut t, k, a.titlebar_height)
         resize_and_center(mut t, k, a.titlebar_height)
         if parent is .Some(p) {
@@ -62,7 +62,7 @@ priv fn set_floating(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>
         if c.scratchpad { scratchpad_remove(mut t, k) }
         t.detach_container(k)?
         tile_beside_focus(mut t, k, ws)?
-        edit(mut t, k) { mut c => if csd { c.pending.border = c.saved_border }; c.width_fraction = 0.0; c.height_fraction = 0.0 }
+        edit(mut t, k) { mut c => if csd { c.pending.border = c.saved_border; c.told_csd = false }; c.width_fraction = 0.0; c.height_fraction = 0.0 }
     }
     t.note_change(move .WindowFloating(k))
 }

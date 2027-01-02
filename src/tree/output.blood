@@ -16,14 +16,6 @@ pub fn Tree.output_find_by_name(t: Tree, name: str, disabled: bool = false) -> O
     }
     .None
 }
-/// The closest output on that side of the middle of `from`.
-/// ref: sway/tree/output.c:output_get_in_direction
-pub fn Tree.output_find_by_direction(t: Tree, from: std.SlotMap.Key<Output>, d: Direction) -> Option<std.SlotMap.Key<Output>> { output_beside(t, from, d) }
-
-/// The split that a new workspace starts with: the configured one, or along the longer side.
-/// ref: sway/tree/output.c:output_get_default_layout
-pub fn Tree.output_get_default_layout(t: Tree, k: std.SlotMap.Key<Output>) -> Layout { default_split(t, .Some(k)) }
-
 /// The one check on what a caller passes: a real output that is still there. What can follow is
 /// checked by tests/verify/tree_outputs_tests.blood, not here.
 priv fn attached(t: Tree, k: std.SlotMap.Key<Output>) -> view Output fails { TreeError } {
@@ -307,13 +299,13 @@ test "the last output takes the focus along and the first one gets it" {
     t.output_enable(mut a, r)?
     assert events(t) == "init, show, init" && t.changes[1] is .WorkspaceFocus { old: .None, .. }
     assert focused(t) == "#1" && t.focused_workspace() == named(t, "1") && t.check_invariants() is .None
-    assert t.workspaces_map.values_view()[0].layout == .Horiz && t.output_get_default_layout(r) == .Vert // as Sway has it
+    assert t.workspaces_map.values_view()[0].layout == .Horiz && default_split(t, .Some(r)) == .Vert // as Sway has it
 }
 
 test "outputs are found by name and side, and panels reserve space" {
     let (t, a, l, r) = side_by_side()?
     let one = open_view(mut t, mut a, "one")?
-    assert t.output_find_by_direction(l, .Right) == .Some(r) && t.output_find_by_direction(l, .Left) is .None
+    assert output_beside(t, l, .Right) == .Some(r) && output_beside(t, l, .Left) is .None
     t.output_layout(mut a, l, rect(0, 0, 1280, 720), .{ top: 30, bottom: 20, left: 10 })?
     assert boxes(t, one).0 == rect(10, 30, 1270, 670)
     t.fullscreen_enable(mut a, .Container(one), false)?
@@ -321,11 +313,11 @@ test "outputs are found by name and side, and panels reserve space" {
     t.output_layout(mut a, l, rect(0, 0, 1280, 720), .{ top: 800 })? // more than there is
     assert t.outputs_map.get_view(l) is .Some(o) && o.usable_area == rect(0, 800, 1280, 0)
     t.output_layout(mut a, r, rect(1280, 0, 0, 720), .{})?
-    assert t.output_find_by_direction(r, .Left) is .None
+    assert output_beside(t, r, .Left) is .None
     t.output_layout(mut a, r, rect(1280, 0, 1280, 720), .{})?
-    assert t.output_find_by_direction(r, .Left) == .Some(l)
+    assert output_beside(t, r, .Left) == .Some(l)
     t.output_disable(mut a, r)?
-    assert t.output_find_by_direction(r, .Left) is .None // it keeps its box, but has no place in the layout
+    assert output_beside(t, r, .Left) is .None // it keeps its box, but has no place in the layout
     assert t.output_find_by_name("r") is .None && t.output_find_by_name("r", true) == .Some(r)
     assert t.output_find_by_name("unknown unknown unknown") == .Some(l) && t.output_find_by_name("*", true) == .Some(r)
 }

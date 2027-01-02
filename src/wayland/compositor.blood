@@ -44,6 +44,7 @@ priv struct Surface {
     damage: Vec<bloodward.tree.Rect> = []
     storage: u64 = 0
     pixels: u64 = 0
+    commit: u64 = 0
     opaque: Vec<RegionOp> = []
     input: Option<Vec<RegionOp>> = .None
     ready: Vec<bloodward.wl.WlCallback> = []
@@ -236,7 +237,9 @@ priv fn apply(mut s: bloodward.wayland.State, raw: u64, move delta: Delta) needs
         }
     }
     if delta.buffer.is_some() || !delta.buffer_damage.is_empty() || !delta.surface_damage.is_empty() { surface.pixels = s.surfaces.epoch }
+    surface.commit = s.surfaces.epoch
     let old = surface.apply(move delta)
+    bloodward.protocols.presentation_time.committed(mut s.presentation_time, raw, if surface.buffer is .Some(_) { .Visible(surface.commit) } else { .Unmapped })
     s.surfaces.objects.insert(raw, move surface)
     release_use(mut s, old)
 }
@@ -372,11 +375,12 @@ fn covers(ops: Vec<RegionOp>, x: f64, y: f64) -> bool {
 /// on no output keeps the last ones.
 /// ref: wlroots/types/scene/surface.c:handle_scene_buffer_outputs_update
 pub fn show_on(mut s: bloodward.wayland.State, me: bloodward.wl.WlSurface, outputs: Vec<u64>) needs { bloodward.wl.Shim } {
+    let best = bloodward.wayland.output.preferred(s.outputs, outputs)
+    if s.surfaces.objects.get_view(me.raw) is .Some(o) && o.outputs == outputs && (best is .None || best == o.preferred) { return }
     let .Some(obj) = s.surfaces.objects.remove(me.raw) else { return }
     let old = std.mem.replace(mut obj.outputs, outputs.clone())
     for n in old { if !outputs.contains(n) { for o in bloodward.wayland.output.objects(s.outputs, n) { me.send_leave(o) } } }
     for n in outputs { if !old.contains(n) { for o in bloodward.wayland.output.objects(s.outputs, n) { me.send_enter(o) } } }
-    let best = bloodward.wayland.output.preferred(s.outputs, outputs)
     if best is .Some(now) && best != obj.preferred {
         obj.preferred = best
         me.send_preferred_buffer_scale(now.scale)
@@ -414,6 +418,7 @@ pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodw
     bloodward.protocols.viewporter.surface_gone(mut s.viewporter, raw)
     bloodward.protocols.fractional_scale.surface_gone(mut s.fractional_scale, raw)
     bloodward.protocols.kde_decoration.surface_gone(mut s.kde_decoration, raw)
+    bloodward.protocols.presentation_time.surface_gone(mut s.presentation_time, raw)
     bloodward.wayland.subcompositor.surface_gone(mut s, raw)
     bloodward.wayland.seat.surface_gone(mut s, .{ raw })
 }
@@ -450,6 +455,9 @@ pub fn shown(s: State, raw: u64) -> Option<(bloodward.wayland.shm.Buffer, Prefer
 pub fn pixel_epochs(s: State, raw: u64) -> (u64, u64) {
     if s.objects.get_view(raw) is .Some(obj) { (obj.storage, obj.pixels) } else { (0, 0) }
 }
+
+/// Tells the commits of a surface apart, for presentation feedback.
+pub fn commit_epoch(s: State, raw: u64) -> u64 { if s.objects.get_view(raw) is .Some(obj) { obj.commit } else { 0 } }
 
 /// How large a surface is on screen, or `.None` while it has no buffer.
 pub fn buffer_size(s: bloodward.wayland.State, surface: u64) -> Option<(i32, i32)> {

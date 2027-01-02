@@ -1,0 +1,85 @@
+// Input devices as GET_INPUTS, GET_SEATS and the `input` event show them.
+// ref: sway/ipc-json.c:ipc_json_describe_input, describe_libinput_device (88869399)
+namespace bloodward.ipc
+
+@derive(Eq) pub enum Setting { Word(str), Whole(u32), Real(f64), Reals(Vec<f64>) }
+@derive(Eq) pub struct KeyboardInfo { pub repeat_delay: i32, pub repeat_rate: i32, pub layouts: Vec<str>, pub active: u64 }
+
+/// One thing that a device does. A device that is a keyboard and a pointer is two of these.
+@derive(Eq) pub struct InputDevice {
+    /// Tells two of the same model apart. IPC does not show it.
+    pub handle: u64
+    pub identifier: str, pub name: str, pub kind: bloodward.backend.input.Kind, pub vendor: u32, pub product: u32
+    pub keyboard: Option<KeyboardInfo> = .None
+    pub scroll_factor: Option<f64> = .None
+    /// What libinput can set on it, in Sway's order. What it cannot is missing.
+    pub libinput: Vec<(str, Setting)> = []
+}
+
+priv fn write_device(mut w: std.json.Writer, d: InputDevice) {
+    w.begin_object()
+    w.field_str("identifier", d.identifier)
+    w.field_str("name", d.name)
+    w.field_str("type", d.kind.name())
+    if d.keyboard is .Some(k) {
+        w.field_i64("repeat_delay", k.repeat_delay.to_i64())
+        w.field_i64("repeat_rate", k.repeat_rate.to_i64())
+        w.field("xkb_layout_names", k.layouts)
+        if k.active < k.layouts.len() {
+            w.field_u64("xkb_active_layout_index", k.active)
+            w.field_str("xkb_active_layout_name", k.layouts[k.active])
+        }
+    }
+    if d.scroll_factor is .Some(f) { w.field_f64("scroll_factor", f) }
+    w.field_object("libinput") { mut w =>
+        for (name, value) in d.libinput {
+            match value { .Word(v) => w.field_str(name, v), .Whole(v) => w.field_u64(name, v.to_u64()), .Real(v) => w.field_f64(name, v), .Reals(v) => w.field(name, v) }
+        }
+    }
+    w.field_u64("vendor", d.vendor.to_u64())
+    w.field_u64("product", d.product.to_u64())
+    w.end_object()
+}
+priv fn inputs(devices: [InputDevice]) -> str {
+    let w = std.json.Writer.new()
+    w.array() { mut w => for d in devices { write_device(mut w, d) } }
+    w.finish()
+}
+
+/// Takes the devices as they are now, and tells those who follow `input` what is different.
+/// ref: sway/input/input-manager.c:handle_new_input, sway/input/keyboard.c:sway_keyboard_configure
+pub fn note_devices(mut s: bloodward.command.Session, move now: Vec<InputDevice>) {
+    let old = std.mem.replace(mut s.devices, now.clone())
+    for o in old { if !now.any({ n => o.is(n) }) { capture_event(mut s.tree, .Input { change: .Removed, device: o.clone() }) } }
+    for n in now {
+        let .Some(o) = old.find({ o => o.is(n) }) else { capture_event(mut s.tree, .Input { change: .Added, device: n.clone() }); continue }
+        if o.libinput != n.libinput { capture_event(mut s.tree, .Input { change: .LibinputConfig, device: n.clone() }) }
+        let (.Some(was), .Some(is)) = (o.keyboard.clone(), n.keyboard.clone()) else { continue }
+        if was.layouts != is.layouts { capture_event(mut s.tree, .Input { change: .XkbKeymap, device: n.clone() }) }
+        else if was.active != is.active { capture_event(mut s.tree, .Input { change: .XkbLayout, device: n.clone() }) }
+    }
+}
+priv fn InputDevice.is(a: InputDevice, b: InputDevice) -> bool { a.handle == b.handle && a.kind == b.kind }
+
+test "ipc lists input devices, and tells what changed about them" {
+    let s = bloodward.command.Session { tree: bloodward.tree.Tree.new(), config_path: "", config_text: "" }
+    assert query(s, GET_INPUTS, "") == .Some("[]")
+    let .Accepted(all) = parse_events(r#"["input"]"#) else { assert false; return }
+    s.tree.ipc_events.interested = all
+    let keys = InputDevice { handle: 7, identifier: "1:2:Board", name: "Board", kind: .Keyboard, vendor: 1, product: 2, keyboard: .Some(.{ repeat_delay: 600, repeat_rate: 25, layouts: ["English (US)", "German"], active: 0 }), libinput: [("send_events", .Word("enabled"))] }
+    let mouse = InputDevice { kind: .Pointer, keyboard: .None, scroll_factor: .Some(1.0), libinput: [("accel_speed", .Real(0.5)), ("scroll_button", .Whole(274)), ("calibration_matrix", .Reals([1.0, 0.0]))], ..keys.clone() }
+    note_devices(mut s, [keys.clone(), mouse.clone()])
+    assert query(s, GET_INPUTS, "") == .Some(r#"[{"identifier":"1:2:Board","name":"Board","type":"keyboard","repeat_delay":600,"repeat_rate":25,"xkb_layout_names":["English (US)","German"],"xkb_active_layout_index":0,"xkb_active_layout_name":"English (US)","libinput":{"send_events":"enabled"},"vendor":1,"product":2},{"identifier":"1:2:Board","name":"Board","type":"pointer","scroll_factor":1.0,"libinput":{"accel_speed":0.5,"scroll_button":274,"calibration_matrix":[1.0,0.0]},"vendor":1,"product":2}]"#)
+    let seats = std.json.Value.parse(query(s, GET_SEATS, "") ?? "[]")?.at(0)?
+    assert seats.get("capabilities")?.as_i64() == .Some(3) && seats.get("devices")?.len() == 2
+    note_devices(mut s, [keys.clone(), mouse.clone()]) // nothing new
+    keys.keyboard = .Some(.{ repeat_delay: 600, repeat_rate: 25, layouts: ["English (US)", "German"], active: 1 })
+    note_devices(mut s, [keys.clone(), mouse.clone()])
+    keys.keyboard = .Some(.{ repeat_delay: 600, repeat_rate: 25, layouts: ["German"], active: 0 })
+    mouse.libinput = []
+    note_devices(mut s, [keys.clone(), mouse])
+    note_devices(mut s, [keys])
+    let heard: Vec<str> = []
+    for f in take_frames(mut s.tree.ipc_events) { let e = std.json.Value.parse(f.body)?; heard.push("${e.get("change")?.as_str() ?? ""} ${e.get("input")?.get("type")?.as_str() ?? ""}") }
+    assert heard == ["added keyboard", "added pointer", "xkb_layout keyboard", "xkb_keymap keyboard", "libinput_config pointer", "removed pointer"]
+}

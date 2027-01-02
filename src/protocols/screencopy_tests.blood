@@ -1,0 +1,88 @@
+namespace bloodward.protocols.screencopy
+
+test "lock_capture refuses a capture at the wire while locked" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = bloodward.protocols.output_wire.open()?
+        defer bloodward.protocols.output_wire.close(move r)
+        advertise(mut r.s)
+        let (manager, _) = bloodward.protocols.output_wire.wire_bind(mut r, "zwlr_screencopy_manager_v1", 3)
+        let output = r.bind("wl_output", 4)
+        source_changed(mut r.s.screencopy, 1, .Some(.{ width: 10, height: 10, scale: 2.0 }))
+        r.s.lock_gate.phase = .Locked
+        let frame = r.fresh()
+        let events = r.ask(manager, 0, [frame, 0, output])
+        assert bloodward.protocols.output_wire.names(events) == "$frame.3"
+    }
+}
+
+priv fn test_copy_with_damage(mut s: bloodward.wayland.State, buffer: bloodward.wl.WlBuffer) needs { bloodward.wl.Shim, std.os.Libc } fails { std.Malformed } {
+    let batch = bloodward.ffi.Batch.new()
+    let raw = s.screencopy.frames.keys_view().last() ?? 0
+    batch.push(bloodward.ffi.EV_REQUEST, bloodward.wl.ZWLR_SCREENCOPY_FRAME_V1, 2, 0, raw, [buffer.raw], [])
+    request(mut s, batch.events[0], batch.args_of(batch.events[0]), [])?
+    assert s.screencopy.frames.lookup(raw) is .Some(.Waiting(_, dest, timing)) && dest == buffer && timing == .OnDamage
+}
+
+test "lock_capture fails an already waiting copy_with_damage before writing" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.os.Libc, std.sys.Host } {
+        let r = bloodward.protocols.output_wire.open()?
+        defer bloodward.protocols.output_wire.close(move r)
+        advertise(mut r.s)
+        let (manager, _) = bloodward.protocols.output_wire.wire_bind(mut r, "zwlr_screencopy_manager_v1", 3)
+        let output = r.bind("wl_output", 4)
+        source_changed(mut r.s.screencopy, 1, .Some(.{ width: 10, height: 10, scale: 2.0 }))
+
+        // Feed a real SHM layout to the copy request; the Rig cannot send SCM_RIGHTS.
+        let pool = bloodward.wl.WlShmPool { raw: 1000 }
+        let buffer = bloodward.wl.WlBuffer { raw: 1001 }
+        let fd = bloodward.wayland.xkb.Xkb.memfd_create(c"capture-test", 1)?
+        bloodward.wayland.shm.on_shm(mut r.s, 0, .{ raw: 0 }, .CreatePool { id: pool, fd, size: 400 })
+        defer bloodward.wayland.shm.gone(mut r.s, bloodward.wl.WL_SHM_POOL, pool.raw)
+        defer bloodward.wayland.shm.gone(mut r.s, bloodward.wl.WL_BUFFER, buffer.raw)
+        bloodward.wayland.shm.on_pool(mut r.s, 0, pool, .CreateBuffer { id: buffer, offset: 0, width: 10, height: 10, stride: 40, format: bloodward.wl.WL_SHM_FORMAT_XRGB8888 })
+
+        let frame = r.fresh()
+        assert bloodward.protocols.output_wire.names(r.ask(manager, 0, [frame, 0, output])) == "$frame.0 $frame.6"
+        test_copy_with_damage(mut r.s, buffer)?
+        assert needs_frame(r.s.screencopy, 1)
+
+        r.s.lock_gate.phase = .Arming
+        present(mut r.s.screencopy, r.s.lock_gate, 1, .Normal, .{ seconds: 0, nanoseconds: 0 }, []) { _ => assert false; .Failed }
+        assert bloodward.protocols.output_wire.names(r.hear()) == "$frame.3"
+        assert r.s.screencopy.frames.is_empty()
+
+        r.s.lock_gate.phase = .Open
+        r.s.lock_gate.lock_gen += 1
+        let region_frame = r.fresh()
+        let offered = r.ask(manager, 1, [region_frame, 1, output, (-1i32).to_u32(), (-1i32).to_u32(), 6, 6])
+        assert bloodward.protocols.output_wire.names(offered) == "$region_frame.0 $region_frame.6"
+        assert offered[0].args == [bloodward.wl.WL_SHM_FORMAT_XRGB8888, 10, 10, 40].to_vec()
+        test_copy_with_damage(mut r.s, buffer)?
+        present(mut r.s.screencopy, r.s.lock_gate, 1, .Normal, .{ seconds: 0x1_0000_0002, nanoseconds: 3 }, []) { dst =>
+            assert dst.buffer == buffer && dst.cursor == .Include && dst.box == bloodward.tree.Rect { width: 10, height: 10 }
+            .YInverted
+        }
+        let result = r.hear()
+        assert bloodward.protocols.output_wire.names(result) == "$region_frame.1 $region_frame.4 $region_frame.2"
+        assert result[0].args == [1u32].to_vec() && result[1].args == [0u32, 0, 10, 10].to_vec() && result[2].args == [1u32, 2, 3].to_vec()
+
+        let waiting = r.make(manager, 0, [0, output])
+        test_copy_with_damage(mut r.s, buffer)?
+        assert !needs_frame(r.s.screencopy, 1)
+        let damage = [bloodward.tree.Rect { x: 9, y: 9, width: 2, height: 2 }]
+        present(mut r.s.screencopy, r.s.lock_gate, 1, .Normal, .{ seconds: 0, nanoseconds: 0 }, damage) { _ => .Written }
+        let result = r.hear()
+        assert bloodward.protocols.output_wire.names(result) == "$waiting.1 $waiting.4 $waiting.2"
+        assert result[1].args == [9u32, 9, 1, 1].to_vec()
+
+        source_changed(mut r.s.screencopy, 1, .Some(.{ width: 10, height: 10, scale: 1.0 }))
+        let refreshed = r.make(manager, 0, [0, output])
+        let _ = r.ask(manager, 2, []) // the frame can outlive its manager
+        test_copy_with_damage(mut r.s, buffer)?
+        assert needs_frame(r.s.screencopy, 1)
+        present(mut r.s.screencopy, r.s.lock_gate, 1, .Normal, .{ seconds: 0, nanoseconds: 0 }, []) { _ => .Written }
+        let result = r.hear()
+        assert result.any({ e => e.object == refreshed && e.op == 4 && e.args == [0u32, 0, 10, 10].to_vec() })
+        assert r.s.screencopy.damage.is_empty()
+    }
+}

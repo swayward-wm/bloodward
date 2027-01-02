@@ -20,9 +20,11 @@ pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodw
     if iface == bloodward.wl.ORG_KDE_KWIN_SERVER_DECORATION { let _ = s.kde_decoration.decorations.remove(raw) }
 }
 pub fn surface_gone(mut s: State, raw: u64) { s.decorations.retain { _, d => d.surface != raw } }
-pub fn preference(s: State, raw: u64) -> Option<bloodward.protocols.xdg_decoration.Mode> {
-    let d = s.decorations.values_view().find({ d => d.surface == raw }) ?? return .None
-    if d.mode == .ServerSide { .Some(.ServerSide) } else { .Some(.ClientSide) }
+/// Whether the client draws its own frame. One that never spoke of it does.
+/// ref: sway/desktop/xdg_shell.c:handle_map
+pub fn client_side(s: State, raw: u64) -> bool {
+    let d = s.decorations.values_view().find({ d => d.surface == raw }) ?? return true
+    d.mode == .ClientSide
 }
 
 pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs { bloodward.wl.Shim, std.os.Libc } fails { std.Malformed } {
@@ -37,8 +39,11 @@ pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64],
         .Release => { gone(mut s, e.iface, e.target); bloodward.wl.Shim.destroy(e.target) },
         .RequestMode { mode } => {
             let requested = decode_mode(mode) ?? return
-            let changed = s.kde_decoration.decorations.modify(me.raw) { it => it.mode = requested }
-            if changed { me.send_mode(requested.wire()) }
+            let d = s.kde_decoration.decorations.lookup(me.raw) ?? return
+            s.kde_decoration.decorations.insert(me.raw, Decoration { mode: requested, ..d })
+            me.send_mode(requested.wire())
+            // ref: sway/decoration.c:server_decoration_handle_mode
+            if s.shell.surfaces.find({ x => x.wl == d.surface }) is .Some(x) { bloodward.protocols.xdg_shell.wants_csd(mut s.shell, x.role, requested == .ClientSide) }
         },
     }
 }

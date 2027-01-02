@@ -150,6 +150,16 @@ pub fn handle(mut s: State, e: bloodward.ffi.Event, batch: bloodward.ffi.Batch) 
     }
 }
 
+/// `handle` for a session with a renderer, which takes buffers that clients drew on the GPU.
+pub fn handle_drm(mut s: State, e: bloodward.ffi.Event, batch: bloodward.ffi.Batch) needs { bloodward.wl.Shim, std.os.Libc, std.sys.Stdio, bloodward.ffi.Egl, xkb.Xkb } {
+    let ours = e.iface == bloodward.wl.ZWP_LINUX_DMABUF_V1 || e.iface == bloodward.wl.ZWP_LINUX_BUFFER_PARAMS_V1 || e.iface == bloodward.wl.ZWP_LINUX_DMABUF_FEEDBACK_V1
+    if !ours || e.kind != bloodward.ffi.EV_REQUEST || s.dead.contains(e.client) { handle(mut s, e, batch); return }
+    let a = batch.args_of(e)
+    try { bloodward.protocols.dmabuf.request_drm(mut s, e, a, batch.bytes_of(e))? } catch {
+        std.Malformed { .. } => { bloodward.wl.close_fds(e.iface, e.op, a); reject(mut s, e.client, e.target, 1, c"malformed request") }
+    }
+}
+
 /// Unwired extension handlers must not claim descriptors or silently accept requests.
 pub fn unimplemented_request(mut s: State, e: bloodward.ffi.Event, a: [u64]) needs { bloodward.wl.Shim, std.os.Libc } {
     bloodward.wl.close_fds(e.iface, e.op, a)

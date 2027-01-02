@@ -21,6 +21,10 @@ fn pixel(view: bloodward.tree.Rect, x: i32, y: i32) -> u32 needs { bloodward.ffi
     rgba[0].to_u32() << 24 | rgba[1].to_u32() << 16 | rgba[2].to_u32() << 8 | rgba[3].to_u32()
 }
 
+fn Painter.paint(mut g: Painter, mut s: bloodward.wayland.State, pass: ScenePass, view: bloodward.tree.Rect, damage: Region) needs { bloodward.ffi.Gles2, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, std.os.Libc, std.Unsafe } fails { RenderError } {
+    g.paint_impl(mut s, pass, view, damage, { _ => .None })?
+}
+
 test "offscreen buffer transforms rotate and reflect all four corners" {
     provide { bloodward.ffi.Egl, bloodward.ffi.Gles2, bloodward.ffi.Xcursor, std.sys.Host, std.Unsafe } {
         let platforms = extensions(bloodward.ffi.Egl.query_string(.None, bloodward.ffi.EGL_EXTENSIONS))
@@ -72,7 +76,7 @@ test "offscreen SHM reattach preserves undamaged texels and accumulates pending 
         fixture_surface(mut s, 7, 4)
         defer bloodward.wayland.compositor.gone(mut s, bloodward.wl.WL_SURFACE, 7)
         let view = bloodward.tree.Rect { width: 3, height: 1 }
-        let screen = Screen { clip: view, origin: .{}, scale: 1 }
+        let screen = Screen { clip: view, origin: .{}, scale: 1.0 }
         let pass = ScenePass { tag: .Normal, color: 0x000000ff }
         add_surface(mut pass, s, 7, 0.0, 0.0, screen)
         painter.paint(mut s, pass, view, full_damage(view))?
@@ -135,7 +139,7 @@ test "mapped popup trees overlay windows at their xdg geometry offsets" {
         bloodward.wayland.subcompositor.on_subsurface(mut s, 1, .{ raw: 10 }, .SetPosition { x: 4, y: 5 })
         bloodward.wayland.compositor.on_surface(mut s, 1, .{ raw: 14 }, .Commit)
         let view = bloodward.tree.Rect { width: output.width, height: output.height }
-        let pass = compose(s, session, barrier, 1, output.name, 1, view, .{ arrow: .Unavailable })
+        let pass = compose(s, session, barrier, 1, output.name, 1.0, view, .{ arrow: .Unavailable })
         let rendered: Vec<(u64, i32, i32)> = []
         for item in pass.draws { if item is .Surface(r, img) { rendered.push((img.surface, r.x, r.y)) } }
         assert rendered.len() == 5
@@ -185,13 +189,13 @@ test "lock_render offscreen never samples normal content during lock or abandonm
         defer bloodward.ffi.release_fonts()
         barrier.commit_dirty(mut session.tree, 0, true)
         let view = bloodward.tree.Rect { width: 4, height: 4 }
-        let open = compose(s, session, barrier, 1, output.name, 1, view, painter.cursor)
+        let open = compose(s, session, barrier, 1, output.name, 1.0, view, painter.cursor)
         assert open.tag == .Normal && open.draws.len() == 1
         painter.paint(mut s, open, view, full_damage(view))?
         assert pixel(view, 0, 0) == 0x00ff00ff
         for phase in [bloodward.wayland.LockPhase.Arming, .Locked] {
             s.lock_gate.phase = phase
-            let locked = compose(s, session, barrier, 1, output.name, 1, view, painter.cursor)
+            let locked = compose(s, session, barrier, 1, output.name, 1.0, view, painter.cursor)
             assert locked.tag == .Lock(9)
             painter.paint(mut s, locked, view, full_damage(view))?
             assert pixel(view, 0, 0) == 0x0000ffff && pixel(view, 1, 0) == 0x000000ff
@@ -199,14 +203,51 @@ test "lock_render offscreen never samples normal content during lock or abandonm
             assert locked.draws.len() == 2 && locked.draws.all({ d => d is .Surface(_, img) && (img.surface == 7 || img.surface == 8) })
             assert !s.lock_gate.is_covered(1)
         }
-        let blank = compose(s, session, barrier, 2, output.name, 1, view, painter.cursor)
+        let blank = compose(s, session, barrier, 2, output.name, 1.0, view, painter.cursor)
         assert blank.tag == .Lock(9) && blank.draws.is_empty()
         painter.paint(mut s, blank, view, full_damage(view))?
         assert pixel(view, 0, 0) == 0x000000ff
         s.lock_gate.phase = .Abandoned
-        let abandoned = compose(s, session, barrier, 1, output.name, 1, view, painter.cursor)
+        let abandoned = compose(s, session, barrier, 1, output.name, 1.0, view, painter.cursor)
         assert abandoned.tag == .Lock(9) && abandoned.draws.is_empty()
         painter.paint(mut s, abandoned, view, full_damage(view))?
         assert pixel(view, 0, 0) == 0x990000ff
+    }
+}
+
+test "lock_capture offscreen copies the asked part of the scene, with or without the pointer, and nothing once locked" {
+    provide { bloodward.ffi.Egl, bloodward.ffi.Gles2, bloodward.wl.Shim, bloodward.ffi.Xcursor, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, bloodward.wayland.xkb.Xkb, std.sys.Host, std.os.Libc, std.Unsafe } {
+        let platforms = extensions(bloodward.ffi.Egl.query_string(.None, bloodward.ffi.EGL_EXTENSIONS))
+        if !has_extension(platforms, "EGL_MESA_platform_surfaceless") { return }
+        let egl = open_egl(PLATFORM_SURFACELESS_MESA, .None, PBUFFER_BIT)?
+        defer egl.close()
+        let win = offscreen(egl, 3, 2)?
+        defer { egl.unbind(); let _ = bloodward.ffi.Egl.destroy_surface(egl.display, win) }
+        let painter = Painter.open()?
+        let s = bloodward.wayland.State.new(false)
+        let fd = bloodward.wayland.xkb.Xkb.memfd_create(c"capture-test", 3)?
+        let pool = bloodward.wl.WlShmPool { raw: 3 }
+        std.os.write_raw_all(fd, [7u8; 20])?
+        bloodward.wayland.shm.on_shm(mut s, 1, .{ raw: 2 }, .CreatePool { id: pool, fd, size: 20 })
+        defer bloodward.wayland.shm.gone(mut s, bloodward.wl.WL_SHM_POOL, pool.raw)
+        bloodward.wayland.shm.on_pool(mut s, 1, pool, .CreateBuffer { id: .{ raw: 4 }, offset: 4, width: 2, height: 2, stride: 8, format: bloodward.wl.WL_SHM_FORMAT_XRGB8888 })
+        defer bloodward.wayland.shm.gone(mut s, bloodward.wl.WL_BUFFER, 4)
+        // A blue row above a green one, with a red pointer in the corner at the top right.
+        let view = bloodward.tree.Rect { width: 3, height: 2 }
+        let pass = ScenePass { tag: .Normal, color: 0x00ff00ff, pointer: 1, draws: [.Fill(.{ width: 3, height: 1 }, 0x0000ffff), .Fill(.{ x: 2, width: 1, height: 1 }, 0xff0000ff)] }
+        let (blue, green, red) = ([255u8, 0, 0], [0u8, 255, 0], [0u8, 0, 255])
+        for (cursor, phase, want) in [(bloodward.protocols.screencopy.Cursor.Exclude, bloodward.wayland.LockPhase.Open, [blue, blue, green, green]), (.Include, .Open, [blue, red, green, green]), (.Include, .Arming, [blue, red, green, green])] {
+            s.lock_gate.phase = phase
+            s.screencopy.frames.insert(9, .Waiting(.{ manager: 1, output: 1, box: .{ x: 1, y: 0, width: 2, height: 2 }, cursor, generation: 0 }, .{ raw: 4 }, .NextFrame))
+            painter.capture(mut s, pass, view, 1, [], 5, { _ => .None })
+            let got = [0u8; 20]
+            assert std.os.Libc.pread(fd, mut got, 0)? == 20
+            assert got[0..4] == [7u8, 7, 7, 7] // the pool before the buffer
+            for i in 0..4u64 { assert got[4 + 4 * i..7 + 4 * i] == want[i] }
+            assert s.screencopy.frames.lookup(9) is .Some(.Used) == (phase == .Open)
+            // The frame for the screen is not disturbed: the context still draws to the window.
+            painter.paint(mut s, pass, view, full_damage(view))?
+            assert pixel(view, 2, 0) == 0xff0000ff && pixel(view, 0, 1) == 0x00ff00ff
+        }
     }
 }

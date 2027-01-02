@@ -1,0 +1,167 @@
+namespace bloodward.backend.outputs
+
+/// A session with one output of its own, whose client knows it, and the event loop's part around it.
+struct Stage { r: bloodward.protocols.output_wire.Rig, session: bloodward.command.Session, desk: State }
+priv fn stage() -> Stage needs { bloodward.wl.Shim, std.os.Libc, std.sys.Host, bloodward.wayland.xkb.Xkb } fails { std.os.Errno, std.Malformed, std.sys.IoError, bloodward.tree.TreeError } {
+    let r = bloodward.protocols.output_wire.open()?
+    let outputs = r.s.outputs.list.clone()
+    let session = bloodward.command.Session.open(.None, mut outputs)?
+    session.output_factory = .Headless(2)
+    .{ r: move r, session: move session, desk: .{} }
+}
+/// Comes around until nothing is left to do, as the event loop does.
+priv fn Stage.settle(mut t: Stage) needs { bloodward.wl.Shim, std.sys.Stdio } {
+    for _ in 0..9u64 {
+        sync(mut t.desk, mut t.r.s, mut t.session, .None)
+        if !serve(mut t.desk, mut t.r.s, mut t.session, .Headless) { return }
+    }
+    assert false
+}
+
+test "output clients change, test and switch off an output, and hear what came of it" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host, bloodward.wayland.xkb.Xkb } {
+        let t = stage()?
+        bloodward.protocols.output_management.advertise(mut t.r.s)
+        let (manager, _) = bloodward.protocols.output_wire.wire_bind(mut t.r, "zwlr_output_manager_v1", 4)
+        bloodward.protocols.output_power.advertise(mut t.r.s)
+        let (powers, _) = bloodward.protocols.output_wire.wire_bind(mut t.r, "zwlr_output_power_manager_v1", 1)
+        let out = t.r.bind("wl_output", 4)
+        t.settle()
+        let told = t.r.hear()
+        let (head, serial) = (told.filter({ e => e.object == manager && e.op == 0 })[0].args[0], told.filter({ e => e.object == manager && e.op == 1 })[0].args[0])
+        let newest = head
+        // The test changes nothing. The same again is applied, and both the tree and `wl_output` follow.
+        for (op, width) in [(3u32, 5i32), (2, 8)] {
+            let config = t.r.make(manager, 0, [serial])
+            let edit = t.r.make(config, 0, [head])
+            let _ = t.r.ask(edit, 1, [1600, 900, 75_000]); let _ = t.r.ask(edit, 2, [40, 20]); let _ = t.r.ask(edit, 4, [320])
+            let _ = t.r.ask(config, op, [])
+            t.settle()
+            let news = t.r.hear()
+            assert news.any({ e => e.object == config && e.op == 0 }) && news.any({ e => e.object == out && e.op == 1 }) == (op == 2)
+            let want: bloodward.tree.Rect = if op == 2 { .{ x: 40, y: 20, width: 1280, height: 720 } } else { .{ width, height: 5 } }
+            assert t.session.output_box("A") == .Some(want) && bloodward.protocols.xdg_output.current(t.r.s, 1) == .Some(want)
+            // Another mode makes it another head, as in wlroots.
+            if op == 2 { newest = news.filter({ e => e.object == manager && e.op == 0 })[0].args[0]; assert news.any({ e => e.object == manager && e.op == 1 && e.args[0] != serial }) && t.session.output_scale("A") == .Some(1.25) }
+        }
+        // What it cannot do fails, and nothing of it stays.
+        let (serial, rules) = (t.r.s.output_management.serial, t.session.settings.outputs.clone())
+        let config = t.r.make(manager, 0, [serial])
+        let edit = t.r.make(config, 0, [newest])
+        let _ = t.r.ask(edit, 5, [1])
+        let _ = t.r.ask(config, 2, [])
+        t.settle()
+        assert t.r.hear().any({ e => e.object == config && e.op == 1 }) && t.session.settings.outputs == rules
+        // Power leaves the layout alone.
+        let control = t.r.fresh()
+        assert t.r.ask(powers, 0, [control, out]).any({ e => e.object == control && e.op == 0 && e.args[0] == 1 })
+        let _ = t.r.ask(control, 0, [0])
+        t.settle()
+        assert t.r.hear().any({ e => e.object == control && e.op == 0 && e.args[0] == 0 }) && t.session.output_box("A") is .Some(_)
+        assert bloodward.command.output_rule(t.session.settings, "A", "").power == .Some(false)
+        // A command does the same, and its clients hear of it.
+        t.session.settings.outputs.push(.{ selector: "A", power: .Some(true), enabled: .Some(false) })
+        assert t.session.apply_outputs().success
+        t.settle()
+        assert t.session.output_box("A") is .None && bloodward.protocols.xdg_output.current(t.r.s, 1) is .None
+        assert t.r.s.output_management.heads[0].active is .None && t.r.s.lock_gate.surfaces.is_empty()
+        let Stage { r, .. } = move t
+        bloodward.protocols.output_wire.close(move r)
+    }
+}
+
+/// Switches the output off or on, as a command does, and lets everyone know.
+priv fn Stage.switch(mut t: Stage, on: bool, mode: (i32, i32)) -> Vec<bloodward.protocols.output_wire.Event> needs { bloodward.wl.Shim, std.os.Libc, std.sys.Stdio } {
+    t.session.settings.outputs.push(.{ selector: "A", enabled: .Some(on), mode: .Some((mode.0, mode.1, 60_000)) })
+    assert t.session.apply_outputs().success
+    t.settle()
+    let lit: Vec<u64> = if on { [1] } else { [] }
+    bloodward.protocols.session_lock.sync(mut t.r.s, lit)
+    t.r.hear()
+}
+
+test "lock_output a lock surface and an xdg-output outlive a disable, and hear the size again" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host, bloodward.wayland.xkb.Xkb } {
+        let t = stage()?
+        bloodward.protocols.xdg_output.advertise(mut t.r.s)
+        let (places, _) = bloodward.protocols.output_wire.wire_bind(mut t.r, "zxdg_output_manager_v1", 3)
+        bloodward.protocols.session_lock.advertise(mut t.r.s)
+        let (locks, _) = bloodward.protocols.output_wire.wire_bind(mut t.r, "ext_session_lock_manager_v1", 1)
+        let (out, comp) = (t.r.bind("wl_output", 4), t.r.bind("wl_compositor", 6))
+        t.settle()
+        let (place, lock, wl) = (t.r.make(places, 1, [out]), t.r.make(locks, 1), t.r.make(comp, 0))
+        let handle = t.r.surface()
+        let id = t.r.fresh()
+        let first = t.r.ask(lock, 1, [id, wl, out])
+        assert first.any({ e => e.object == id && e.args[1..3] == [5u32, 5] }) // it has a scale of 2
+        let _ = t.r.ask(id, 1, [first.filter({ e => e.object == id })[0].args[0]])
+        // Off, on with the same size, off, and on with another. What is asked for in between gets its answer then.
+        let off = t.switch(false, (10, 10))
+        assert !off.any({ e => e.object == place || e.object == id }) && t.r.s.lock_gate.surfaces.lookup(1) == .Some(handle)
+        let late = t.r.make(places, 1, [out])
+        let serial = 0u32
+        for (on, mode) in [(true, (10i32, 10i32)), (false, (10, 10)), (true, (800, 600))] {
+            let news = t.switch(on, mode)
+            let size = [mode.0.to_u32() / 2, mode.1.to_u32() / 2]
+            for x in [place, late] { assert news.any({ e => e.object == x && e.op == 0 }) == on && news.any({ e => e.object == x && e.op == 1 && e.args == size.to_vec() }) == on }
+            assert news.filter({ e => e.object == id }).len() == (if on { 1 } else { 0 })
+            if on { let c = news.filter({ e => e.object == id })[0]; assert c.op == 0 && c.args[1..3] == size; serial = c.args[0] }
+            assert t.r.s.lock_gate.surfaces.lookup(1) == .Some(handle)
+        }
+        assert !t.r.ask(id, 1, [serial]).any({ e => e.object == 1 && e.op == 0 })
+        // Only an output that is gone for good takes them along.
+        t.session.detach_output(1)?
+        bloodward.wayland.output.withdraw(mut t.r.s, 1)
+        t.settle()
+        bloodward.protocols.session_lock.sync(mut t.r.s, [])
+        assert t.r.s.lock_gate.surfaces.is_empty() && t.r.s.session_lock.surfaces.is_empty() && t.r.s.xdg_output.objects.is_empty()
+        let Stage { r, .. } = move t
+        bloodward.protocols.output_wire.close(move r)
+    }
+}
+
+test "lock_output a lock surface made while the output is off is configured once that is on" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host, bloodward.wayland.xkb.Xkb } {
+        let t = stage()?
+        bloodward.protocols.session_lock.advertise(mut t.r.s)
+        let (locks, _) = bloodward.protocols.output_wire.wire_bind(mut t.r, "ext_session_lock_manager_v1", 1)
+        let (out, comp) = (t.r.bind("wl_output", 4), t.r.bind("wl_compositor", 6))
+        let _ = t.switch(false, (10, 10))
+        let (lock, wl, id) = (t.r.make(locks, 1), t.r.make(comp, 0), t.r.at + 1)
+        assert t.r.ask(lock, 1, [t.r.fresh(), wl, out]).any({ e => e.object == id && e.op == 0 && e.args[1..3] == [0u32, 0] })
+        assert t.switch(true, (800, 600)).any({ e => e.object == id && e.op == 0 && e.args[1..3] == [400u32, 300] })
+        let Stage { r, .. } = move t
+        bloodward.protocols.output_wire.close(move r)
+    }
+}
+
+test "output power cannot be switched on for an output that is off" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host, bloodward.wayland.xkb.Xkb } {
+        let t = stage()?
+        bloodward.protocols.output_power.advertise(mut t.r.s)
+        let (powers, _) = bloodward.protocols.output_wire.wire_bind(mut t.r, "zwlr_output_power_manager_v1", 1)
+        let out = t.r.bind("wl_output", 4)
+        // Off before the client asks, and off while the hardware still works on it.
+        for raced in [false, true] {
+            let _ = t.switch(raced, (10, 10))
+            if raced { t.session.settings.outputs.push(.{ selector: "A", power: .Some(false) }); assert t.session.apply_outputs().success; t.settle() }
+            let control = t.r.fresh()
+            assert t.r.ask(powers, 0, [control, out]).any({ e => e.object == control && e.op == 0 && e.args[0] == 0 })
+            let rules = t.session.settings.outputs.clone()
+            let heard = t.r.ask(control, 0, [1])
+            if raced { assert serve(mut t.desk, mut t.r.s, mut t.session, .Headless) && t.desk.job is .Some(_); heard.append_move(t.switch(false, (10, 10))) } else { t.settle(); assert t.session.settings.outputs == rules }
+            heard.append_move(t.r.hear())
+            assert heard.any({ e => e.object == control && e.op == 1 }) && !heard.any({ e => e.object == control && e.op == 0 && e.args[0] == 1 })
+        }
+        let Stage { r, .. } = move t
+        bloodward.protocols.output_wire.close(move r)
+    }
+}
+
+test "output heads name the monitor and its modes" {
+    let o: bloodward.wayland.output.Output = .{ number: 3, name: "DP-1", description: "d", width: 800, height: 600, refresh_mhz: 60_000, scale: 2, serial: "S1", physical_mm: (300, 200), modes: [.{ width: 1024, height: 768, refresh_mhz: 60_000, preferred: true }] }
+    let h = head(o, .Some(.{ x: 5, y: 6, width: 533, height: 400 }), 1.5)
+    assert h.modes.len() == 2 && h.modes[0].preference == .Preferred && h.modes[1].timing.width == 800 && h.serial_number == .Some("S1")
+    assert h.active is .Some(a) && a.position == (5, 6) && a.scale == 384
+    assert head(o, .None, 1.0).active is .None && head(o, .None, 1.0).modes.len() == 1
+}

@@ -1,0 +1,26 @@
+namespace bloodward.tree
+
+// Only reorders the history. Commands use `set_focus` in focus.blood, which follows all of Sway's rules.
+// ref: sway/input/seat.c:seat_set_focus
+pub fn Tree.seat_set_focus(mut t: Tree, seat_k: std.SlotMap.Key<Seat>, target: NodeRef) fails { TreeError } {
+    if !t.is_live_node(target) { fail TreeError.NotFound {} }
+    let chain: Vec<NodeRef> = [target]
+    match target {
+        .Container(ck) => {
+            let ws_opt: Option<std.SlotMap.Key<Workspace>> = match t.containers_map.get_view(ck) { .Some(c) => c.pending.workspace, .None => .None }
+            loop (cur: std.SlotMap.Key<Container> = ck, steps: u64 = 0u64) {
+                if steps > t.containers_map.len() { break }
+                let .Some(cv) = t.containers_map.get_view(cur) else { break }
+                let .Some(p) = cv.pending.parent else { break }
+                chain.push(.Container(p)); continue(p, steps + 1u64)
+            }
+            if ws_opt is .Some(wk) {
+                chain.push(.Workspace(wk))
+                if t.workspaces_map.get_view(wk) is .Some(w) && w.output is .Some(ok) { chain.push(.Output(ok)) }
+            }
+        },
+        .Workspace(wk) => if t.workspaces_map.get_view(wk) is .Some(w) && w.output is .Some(ok) { chain.push(.Output(ok)) },
+        .Output(_) | .Root => (),
+    }
+    upd_req<Seat>(mut t.seats_map, seat_k) { mut s => let i = chain.len(); while i > 0u64 { i = i - 1u64; vec_move_front<NodeRef>(mut s.focus_stack, chain[i]) } }?
+}

@@ -231,6 +231,7 @@ priv fn Session.create_headless(mut s: Session) -> CommandResult {
 /// Gives every output its configured place, and switches it on or off.
 /// ref: sway/config/output.c:apply_resolved_output_configs, finalize_output_config
 pub fn Session.apply_outputs(mut s: Session) -> CommandResult {
+    s.outputs_epoch += 1
     // Outputs without a position line up in the order they were switched on, not discovered.
     let keys = s.tree.outputs.clone()
     for k in s.tree.all_outputs { if !keys.contains(k) { keys.push(k) } }
@@ -250,7 +251,7 @@ pub fn Session.apply_outputs(mut s: Session) -> CommandResult {
             let _ = (try s.tree.outputs_map.update(keys[i]) { mut o => o.scale = scale }).ok()
             s.tree.mark_dirty(.Output(keys[i]))
             if on && !want { s.tree.output_disable(mut s.arranger, keys[i])? }
-            s.tree.output_layout(mut s.arranger, keys[i], within_reach(rect), .{})?
+            s.tree.output_layout(mut s.arranger, keys[i], within_reach(rect), s.reserved.lookup(sources[i].number) ?? .{})?
             if want && !on {
                 s.tree.output_enable(mut s.arranger, keys[i])?
                 if s.output_factory is .Headless(_) { s.enabled_outputs.push(sources[i].number) }
@@ -261,6 +262,46 @@ pub fn Session.apply_outputs(mut s: Session) -> CommandResult {
         done()
     } catch { e => failed("Cannot update outputs: $e") }
 }
+
+/// The output as clients see it, with what the config says about it. Hardware picks its mode itself.
+pub fn Session.shown_output(s: Session, physical: bloodward.wayland.output.Output) -> bloodward.wayland.output.Output {
+    let (o, r) = (physical.clone(), output_rule(s.settings, physical.name, physical.identifier))
+    if s.output_factory is .Drm { r.mode = .None }
+    let _ = r.output_geometry(mut o)
+    if r.transform is .Some(t) { o.transform = t.index().to_i32() } // in the order of `wl_output.transform`
+    if r.subpixel is .Some(order) { o.subpixel = match order { .None => 1, .Rgb => 2, .Bgr => 3, .Vrgb => 4, .Vbgr => 5 } }
+    o
+}
+/// The box of an output that is on.
+pub fn Session.output_box(s: Session, name: str) -> Option<bloodward.tree.Rect> { if s.tree.output_find_by_name(name) is .Some(k) && s.tree.outputs_map.get_view(k) is .Some(o) { .Some(o.rect) } else { .None } }
+pub fn Session.output_scale(s: Session, name: str) -> Option<f64> { if s.tree.output_find_by_name(name) is .Some(k) && s.tree.outputs_map.get_view(k) is .Some(o) { .Some(o.scale) } else { .None } }
+
+/// Keeps windows off the part of an output that panels took.
+/// ref: sway/desktop/layer_shell.c:arrange_layers
+pub fn Session.reserve(mut s: Session, number: u64, gaps: bloodward.tree.SideGaps) fails { bloodward.tree.TreeError } {
+    if (s.reserved.lookup(number) ?? .{}) == gaps { return }
+    s.reserved.insert(number, gaps)
+    let i = s.physical_outputs.find_index({ o => o.number == number }) ?? return
+    let k = s.tree.all_outputs[i]
+    if s.tree.outputs_map.get_view(k) is .Some(o) { let rect = o.rect; s.tree.output_layout(mut s.arranger, k, rect, gaps)? }
+}
+
+/// The settings as they would be if `output` commands had said this.
+pub fn Session.settings_with(s: Session, rules: Vec<OutputConfig>) -> SessionConfig {
+    let c = s.settings.clone()
+    for r in rules { c.outputs.push(.{ live_name: true, ..r.clone() }) }
+    c
+}
+/// Applies what a client asked of some outputs. Answers the rules from before, to go back to if the
+/// hardware refuses.
+pub fn Session.configure_outputs(mut s: Session, move rules: Vec<OutputConfig>) -> Vec<OutputConfig> fails { std.Malformed } {
+    let before = s.settings.outputs.clone()
+    s.settings = s.settings_with(rules)
+    if !s.apply_outputs().success { s.restore_outputs(before); fail std.Malformed { at: 0 } }
+    bloodward.ipc.capture_event(mut s.tree, .Output)
+    before
+}
+pub fn Session.restore_outputs(mut s: Session, before: Vec<OutputConfig>) { s.settings.outputs = before.clone(); let _ = s.apply_outputs() }
 
 /// Keeps the box around all outputs inside an i32, however far apart a config puts them.
 priv fn within_reach(r: bloodward.tree.Rect) -> bloodward.tree.Rect {
@@ -419,7 +460,7 @@ priv fn BackgroundMode.parse(word: str) -> Option<BackgroundMode> {
     .Some(match std.text.ascii_lower_str(word) { "stretch" => .Stretch, "center" => .Center, "fill" => .Fill, "fit" => .Fit, "tile" => .Tile, _ => return .None })
 }
 /// Four turns, then the same four of the mirror image.
-priv const TRANSFORMS: [Transform; 8] = [.Normal, .Turn90, .Turn180, .Turn270, .Flipped, .Flipped90, .Flipped180, .Flipped270]
+pub const TRANSFORMS: [Transform; 8] = [.Normal, .Turn90, .Turn180, .Turn270, .Flipped, .Flipped90, .Flipped180, .Flipped270]
 priv fn Transform.index(t: Transform) -> u64 { for i in 0..8u64 { if TRANSFORMS[i] == t { return i } }; 0 }
 priv fn Transform.parse(word: str) -> Option<Transform> {
     .Some(match word {

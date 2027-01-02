@@ -102,9 +102,10 @@ pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64],
     }
 }
 
-/// Whatever had input before the lock loses it, and a drag ends.
+/// Whatever had input before the lock loses it, a drag ends, and captures that wait for a frame fail.
 /// ref: sway/sway/input/seat.c:seat_unfocus_unless_client
 priv fn drop_input(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
+    bloodward.protocols.screencopy.invalidate(mut s.screencopy, s.lock_gate)
     bloodward.wayland.data_device.abort(mut s)
     bloodward.wayland.touch.cancel_all(mut s)
     bloodward.wayland.pointer.enter(mut s, .None, 0.0, 0.0)
@@ -116,7 +117,7 @@ priv fn drop_input(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
 priv fn create(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, me: bloodward.wl.ExtSessionLockSurfaceV1, wl: bloodward.wl.WlSurface, target: bloodward.wl.WlOutput) needs { bloodward.wl.Shim } {
     if s.session_lock.holder != .Some(e.target) { return }
     let output = s.outputs.bound.lookup(target.raw) ?? return
-    let box = bloodward.protocols.xdg_output.current(s, output) ?? return
+    if !bloodward.wayland.output.exists(s.outputs, output) { return }
     let fault: Option<(u32, std.ffi.CStr)> =
         if s.session_lock.surfaces.any({ x => x.output == output }) { .Some((bloodward.wl.EXT_SESSION_LOCK_V1_ERROR_DUPLICATE_OUTPUT, c"the output already has a lock surface")) }
         else if bloodward.wayland.compositor.has_attached(s.surfaces, wl.raw) { .Some((bloodward.wl.EXT_SESSION_LOCK_V1_ERROR_ALREADY_CONSTRUCTED, c"surface already has a buffer")) }
@@ -124,7 +125,9 @@ priv fn create(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, me: blood
         else { .None }
     if fault is .Some((code, why)) { bloodward.wayland.reject(mut s, e.client, e.target, code, why); return }
     let x = Surface { me, wl, output }
-    x.configure((box.width, box.height))
+    // ext-session-lock-v1 requires an immediate initial configure; `sync` re-configures once the output is on.
+    let size: (i32, i32) = if bloodward.protocols.xdg_output.current(s, output) is .Some(box) { (box.width, box.height) } else { (0, 0) }
+    x.configure(size)
     s.session_lock.surfaces.push(move x)
     s.lock_gate.surfaces.insert(output, wl)
 }
@@ -166,12 +169,14 @@ pub fn on_commit(mut s: bloodward.wayland.State, client: u64, wl: u64, size: Opt
 }
 
 /// Once per turn of the event loop, after any flips: follows the outputs, and sends `locked` when
-/// it is due. `enabled` is the numbers of the outputs that may show something.
+/// it is due. An output that is switched off keeps its surface, for the client gets no second chance to
+/// make one: it only knows of outputs that come and go. `enabled` is the numbers of the outputs that may show something.
 pub fn sync(mut s: bloodward.wayland.State, enabled: [u64]) needs { bloodward.wl.Shim } {
     for i in 0..s.session_lock.surfaces.len() {
         if bloodward.protocols.xdg_output.current(s, s.session_lock.surfaces[i].output) is .Some(box) { s.session_lock.surfaces[i].configure((box.width, box.height)) }
+        else { s.session_lock.surfaces[i].asked = .None } // it hears its size again when the output is back
     }
-    let lost = s.lock_gate.surfaces.keys().filter({ n => bloodward.protocols.xdg_output.current(s, n) is .None })
+    let lost = s.lock_gate.surfaces.keys().filter({ n => !bloodward.wayland.output.exists(s.outputs, n) })
     for n in lost { forget(mut s) { x => x.output == n } }
     if s.session_lock.confirm(mut s.lock_gate, enabled) is .Some(raw) { bloodward.wl.ExtSessionLockV1 { raw }.send_locked() }
 }
@@ -189,105 +194,4 @@ pub fn surface_gone(mut s: bloodward.wayland.State, wl: u64) needs { bloodward.w
 pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
     if iface == bloodward.wl.EXT_SESSION_LOCK_V1 { s.session_lock.forfeit(mut s.lock_gate, raw) }
     if iface == bloodward.wl.EXT_SESSION_LOCK_SURFACE_V1 { forget(mut s) { x => x.me.raw == raw } }
-}
-
-/// Whether an answer ends the client with this error on `object`.
-priv fn refuses(answer: Vec<bloodward.protocols.output_wire.Event>, object: u32, code: u32) -> bool { answer.any({ e => e.object == 1 && e.op == 0 && e.args[0] == object && e.args[1] == code }) }
-/// A rig whose client asked for the lock: the output, a surface, the manager and the lock.
-priv fn locking() -> (bloodward.protocols.output_wire.Rig, u32, u32, u32, u32) needs { bloodward.wl.Shim, std.os.Libc, std.sys.Env, std.sys.Stdio } fails { std.os.Errno, std.Malformed } {
-    let r = bloodward.protocols.output_wire.open()?
-    advertise(mut r.s)
-    let (manager, _) = bloodward.protocols.output_wire.wire_bind(mut r, "ext_session_lock_manager_v1", 1)
-    bloodward.protocols.single_pixel.advertise(mut r.s)
-    let (pixels, _) = bloodward.protocols.output_wire.wire_bind(mut r, "wp_single_pixel_buffer_manager_v1", 1)
-    let (out, comp) = (r.bind("wl_output", 4), r.bind("wl_compositor", 6))
-    let wl = r.make(comp, 0)
-    let buffer = r.make(pixels, 1, [0, 0, 0, 0xffffffff])
-    (move r, out, wl, manager, buffer)
-}
-
-test "session_lock wire: locked waits for this lock's frame, and a dead client leaves the session locked" {
-    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
-        let (r, out, wl, manager, buffer) = locking()?
-        defer bloodward.protocols.output_wire.close(move r)
-        r.s.lock_gate.presented_lock_gen.insert(1, .Some(0))
-        let lock = r.make(manager, 1)
-        assert r.s.lock_gate.phase == .Arming && r.s.lock_gate.lock_gen == 1
-        let id = r.fresh()
-        let config = r.ask(lock, 1, [id, wl, out])
-        assert bloodward.protocols.output_wire.names(config) == "$id.0" && config[0].args[1..3] == [5u32, 5] // logical size
-        assert r.s.lock_gate.surfaces.lookup(1) == .Some(r.surface())
-        assert r.ask(id, 1, [config[0].args[0]]).is_empty()
-        let second = r.fresh()
-        assert bloodward.protocols.output_wire.names(r.ask(manager, 1, [second])) == "$second.1" // finished
-        let _ = r.ask(second, 0, []) // and inert
-        assert r.s.lock_gate.phase == .Arming
-        for old in [Option<u64>.None, .Some(0)] {
-            r.s.lock_gate.presented_lock_gen.insert(1, old)
-            sync(mut r.s, [1])
-            assert !r.hear().any({ e => e.object == lock }) && r.s.lock_gate.phase == .Arming
-        }
-        bloodward.render.presented(mut r.s.lock_gate, 1, .Lock(1))
-        sync(mut r.s, [1]); sync(mut r.s, [1])
-        assert r.hear().filter({ e => e.object == lock && e.op == 0 }).len() == 1 && r.s.lock_gate.phase == .Locked
-        // The output changes its size, and the surface does not follow.
-        r.s.outputs.list[0].scale = 1
-        sync(mut r.s, [1])
-        let again = r.hear()
-        assert bloodward.protocols.output_wire.names(again) == "$id.0" && again[0].args[1..3] == [10u32, 10]
-        let _ = r.ask(id, 1, [again[0].args[0]])
-        let _ = r.ask(wl, 1, [buffer, 0, 0])
-        assert refuses(r.ask(wl, 6, []), id, bloodward.wl.EXT_SESSION_LOCK_SURFACE_V1_ERROR_DIMENSIONS_MISMATCH)
-        let _ = r.hear()
-        assert r.s.lock_gate.phase == .Abandoned && r.s.lock_gate.surfaces.is_empty() && r.s.session_lock.surfaces.is_empty()
-    }
-}
-test "session_lock wire: unlock before locked is an error" {
-    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
-        let (r, _, _, manager, _) = locking()?
-        defer bloodward.protocols.output_wire.close(move r)
-        let lock = r.make(manager, 1)
-        assert refuses(r.ask(lock, 2, []), lock, bloodward.wl.EXT_SESSION_LOCK_V1_ERROR_INVALID_UNLOCK)
-        let _ = r.hear()
-        assert r.s.lock_gate.phase == .Abandoned
-    }
-}
-test "session_lock wire: unlock on a refused lock is an error, and opens nothing" {
-    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
-        let (r, _, _, manager, _) = locking()?
-        defer bloodward.protocols.output_wire.close(move r)
-        let first = r.make(manager, 1)
-        sync(mut r.s, [])
-        assert bloodward.protocols.output_wire.names(r.hear()) == "$first.0" // `first` may unlock now
-        let refused = r.fresh()
-        assert bloodward.protocols.output_wire.names(r.ask(manager, 1, [refused])) == "$refused.1"
-        assert refuses(r.ask(refused, 2, []), refused, bloodward.wl.EXT_SESSION_LOCK_V1_ERROR_INVALID_UNLOCK)
-        let _ = r.hear()
-        assert r.s.lock_gate.phase == .Abandoned // the error ended the client, and with it `first`
-    }
-}
-test "session_lock wire: an unlock opens the session, and a second surface for an output is an error" {
-    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
-        let (r, out, wl, manager, _) = locking()?
-        defer bloodward.protocols.output_wire.close(move r)
-        let first = r.make(manager, 1)
-        let id = r.make(first, 1, [wl, out])
-        sync(mut r.s, []) // no output is on, so none can show the desktop
-        assert bloodward.protocols.output_wire.names(r.hear()) == "$first.0"
-        let _ = r.ask(first, 2, [])
-        assert r.s.lock_gate.phase == .Open && r.s.lock_gate.surfaces.is_empty()
-        let _ = r.ask(id, 0, [])
-        let lock = r.make(manager, 1)
-        assert r.s.lock_gate.phase == .Arming && r.s.lock_gate.lock_gen == 2
-        let _ = r.make(lock, 1, [wl, out])
-        let extra = r.fresh()
-        assert refuses(r.ask(lock, 1, [extra, wl, out]), lock, bloodward.wl.EXT_SESSION_LOCK_V1_ERROR_DUPLICATE_OUTPUT)
-    }
-}
-test "session_lock surface wants an ack, a buffer and the acked size" {
-    let x = Surface { me: .{ raw: 1 }, wl: .{ raw: 2 }, output: 1, sent: [Configure { serial: 4, size: (5, 5) }, Configure { serial: 5, size: (9, 9) }] }
-    assert x.fault(.Some((5, 5))) is .Some((code, _)) && code == bloodward.wl.EXT_SESSION_LOCK_SURFACE_V1_ERROR_COMMIT_BEFORE_FIRST_ACK
-    assert !x.ack(3) && x.ack(4) && x.fault(.Some((5, 5))) is .None
-    assert x.fault(.None) is .Some((code, _)) && code == bloodward.wl.EXT_SESSION_LOCK_SURFACE_V1_ERROR_NULL_BUFFER
-    assert x.ack(5) && !x.ack(4) && x.fault(.Some((5, 5))) is .Some(_)
 }

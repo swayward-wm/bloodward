@@ -10,6 +10,7 @@ pub const DRM_MODE_CONNECTED: u32 = 1
 pub const DRM_MODE_TYPE_PREFERRED: u32 = 1 << 3
 pub const DRM_MODE_FLAG_INTERLACE: u32 = 1 << 4
 pub const DRM_MODE_FLAG_DBLSCAN: u32 = 1 << 5
+pub const DRM_MODE_FLAG_PIC_AR_SHIFT: u32 = 19 // of the four bits for the aspect ratio
 pub const DRM_MODE_DPMS_ON: u64 = 0
 pub const DRM_MODE_DPMS_OFF: u64 = 3
 pub const DRM_MODE_OBJECT_CRTC: u32 = 0xCCCCCCCC

@@ -1,0 +1,47 @@
+namespace bloodward.protocols.presentation_time
+
+test "presentation reports only the sampled surface commit and discards superseded feedback" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = bloodward.protocols.output_wire.open()?
+        defer bloodward.protocols.output_wire.close(move r)
+        advertise(mut r.s)
+        let (manager, clock) = bloodward.protocols.output_wire.wire_bind(mut r, "wp_presentation", 2)
+        assert bloodward.protocols.output_wire.names(clock) == "$manager.0" && clock[0].args[0] == 1
+        enable(mut r.s.presentation_time)
+        let compositor = r.bind("wl_compositor", 6)
+        let output = r.bind("wl_output", 4)
+        let surface = r.make(compositor, 0)
+        let raw = r.surface().raw
+        let feedback = r.fresh()
+        assert r.ask(manager, 1, [surface, feedback]).is_empty()
+        let info = Present { timestamp: .{ seconds: 0x0000_0001_0000_0002, nanoseconds: 3 }, refresh_ns: 4, sequence: 0x0000_0005_0000_0006, flags: 7 }
+        let frame = [Sample { surface: raw, revision: 42 }]
+        committed(mut r.s.presentation_time, raw, .Visible(42))
+        sampled(mut r.s.presentation_time, 1, frame)
+        committed(mut r.s.presentation_time, raw, .Visible(43))
+        presented(mut r.s.presentation_time, 1, [Sample { surface: raw, revision: 41 }], info)
+        presented(mut r.s.presentation_time, 2, frame, info)
+        assert r.hear().is_empty()
+        presented(mut r.s.presentation_time, 1, frame, info)
+        let result = r.hear()
+        assert bloodward.protocols.output_wire.names(result) == "$feedback.0 $feedback.1 1.1"
+        assert result[0].args[0] == output && result[1].args == [1u32, 2, 3, 4, 5, 6, 7].to_vec()
+        let stale = r.fresh()
+        assert r.ask(manager, 1, [surface, stale]).is_empty()
+        committed(mut r.s.presentation_time, raw, .Visible(43))
+        committed(mut r.s.presentation_time, raw, .Visible(44))
+        assert bloodward.protocols.output_wire.names(r.hear()) == "$stale.2 1.1"
+
+        for revision in [45u64, 46] {
+            let discarded = r.fresh()
+            assert r.ask(manager, 1, [surface, discarded]).is_empty()
+            committed(mut r.s.presentation_time, raw, .Visible(revision))
+            sampled(mut r.s.presentation_time, 1, [Sample { surface: raw, revision }])
+            failed(mut r.s.presentation_time, 2)
+            assert r.hear().is_empty()
+            if revision == 45 { failed(mut r.s.presentation_time, 1) }
+            else { output_removed(mut r.s.presentation_time, 1) }
+            assert bloodward.protocols.output_wire.names(r.hear()) == "$discarded.2 1.1"
+        }
+    }
+}

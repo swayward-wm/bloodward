@@ -1,7 +1,9 @@
 namespace bloodward.protocols.xdg_output
 
 @derive(Copy) struct Subscription { number: u64, output: bloodward.wl.WlOutput }
-pub struct State { layout: Map<u64, bloodward.tree.Rect> = Map.new(), objects: Map<u64, Subscription> = Map.new() }
+/// Until the first `sync`, the outputs are where `geometry` guesses.
+@derive(Copy, Eq) enum Placement { Guessed, Known }
+pub struct State { placement: Placement = .Guessed, layout: Map<u64, bloodward.tree.Rect> = Map.new(), objects: Map<u64, Subscription> = Map.new() }
 pub fn State.new() -> State { State {} }
 
 pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
@@ -29,8 +31,9 @@ pub fn geometry(s: bloodward.wayland.output.State, number: u64) -> Option<bloodw
     .None
 }
 
+/// The box of an output, or `.None` for one that is off.
 pub fn current(s: bloodward.wayland.State, number: u64) -> Option<bloodward.tree.Rect> {
-    if s.xdg_output.layout.get_cloned(number) is .Some(rect) { .Some(rect) } else { geometry(s.outputs, number) }
+    if s.xdg_output.placement == .Known { s.xdg_output.layout.get_cloned(number) } else { geometry(s.outputs, number) }
 }
 
 fn details(id: bloodward.wl.ZxdgOutputV1, output: bloodward.wl.WlOutput, r: bloodward.tree.Rect) needs { bloodward.wl.Shim } {
@@ -40,14 +43,22 @@ fn details(id: bloodward.wl.ZxdgOutputV1, output: bloodward.wl.WlOutput, r: bloo
     else { output.send_done() }
 }
 
-/// Publish after placement and effective scale have been applied to an output.
+/// Publish after placement and effective scale have been applied to an output. One that is switched
+/// off has no box, but its objects stay for when it is back.
 pub fn sync(mut s: State, number: u64, rect: Option<bloodward.tree.Rect>) needs { bloodward.wl.Shim } {
+    s.placement = .Known
     let previous = s.layout.remove(number)
-    let .Some(r) = rect else { s.objects.retain { _, a => a.number != number }; return }
+    let .Some(r) = rect else { return }
     s.layout.insert(number, r)
     if previous != rect {
         s.objects.for_each(|raw, a| if a.number == number { details(.{ raw }, a.output, r) })
     }
+}
+
+/// The output is gone for good.
+pub fn forget(mut s: State, number: u64) {
+    let _ = s.layout.remove(number)
+    s.objects.retain { _, a => a.number != number }
 }
 
 pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs { bloodward.wl.Shim, std.os.Libc } fails { std.Malformed } {
@@ -62,10 +73,9 @@ pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64],
         .GetXdgOutput { id, output } => {
             let n = s.outputs.bound.lookup(output.raw) ?? return
             let o = s.outputs.list.find({ o => o.number == n }) ?? return
-            let r = current(s, n) ?? return
-            if bloodward.wl.Shim.version(id.raw) >= 2 { id.send_name(o.name); id.send_description(o.description) }
-            details(id, output, r)
             s.xdg_output.objects.insert(id.raw, Subscription { number: n, output })
+            if bloodward.wl.Shim.version(id.raw) >= 2 { id.send_name(o.name); id.send_description(o.description) }
+            if current(s, n) is .Some(r) { details(id, output, r) }
         },
     }
 }

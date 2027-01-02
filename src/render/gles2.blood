@@ -229,6 +229,8 @@ struct ScenePass {
     tag: FrameTag,
     priv color: u32,
     priv draws: Vec<Draw> = [],
+    /// Where the draws of the pointer start, which are the last ones.
+    priv pointer: u64 = 0,
 }
 
 fn ScenePass.add(mut p: ScenePass, move d: Draw, clip: bloodward.tree.Rect) {
@@ -236,9 +238,9 @@ fn ScenePass.add(mut p: ScenePass, move d: Draw, clip: bloodward.tree.Rect) {
 }
 
 @derive(Copy)
-struct Screen { clip: bloodward.tree.Rect, origin: bloodward.tree.Rect, scale: i32 }
+struct Screen { clip: bloodward.tree.Rect, origin: bloodward.tree.Rect, scale: f64 }
 fn Screen.rect(s: Screen, r: bloodward.tree.FRect) -> bloodward.tree.Rect {
-    let scale = s.scale.to_f64()
+    let scale = s.scale
     let (lx, ly) = ((r.x - s.origin.x.to_f64()) * scale, (r.y - s.origin.y.to_f64()) * scale)
     let (x, y) = (lx.round().to_i32(), ly.round().to_i32())
     let (end_x, end_y) = ((lx + r.width * scale).round().to_i32(), (ly + r.height * scale).round().to_i32())
@@ -275,9 +277,9 @@ struct PopupLayer {
     roots: Vec<(u64, f64, f64)> = [],
 }
 
-// Sway puts xdg popups above the window trees. Track only roots visited by
+// Sway puts the popups of windows and panels above all of those. Track only roots visited by
 // this output's scene walk, so hidden tabs/workspaces cannot show popups.
-// ref: sway/sway/desktop/xdg_shell.c:handle_new_popup
+// ref: sway/sway/tree/root.c:root_create, sway/sway/desktop/xdg_shell.c:handle_new_popup
 fn PopupLayer.draw(p: PopupLayer, mut pass: ScenePass, s: bloodward.wayland.State, screen: Screen) {
     for (view, x, y) in p.roots { p.draw_root(mut pass, s, screen, view, x, y) }
 }
@@ -299,7 +301,7 @@ fn PopupLayer.queue(p: PopupLayer, mut todo: Vec<(bloodward.protocols.xdg_shell.
 }
 
 // ref: sway/sway/desktop/output.c:output_configure_scene
-fn compose(s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, out: u64, name: str, scale: i32, clip: bloodward.tree.Rect, cursor: CursorTheme) -> ScenePass {
+fn compose(s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, out: u64, name: str, scale: f64, clip: bloodward.tree.Rect, cursor: CursorTheme) -> ScenePass {
     match select_pass(s.lock_gate, out) {
         .Lock(gen, surface) => {
             let pass = ScenePass { tag: .Lock(gen), color: 0x000000ff }
@@ -317,8 +319,8 @@ fn compose(s: bloodward.wayland.State, session: bloodward.command.Session, barri
             let show_bottom = barrier.fullscreen_global.is_none() && (output.active_workspace.is_none() ||
                 !(output.active_workspace is .Some(key) && session.tree.workspaces_map.get_view(key) is .Some(ws) && ws.current.fullscreen.is_some()))
             if show_bottom {
-                draw_shell_layer(mut pass, s, out, .Background, popups, screen)
-                draw_shell_layer(mut pass, s, out, .Bottom, popups, screen)
+                draw_shell_layer(mut pass, s, out, .Background, mut popups, screen)
+                draw_shell_layer(mut pass, s, out, .Bottom, mut popups, screen)
             }
             if barrier.fullscreen_global is .Some(root) {
                 container_items(mut pass, mut popups, s, session, barrier, root, screen)
@@ -332,20 +334,21 @@ fn compose(s: bloodward.wayland.State, session: bloodward.command.Session, barri
                     for root in ws.current.floating { container_items(mut pass, mut popups, s, session, barrier, root, screen) }
                 }
             }
+            if show_bottom { draw_shell_layer(mut pass, s, out, .Top, mut popups, screen) }
+            draw_shell_layer(mut pass, s, out, .Overlay, mut popups, screen)
             popups.draw(mut pass, s, screen)
-            if show_bottom { draw_shell_layer(mut pass, s, out, .Top, popups, screen) }
-            draw_shell_layer(mut pass, s, out, .Overlay, popups, screen)
+            pass.pointer = pass.draws.len()
             cursor_items(mut pass, cursor, s, session.pointer_position(), screen)
             pass
         },
     }
 }
 
-fn draw_shell_layer(mut pass: ScenePass, s: bloodward.wayland.State, out: u64, layer: bloodward.protocols.layer_shell.Layer, popups: PopupLayer, screen: Screen) {
+fn draw_shell_layer(mut pass: ScenePass, s: bloodward.wayland.State, out: u64, layer: bloodward.protocols.layer_shell.Layer, mut popups: PopupLayer, screen: Screen) {
     for item in bloodward.protocols.layer_shell.mapped(s.layer_shell, out, layer) {
         let (x, y) = (item.rect.x.to_f64(), item.rect.y.to_f64())
         add_layers(mut pass, s, item.wl, x, y, screen)
-        popups.draw_root(mut pass, s, screen, item.role, x, y)
+        if popups.children.contains(item.role) { popups.roots.push((item.role, x, y)) }
     }
 }
 
@@ -416,7 +419,7 @@ fn decoration(mut pass: ScenePass, c: bloodward.tree.Container, session: bloodwa
 }
 
 fn title_item(mut pass: ScenePass, c: bloodward.tree.Container, session: bloodward.command.Session, screen: Screen, top: bloodward.tree.Rect, brush: bloodward.command.BorderColors) {
-    let line = std.num.min(top.height, c.current.border_thickness * screen.scale)
+    let line = std.num.min(top.height, (c.current.border_thickness.to_f64() * screen.scale).round().to_i32())
     let text = if c.representation is .Some(group) { group.clone() } else { c.title.clone() }
     pass.add(.Fill(top, brush.background.rgba), screen.clip)
     pass.add(.Fill(.{ x: top.x, y: top.y, width: top.width, height: line }, brush.border.rgba), screen.clip)
@@ -469,10 +472,6 @@ fn Painter.collect(mut g: Painter, s: bloodward.wayland.State, t: bloodward.tree
     }
 }
 
-fn Painter.paint(mut g: Painter, mut s: bloodward.wayland.State, pass: ScenePass, view: bloodward.tree.Rect, damage: Region) needs { bloodward.ffi.Gles2, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, std.os.Libc, std.Unsafe } fails { RenderError } {
-    g.paint_impl(mut s, pass, view, damage, { _ => .None })?
-}
-
 fn Painter.paint_impl(mut g: Painter, mut s: bloodward.wayland.State, pass: ScenePass, view: bloodward.tree.Rect, damage: Region, import: |DmaAttributes| -> Option<Texture>) needs { bloodward.ffi.Gles2, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, std.os.Libc, std.Unsafe } fails { RenderError } {
     bloodward.ffi.Gles2.viewport(0, 0, view.width, view.height)
     bloodward.ffi.Gles2.bind_buffer(bloodward.ffi.GL_ARRAY_BUFFER, g.quad)
@@ -505,6 +504,51 @@ fn Painter.paint_impl(mut g: Painter, mut s: bloodward.wayland.State, pass: Scen
     }
     bloodward.ffi.Gles2.disable(bloodward.ffi.GL_SCISSOR_TEST)
     if bloodward.ffi.Gles2.error() != 0 { fail RenderError.Texture }
+}
+
+/// The whole scene as rows of BGRX pixels from the top down, with or without the pointer in it. It is
+/// painted apart from the frame that goes to the screen, so neither disturbs the other.
+fn Painter.shoot(mut g: Painter, mut s: bloodward.wayland.State, pass: ScenePass, view: bloodward.tree.Rect, cursor: bloodward.protocols.screencopy.Cursor, import: |DmaAttributes| -> Option<Texture>) -> Option<Vec<u8>> needs { bloodward.ffi.Gles2, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, std.os.Libc, std.Unsafe } {
+    let tex = (try Texture.create(.Rgba)).ok() ?? return .None
+    defer tex.destroy()
+    bloodward.ffi.Gles2.texture_image(tex.target(), 0, bloodward.ffi.GL_RGBA.to_i32(), view.width, view.height, 0, bloodward.ffi.GL_RGBA, bloodward.ffi.GL_UNSIGNED_BYTE, .None)
+    let fbo = 0u32
+    bloodward.ffi.Gles2.gen_framebuffer(1, mut fbo)
+    bloodward.ffi.Gles2.bind_framebuffer(bloodward.ffi.GL_FRAMEBUFFER, fbo)
+    defer { bloodward.ffi.Gles2.bind_framebuffer(bloodward.ffi.GL_FRAMEBUFFER, 0); bloodward.ffi.Gles2.delete_framebuffer(1, [fbo]) }
+    bloodward.ffi.Gles2.framebuffer_texture(bloodward.ffi.GL_FRAMEBUFFER, bloodward.ffi.GL_COLOR_ATTACHMENT0, tex.target(), tex.id, 0)
+    if bloodward.ffi.Gles2.framebuffer_status(bloodward.ffi.GL_FRAMEBUFFER) != bloodward.ffi.GL_FRAMEBUFFER_COMPLETE { return .None }
+    let shot = ScenePass { tag: pass.tag, color: pass.color }
+    for n in 0..pass.draws.len() { if cursor == .Include || n < pass.pointer { shot.draws.push(pass.draws[n].clone()) } }
+    if (try g.paint_impl(mut s, shot, view, full_damage(view), import)).is_err() { return .None }
+    let native = has_extension(extensions(bloodward.ffi.Gles2.string(bloodward.ffi.GL_EXTENSIONS)), "GL_EXT_read_format_bgra")
+    let (row, raw) = (view.width.to_u64() * 4, Vec.zeroed_u8(view.width.to_u64() * 4 * view.height.to_u64()))
+    bloodward.ffi.Gles2.read_pixels(0, 0, view.width, view.height, if native { bloodward.ffi.GL_BGRA_EXT } else { bloodward.ffi.GL_RGBA }, bloodward.ffi.GL_UNSIGNED_BYTE, mut raw)
+    if bloodward.ffi.Gles2.error() != 0 { return .None }
+    let out = Vec.with_capacity<u8>(raw.len())
+    for y in 0..view.height.to_u64() { out.push_bytes(raw[raw.len() - (y + 1) * row..raw.len() - y * row]) } // GL counts from the bottom
+    if !native { for i in 0..out.len() / 4 { let red = out[4 * i]; out[4 * i] = out[4 * i + 2]; out[4 * i + 2] = red } }
+    .Some(out)
+}
+
+/// Serves the screen copies that this frame is due. Only a frame of an open session can have any.
+fn Painter.capture(mut g: Painter, mut s: bloodward.wayland.State, pass: ScenePass, view: bloodward.tree.Rect, out: u64, damage: [bloodward.tree.Rect], now: u64, import: |DmaAttributes| -> Option<Texture>) needs { bloodward.wl.Shim, bloodward.ffi.Gles2, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, std.os.Libc, std.Unsafe } {
+    let (plain, pointed) = (Vec.new<u8>(), Vec.new<u8>()) // empty if it failed, or if none is due
+    if pass.tag == .Normal && s.lock_gate.allows_normal() {
+        for cursor in bloodward.protocols.screencopy.due(s.screencopy, out, damage) {
+            match cursor {
+                .Exclude => if plain.is_empty() { plain = g.shoot(mut s, pass, view, .Exclude, import) ?? [] },
+                .Include => if pointed.is_empty() { pointed = g.shoot(mut s, pass, view, .Include, import) ?? [] },
+            }
+        }
+    }
+    let time: bloodward.protocols.presentation_time.Timestamp = .{ seconds: now / 1_000_000_000, nanoseconds: (now % 1_000_000_000).to_u32() }
+    let waiting = std.mem.replace(mut s.screencopy, bloodward.protocols.screencopy.State.new())
+    bloodward.protocols.screencopy.present(mut waiting, s.lock_gate, out, pass.tag, time, damage) { dst =>
+        let done = if dst.cursor == .Include { bloodward.wayland.shm.write_pixels(s.shm, dst.buffer.raw, pointed, view.width, dst.box) } else { bloodward.wayland.shm.write_pixels(s.shm, dst.buffer.raw, plain, view.width, dst.box) }
+        if done { .Written } else { .Failed }
+    }
+    s.screencopy = move waiting
 }
 
 /// This probe borrows EGL display lifetime from the DRM renderer.
@@ -581,7 +625,14 @@ pub fn Target.discard(mut t: Target, move f: Front) needs { bloodward.ffi.Gbm } 
     t.damage = DamageTracker.new(t.clip)
 }
 
-pub struct Rendered { pub front: Front, pub tag: FrameTag }
+/// `samples` names the commit of each surface that the frame shows.
+pub struct Rendered { pub front: Front, pub tag: FrameTag, pub samples: Vec<bloodward.protocols.presentation_time.Sample> }
+
+fn ScenePass.samples(p: ScenePass, s: bloodward.wayland.compositor.State) -> Vec<bloodward.protocols.presentation_time.Sample> {
+    let out: Vec<bloodward.protocols.presentation_time.Sample> = []
+    for d in p.draws { if d is .Surface(_, img) { out.push(.{ surface: img.surface, revision: bloodward.wayland.compositor.commit_epoch(s, img.surface) }) } }
+    out
+}
 
 fn ScenePass.callbacks_allowed(p: ScenePass, gate: bloodward.wayland.LockGate) -> bool {
     match (gate.phase, p.tag) {
@@ -605,13 +656,8 @@ pub fn Target.frame_done(t: Target, mut s: bloodward.wayland.State, ms: u32) nee
     }
 }
 
-/// Baseline path until the DRM package supplies the extension and Wayland effects.
-pub fn Target.render(mut t: Target, mut r: Renderer, mut s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, o: bloodward.wayland.output.Output, fd: i32) -> Option<Rendered> needs { bloodward.ffi.Egl, bloodward.ffi.Gbm, bloodward.ffi.Libdrm, bloodward.ffi.Gles2, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, bloodward.ffi.Xcursor, std.sys.Env, std.os.Libc, std.Unsafe } fails { RenderError } {
-    t.render_impl(mut r, mut s, session, barrier, o, fd, { _ => .None })?
-}
-
-/// Use with dmabuf.request_drm. Publish only after a current GLES2 context proves import support.
-pub fn Target.render_drm(mut t: Target, mut r: Renderer, mut s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, o: bloodward.wayland.output.Output, fd: i32) -> Option<Rendered> needs { bloodward.ffi.Egl, bloodward.ffi.EglExt, bloodward.wl.Shim, bloodward.ffi.Gbm, bloodward.ffi.Libdrm, bloodward.ffi.Gles2, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, bloodward.ffi.Xcursor, std.sys.Env, std.os.Libc, std.Unsafe } fails { RenderError } {
+/// Use with dmabuf.request_drm. The protocol is published only after a current GLES2 context proves import support.
+pub fn Target.render_drm(mut t: Target, mut r: Renderer, mut s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, o: bloodward.wayland.output.Output, fd: i32) -> Option<Rendered> needs { bloodward.ffi.Egl, bloodward.ffi.EglExt, bloodward.wl.Shim, bloodward.ffi.Gbm, bloodward.ffi.Libdrm, bloodward.ffi.Gles2, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, bloodward.ffi.Xcursor, std.sys.Env, std.sys.Clock, std.os.Libc, std.Unsafe } fails { RenderError } {
     if r.painter.is_none() {
         t.swapchain.bind(r.egl)?
         enable_dmabuf(mut s.dmabuf, r.egl, fd)
@@ -621,7 +667,7 @@ pub fn Target.render_drm(mut t: Target, mut r: Renderer, mut s: bloodward.waylan
     t.render_impl(mut r, mut s, session, barrier, o, fd, { attrs => import_texture(e, attrs) })?
 }
 
-fn Target.render_impl(mut t: Target, mut r: Renderer, mut s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, o: bloodward.wayland.output.Output, fd: i32, import: |DmaAttributes| -> Option<Texture>) -> Option<Rendered> needs { bloodward.ffi.Egl, bloodward.ffi.Gbm, bloodward.ffi.Libdrm, bloodward.ffi.Gles2, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, bloodward.ffi.Xcursor, std.sys.Env, std.os.Libc, std.Unsafe } fails { RenderError } {
+fn Target.render_impl(mut t: Target, mut r: Renderer, mut s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, o: bloodward.wayland.output.Output, fd: i32, import: |DmaAttributes| -> Option<Texture>) -> Option<Rendered> needs { bloodward.ffi.Egl, bloodward.wl.Shim, std.sys.Clock, bloodward.ffi.Gbm, bloodward.ffi.Libdrm, bloodward.ffi.Gles2, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, bloodward.ffi.Xcursor, std.sys.Env, std.os.Libc, std.Unsafe } fails { RenderError } {
     if r.painter.is_none() {
         t.swapchain.bind(r.egl)?
         r.painter = .Some(Painter.open()?)
@@ -629,8 +675,12 @@ fn Target.render_impl(mut t: Target, mut r: Renderer, mut s: bloodward.wayland.S
     let .Some(g) = std.mem.replace(mut r.painter, .None) else { fail RenderError.Context }
     let result = try {
         if g.cursor.missing(s.pointer.cursor) is .Some(shape) { t.swapchain.bind(r.egl)?; g.cursor.load(shape) }
-        let pass = compose(s, session, barrier, o.number, o.name, o.scale, t.clip, g.cursor)
+        let pass = compose(s, session, barrier, o.number, o.name, session.output_scale(o.name) ?? o.scale.to_f64(), t.clip, g.cursor)
         let delta = pass.damage(t.previous, t.clip)
+        if !delta.empty() || bloodward.protocols.screencopy.needs_frame(s.screencopy, o.number) {
+            t.swapchain.bind(r.egl)?
+            g.capture(mut s, pass, t.clip, o.number, delta.rectangles(), std.sys.Clock.now(), import)
+        }
         if delta.empty() {
             if g.has_garbage(s, session.tree) { t.swapchain.bind(r.egl)?; g.collect(s, session.tree) }
             Option<Rendered>.None
@@ -640,10 +690,10 @@ fn Target.render_impl(mut t: Target, mut r: Renderer, mut s: bloodward.wayland.S
             let repair = t.damage.repaint(delta, t.swapchain.buffer_age(r.egl))
             g.paint_impl(mut s, pass, t.clip, repair, import)?
             let front = t.swapchain.swap(r.egl, fd)?
-            let tag = pass.tag
+            let (tag, samples) = (pass.tag, pass.samples(s.surfaces))
             t.previous = .Some(move pass)
             t.damage.swapped(delta)
-            Option<Rendered>.Some(Rendered { front, tag })
+            Option<Rendered>.Some(Rendered { front, tag, samples })
         }
     }
     r.painter = .Some(move g)

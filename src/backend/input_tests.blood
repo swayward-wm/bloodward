@@ -181,13 +181,13 @@ test "lock_input stops a release and a repeat that began before the lock" {
                     let goes_on = phase == .Open || code == KEY_B
                     let _ = d.feed(.Key { code: META, press: .Pressed }); let _ = d.feed(.Key { code, press: .Pressed })
                     assert d.marked(name) && d.router.deadline() == .Some(first)
-                    d.router.repeat_due(mut d.session, d.s.lock_gate, first - 1)
+                    d.router.repeat_due(d.s, mut d.session, first - 1)
                     assert d.marked(name)
                     d.s.lock_gate.phase = phase
                     if phase != .Open { d.s.lock_gate.lock_gen += 1 }
                     if seen { d.router.follow(mut d.s, d.session, d.barrier); assert d.router.deadline().is_some() == goes_on }
                     if brief { d.s.lock_gate.phase = .Open }
-                    d.router.repeat_due(mut d.session, d.s.lock_gate, first)
+                    d.router.repeat_due(d.s, mut d.session, first)
                     assert d.marked(name) != goes_on && d.router.deadline() == (if goes_on { .Some(later) } else { .None })
                     let _ = d.feed(.Key { code, press: .Released }); let _ = d.feed(.Key { code: META, press: .Released })
                     assert d.router.deadline() is .None && d.marked(name) != goes_on
@@ -223,7 +223,7 @@ test "input a repeat ends when something else moves the focus" {
         let _ = d.feed(.Key { code: META, press: .Pressed }); let _ = d.feed(.Key { code: KEY_A, press: .Pressed })
         d.settle(); d.router.follow(mut d.s, d.session, d.barrier)
         assert d.place() == "2" && d.router.deadline() == .Some(first)
-        d.router.repeat_due(mut d.session, d.s.lock_gate, first)
+        d.router.repeat_due(d.s, mut d.session, first)
         d.settle(); d.router.follow(mut d.s, d.session, d.barrier)
         assert d.place() == "1" && d.s.seat.focus.is_some() && d.router.deadline() == .Some(later)
         // Anything else that moves it ends the repeat, even if the router only hears of it when it is due.
@@ -235,7 +235,7 @@ test "input a repeat ends when something else moves the focus" {
         let _ = d.feed(.Key { code: KEY_B, press: .Pressed })
         assert d.marked("locked") && d.router.deadline() == .Some(first)
         let _ = d.session.run("workspace 2")
-        d.router.repeat_due(mut d.session, d.s.lock_gate, first)
+        d.router.repeat_due(d.s, mut d.session, first)
         assert d.marked("locked") && d.router.deadline() is .None
     }
 }
@@ -532,4 +532,270 @@ test "input gestures choose the most precise binding" {
     assert pick_gesture(all, Track { scale: 1.0, ..t }.finish(), "pad") is .Some(b) && b.command == "true 1 2"
     assert pick_gesture(all, Track { fingers: 4, ..t }.finish(), "pad") is .Some(b) && b.command == "false 0 0"
     assert pick_gesture(all, Track { shape: .Hold, ..t }.finish(), "pad") is .None
+}
+
+/// Adds a 1920x30 panel along the top, as surface 5 of client 9, which is 60 pixels high: the rest hangs over the window.
+priv fn Desk.panel(mut d: Desk, kind: bloodward.protocols.layer_shell.Layer, keyboard: bloodward.protocols.layer_shell.Keyboard) needs { Deliver } {
+    bloodward.wayland.compositor.on_compositor(mut d.s, 9, .{ raw: 3 }, .CreateSurface { id: .{ raw: 5 } })
+    d.s.shm.buffers.insert(6, .{ pool: 0, offset: 0, layout: .{ width: 1920, height: 60, stride: 7680, format: .Xrgb8888 }, object: .Alive })
+    bloodward.wayland.compositor.on_surface(mut d.s, 9, .{ raw: 5 }, .Attach { buffer: .Some(.{ raw: 6 }), x: 0, y: 0 })
+    bloodward.wayland.compositor.on_surface(mut d.s, 9, .{ raw: 5 }, .Commit)
+    let now: bloodward.protocols.layer_shell.Layout = .{ kind, h: 30, zone: 30, anchors: 13, keyboard }
+    d.s.layer_shell.surfaces = [.{ id: .{ raw: 70 }, wl: 5, output: .Some(1), initial_layer: kind, pending: now, current: now, phase: .Mapped }]
+    if d.s.outputs.list.is_empty() { d.s.outputs.list.push(bloodward.backend.drm.create_headless(1)) }
+    bloodward.backend.outputs.sync(mut bloodward.backend.outputs.State {}, mut d.s, mut d.session, .None)
+    d.settle()
+}
+priv fn Desk.keys(d: Desk) -> u64 { if d.s.seat.focus is .Some(f) { f.surface.raw } else { 0 } }
+priv fn Desk.under(d: Desk) -> u64 { if d.s.pointer.focus is .Some(f) { f.surface.raw } else { 0 } }
+
+test "lock_input a panel makes room, takes the pointer and the keys that it asks for, and none under a lock" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, XkbState, std.os.Libc, std.sys.Host, bloodward.ffi.Pango, std.Unsafe } {
+        let q = bloodward.ffi.queue_new()
+        defer std.hot.box_drop<bloodward.ffi.Batch>(q)
+        assert bloodward.wl.Shim.open(q) >= 0
+        defer bloodward.wl.Shim.close()
+        for (kind, keyboard, hover) in [(bloodward.protocols.layer_shell.Layer.Top, bloodward.protocols.layer_shell.Keyboard.OnDemand, 5u64), (.Top, .None, 5), (.Overlay, .Exclusive, 5), (.Bottom, .OnDemand, 1)] {
+            let d = offline()?
+            defer d.close()
+            bloodward.wayland.seat.set_capabilities(mut d.s, 3)
+            assert !d.session.run("focus_follows_mouse no").contains("false")
+            d.router.follow(mut d.s, d.session, d.barrier)
+            assert d.keys() == 1
+            d.panel(kind, keyboard)
+            // The window starts below the panel, and the box that stays free is the same on every turn.
+            assert d.session.tree.workspaces_map.values_view()[0].current.rect == .{ y: 30, width: 1920, height: 1050 }
+            d.router.follow(mut d.s, d.session, d.barrier)
+            assert d.keys() == (if keyboard == .Exclusive { 5 } else { 1 })
+            // Where both are, the layer says which one is on top. Above the window there is only the panel.
+            let _ = d.feed(.Place { x: 400.0, y: 58.0 })
+            assert d.under() == hover
+            let _ = d.feed(.Place { x: 400.0, y: 10.0 })
+            assert d.under() == 5
+            let _ = d.feed(.Button { code: BTN_LEFT, press: .Pressed }); let _ = d.feed(.Button { code: BTN_LEFT, press: .Released })
+            d.router.follow(mut d.s, d.session, d.barrier)
+            assert d.keys() == (if keyboard == .None { 1 } else { 5 })
+            // A lock takes all of it away, and the panel gets nothing back before it is over.
+            for phase in PHASES[1..4] {
+                d.s.lock_gate.phase = phase
+                let _ = d.feed(.Move { dx: 1.0, dy: 0.0 }); let _ = d.feed(.Button { code: BTN_LEFT, press: .Pressed }); let _ = d.feed(.Button { code: BTN_LEFT, press: .Released })
+                d.router.follow(mut d.s, d.session, d.barrier)
+                assert d.under() == 2 && d.keys() == 2
+            }
+            d.s.lock_gate.phase = .Open
+            // Going to the window ends it, unless the panel insists. So does anything else that moves the focus.
+            let _ = d.feed(.Place { x: 400.0, y: 500.0 }); let _ = d.feed(.Button { code: BTN_LEFT, press: .Pressed }); let _ = d.feed(.Button { code: BTN_LEFT, press: .Released })
+            d.router.follow(mut d.s, d.session, d.barrier)
+            assert d.under() == 1 && d.keys() == (if keyboard == .Exclusive { 5 } else { 1 })
+            // A fullscreen window covers all but the top layer, and its own box does not shrink.
+            assert !d.session.run("fullscreen enable").contains("false")
+            d.settle()
+            let _ = d.feed(.Place { x: 400.0, y: 10.0 })
+            assert d.under() == (if kind == .Overlay { 5 } else { 1 })
+            assert !d.session.run("fullscreen disable; focus_follows_mouse yes").contains("false")
+            d.settle()
+            // The pointer alone takes the keys there and back, although the tree has the same focus all along.
+            for (y, there) in [(10.0f64, true), (500.0, false)] {
+                let _ = d.feed(.Place { x: 400.0, y })
+                d.router.follow(mut d.s, d.session, d.barrier)
+                assert d.keys() == (if keyboard == .Exclusive || there && keyboard == .OnDemand { 5 } else { 1 })
+            }
+            d.s.layer_shell.surfaces.clear()
+            d.router.follow(mut d.s, d.session, d.barrier)
+            assert d.keys() == 1
+        }
+    }
+}
+
+test "input a fullscreen window takes the keyboard from the panels that it hides" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, XkbState, std.os.Libc, std.sys.Host, bloodward.ffi.Pango, std.Unsafe } {
+        let q = bloodward.ffi.queue_new()
+        defer std.hot.box_drop<bloodward.ffi.Batch>(q)
+        assert bloodward.wl.Shim.open(q) >= 0
+        defer bloodward.wl.Shim.close()
+        for (kind, keyboard, shows) in [(bloodward.protocols.layer_shell.Layer.Top, bloodward.protocols.layer_shell.Keyboard.Exclusive, false), (.Top, .OnDemand, false), (.Bottom, .OnDemand, false), (.Overlay, .Exclusive, true), (.Overlay, .OnDemand, true)] {
+            let d = offline()?
+            defer d.close()
+            bloodward.wayland.seat.set_capabilities(mut d.s, 3)
+            assert !d.session.run("focus_follows_mouse no").contains("false")
+            d.router.follow(mut d.s, d.session, d.barrier)
+            d.panel(kind, keyboard)
+            for how in ["", " global"] {
+                let _ = d.feed(.Place { x: 400.0, y: 10.0 }); let _ = d.feed(.Button { code: BTN_LEFT, press: .Pressed }); let _ = d.feed(.Button { code: BTN_LEFT, press: .Released })
+                d.router.follow(mut d.s, d.session, d.barrier)
+                assert d.keys() == 5
+                assert !d.session.run("fullscreen enable$how").contains("false")
+                d.router.follow(mut d.s, d.session, d.barrier)
+                assert d.keys() == 5 // the frame on screen still shows the panel
+                d.settle()
+                d.router.follow(mut d.s, d.session, d.barrier)
+                assert d.keys() == (if shows { 5 } else { 1 })
+                assert !d.session.run("fullscreen disable").contains("false")
+                d.settle()
+                d.router.follow(mut d.s, d.session, d.barrier)
+                assert d.keys() == (if shows || keyboard == .Exclusive { 5 } else { 1 })
+            }
+            // One on another output is not hidden.
+            let other = bloodward.backend.drm.create_headless(2)
+            d.session.attach_output(other.clone())?
+            d.s.outputs.list.push(move other)
+            assert d.session.apply_outputs().success && !d.session.run("fullscreen enable").contains("false")
+            d.settle()
+            d.s.layer_shell.surfaces[0].output = .Some(2)
+            d.s.layer_shell.fresh = .Some(.{ raw: 5 })
+            d.router.follow(mut d.s, d.session, d.barrier)
+            assert d.keys() == 5
+        }
+    }
+}
+
+test "lock_input the keyboard goes to a lock surface on an output that is on" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, XkbState, std.os.Libc, std.sys.Host, bloodward.ffi.Pango, std.Unsafe } {
+        let q = bloodward.ffi.queue_new()
+        defer std.hot.box_drop<bloodward.ffi.Batch>(q)
+        assert bloodward.wl.Shim.open(q) >= 0
+        defer bloodward.wl.Shim.close()
+        let d = offline()?
+        defer d.close()
+        bloodward.wayland.seat.set_capabilities(mut d.s, 3)
+        bloodward.wayland.compositor.on_compositor(mut d.s, 8, .{ raw: 3 }, .CreateSurface { id: .{ raw: 6 } })
+        d.s.lock_gate.surfaces.insert(2, .{ raw: 6 })
+        d.s.lock_gate.phase = .Locked
+        let cases: Vec<(Vec<u64>, u64)> = [([1, 2], 2), ([2], 6), ([1], 2), ([], 2)]
+        for (lit, want) in cases {
+            for n in [1u64, 2] { bloodward.protocols.xdg_output.sync(mut d.s.xdg_output, n, if lit.contains(n) { .Some(.{ width: 1920, height: 1080 }) } else { .None }) }
+            d.router.follow(mut d.s, d.session, d.barrier)
+            assert d.keys() == want
+        }
+    }
+}
+
+test "input a client that inhibits shortcuts stops what was armed before" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, XkbState, std.os.Libc, std.sys.Host, bloodward.ffi.Pango, std.Unsafe } {
+        let q = bloodward.ffi.queue_new()
+        defer std.hot.box_drop<bloodward.ffi.Batch>(q)
+        assert bloodward.wl.Shim.open(q) >= 0
+        defer bloodward.wl.Shim.close()
+        let d = offline()?
+        defer d.close()
+        assert !d.session.run("bindsym --release Mod4+a mark --toggle late; bindsym --release --inhibited Mod4+b mark --toggle late; bindsym Mod4+c mark --toggle again; bindsym --inhibited Mod4+d mark --toggle again").contains("false")
+        bloodward.wayland.seat.set_capabilities(mut d.s, 3)
+        d.router.follow(mut d.s, d.session, d.barrier)
+        d.s.shortcuts_inhibit.inhibitors = [.{ me: .{ raw: 80 }, surface: 1 }]
+        let _ = d.feed(.Key { code: META, press: .Pressed })
+        for (release, repeat, goes_on) in [(KEY_A, KEY_C, false), (KEY_B, 32u32, true)] {
+            for active in [false, true] {
+                d.s.shortcuts_inhibit.inhibitors[0].stage = .Inactive
+                let _ = d.feed(.Key { code: release, press: .Pressed })
+                if active { d.s.shortcuts_inhibit.inhibitors[0].stage = .Active }
+                let _ = d.feed(.Key { code: release, press: .Released })
+                assert d.marked("late") == (goes_on || !active)
+                d.s.shortcuts_inhibit.inhibitors[0].stage = .Inactive
+                let _ = d.feed(.Key { code: repeat, press: .Pressed })
+                assert d.marked("again")
+                if active { d.s.shortcuts_inhibit.inhibitors[0].stage = .Active }
+                d.router.repeat_due(d.s, mut d.session, 600_000_000)
+                assert d.marked("again") != (goes_on || !active) && d.router.deadline().is_some() == (goes_on || !active)
+                // Switching terminals needs no one's leave.
+                assert d.strike([CTRL, ALT, KEY_F3]) == .SwitchTerminal(3)
+                let _ = d.feed(.Key { code: repeat, press: .Released })
+                let _ = d.session.run("unmark")
+            }
+        }
+    }
+}
+
+test "input a client that inhibits shortcuts gets the keys, but never those that switch terminals" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, XkbState, std.os.Libc, std.sys.Host, bloodward.ffi.Pango, std.Unsafe } {
+        let q = bloodward.ffi.queue_new()
+        defer std.hot.box_drop<bloodward.ffi.Batch>(q)
+        assert bloodward.wl.Shim.open(q) >= 0
+        defer bloodward.wl.Shim.close()
+        let d = offline()?
+        defer d.close()
+        assert !d.session.run("bindsym Mod4+a workspace plain; bindsym --inhibited Mod4+b workspace inhibited; bindsym --locked Mod4+c workspace locked; bindsym --inhibited XF86Switch_VT_3 workspace shadow").contains("false")
+        bloodward.wayland.seat.set_capabilities(mut d.s, 3)
+        d.router.follow(mut d.s, d.session, d.barrier)
+        d.s.shortcuts_inhibit.inhibitors = [.{ me: .{ raw: 80 }, surface: 1 }]
+        for active in [false, true] {
+            if active { bloodward.protocols.shortcuts_inhibit.sync(mut d.s) { _ => true } }
+            d.router.follow(mut d.s, d.session, d.barrier)
+            assert bloodward.protocols.shortcuts_inhibit.inhibits(d.s) == active
+            assert d.strike([META, KEY_A]) == .Handled && d.ran() == (if active { "" } else { "plain" })
+            d.router.follow(mut d.s, d.session, d.barrier)
+            assert d.strike([META, KEY_B]) == .Handled && d.ran() == "inhibited"
+            d.router.follow(mut d.s, d.session, d.barrier)
+            assert d.strike([CTRL, ALT, KEY_F3]) == .SwitchTerminal(3) && d.ran() == ""
+        }
+        // A window has no say under a lock.
+        d.s.lock_gate.phase = .Locked
+        assert d.strike([META, KEY_C]) == .Handled && d.ran() == "locked" && d.strike([META, KEY_B]) == .Handled && d.ran() == ""
+    }
+}
+
+test "input a locked pointer stays, and goes where its client says once it is let go" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, XkbState, std.os.Libc, std.sys.Host, bloodward.ffi.Pango, std.Unsafe } {
+        let q = bloodward.ffi.queue_new()
+        defer std.hot.box_drop<bloodward.ffi.Batch>(q)
+        assert bloodward.wl.Shim.open(q) >= 0
+        defer bloodward.wl.Shim.close()
+        let d = offline()?
+        defer d.close()
+        bloodward.wayland.seat.set_capabilities(mut d.s, 3)
+        d.router.follow(mut d.s, d.session, d.barrier)
+        let _ = d.feed(.Place { x: 800.0, y: 600.0 })
+        let content = d.session.tree.containers_map.values_view()[0].current.content
+        d.s.pointer_constraints.constraints = [.{ raw: 81, surface: 1, life: .Persistent, kind: .Locked { hint: .Some(.{ x: 100.0, y: 50.0 }) } }]
+        bloodward.protocols.pointer_constraints.sync(mut d.s)
+        let _ = d.feed(.Move { dx: 30.0, dy: 40.0 }); let _ = d.feed(.Place { x: 1.0, y: 1.0 })
+        assert d.session.pointer == .{ x: 800.0, y: 600.0 }
+        // A lock screen gets the pointer wherever it goes.
+        d.s.lock_gate.phase = .Locked
+        bloodward.protocols.pointer_constraints.sync(mut d.s)
+        d.router.warp(mut d.s, mut d.session, d.barrier, 9)
+        let _ = d.feed(.Move { dx: 30.0, dy: 40.0 })
+        assert d.session.pointer == .{ x: 830.0, y: 640.0 } && d.under() == 2
+        d.s.lock_gate.phase = .Open
+        let _ = d.feed(.Move { dx: -30.0, dy: -40.0 })
+        d.router.follow(mut d.s, d.session, d.barrier)
+        bloodward.protocols.pointer_constraints.sync(mut d.s)
+        assert bloodward.protocols.pointer_constraints.limit(d.s, 5.0, 5.0) == (0.0, 0.0)
+        bloodward.protocols.pointer_constraints.gone(mut d.s, bloodward.wl.ZWP_LOCKED_POINTER_V1, 81)
+        d.router.warp(mut d.s, mut d.session, d.barrier, 9)
+        assert d.session.pointer == .{ x: content.x + 100.0, y: content.y + 50.0 } && d.s.pointer.at == (100 * 256, 50 * 256)
+    }
+}
+
+test "input a pointer goes where its client says on a panel, a popup and a subsurface too" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, XkbState, std.os.Libc, std.sys.Host, bloodward.ffi.Pango, std.Unsafe } {
+        let q = bloodward.ffi.queue_new()
+        defer std.hot.box_drop<bloodward.ffi.Batch>(q)
+        assert bloodward.wl.Shim.open(q) >= 0
+        defer bloodward.wl.Shim.close()
+        let d = offline()?
+        defer d.close()
+        bloodward.wayland.seat.set_capabilities(mut d.s, 3)
+        d.panel(.Top, .OnDemand)
+        // A popup at (300, 200) of the window, and a subsurface at (600, 400).
+        for raw in [8u64, 9] { bloodward.wayland.compositor.on_compositor(mut d.s, 7, .{ raw: 3 }, .CreateSurface { id: .{ raw } }) }
+        bloodward.wayland.subcompositor.on_subcompositor(mut d.s, 7, .{ raw: 31 }, .GetSubsurface { id: .{ raw: 90 }, surface: .{ raw: 9 }, parent: .{ raw: 1 } })
+        bloodward.wayland.subcompositor.on_subsurface(mut d.s, 7, .{ raw: 90 }, .SetPosition { x: 600, y: 400 })
+        d.s.shm.buffers.insert(7, .{ pool: 0, offset: 0, layout: .{ width: 100, height: 100, stride: 400, format: .Xrgb8888 }, object: .Alive })
+        for raw in [8u64, 9] {
+            bloodward.wayland.compositor.on_surface(mut d.s, 7, .{ raw }, .Attach { buffer: .Some(.{ raw: 7 }), x: 0, y: 0 })
+            bloodward.wayland.compositor.on_surface(mut d.s, 7, .{ raw }, .Commit)
+        }
+        bloodward.wayland.compositor.on_surface(mut d.s, 7, .{ raw: 1 }, .Commit)
+        d.s.shell.surfaces.push(.{ raw: 21, wl: 8, base: 2, state: .Mapped(.Idle), popup: .Some(.{ parent: WINDOW, rect: .{ x: 300, y: 200, w: 100, h: 100 } }) })
+        let c = d.session.tree.containers_map.values_view()[0].current.content
+        for (surface, x, y) in [(5u64, 0.0f64, 0.0f64), (8, c.x + 300.0, c.y + 200.0), (9, c.x + 600.0, c.y + 400.0), (1, c.x, c.y)] {
+            let _ = d.feed(.Place { x: x + 70.25, y: y + 20.5 })
+            if surface == 1 { let _ = d.feed(.Place { x: x + 70.25, y: y + 90.5 }) } // below the panel
+            assert d.under() == surface
+            d.s.pointer_constraints.warp = .Some(.{ surface: .{ raw: surface }, x: 30.0, y: 25.5 })
+            d.router.warp(mut d.s, mut d.session, d.barrier, 9)
+            assert d.session.pointer == .{ x: x + 30.0, y: y + 25.5 }
+            assert surface == 1 || d.under() == surface && d.s.pointer.at == (30 * 256, 25 * 256 + 128)
+        }
+    }
 }

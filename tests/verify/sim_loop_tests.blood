@@ -87,7 +87,7 @@ priv fn sim_run(mut d: std.Tape, mut hits: verify.ReachTracker) -> str needs { s
     let (s, b, bad) = (Sim { t: bloodward.tree.Tree.new(), a: bloodward.tree.Arranger.new(20), asked: Map.new<std.SlotMap.Key<bloodward.tree.Container>, u32>() }, bloodward.tree.Barrier.new(), ""); s.a.smart_gaps = if d.pick(2) == 0 { .On } else { .Off }; s.t.policy.gaps_inner = 8
     for turn in 0..200u64 {
         let until = std.sys.Clock.now() + d.pick(7) * SIM_TICK; if sim_wait(mut s, mut d, mut hits, mut b, until) is .Some(why) { bad = "turn $turn: $why"; break }; std.sim.Env.advance_ns(until - std.sys.Clock.now())
-        let shown = (b.applied, sim_shown(s.t, b)); try { sim_command(mut s, mut d)? } catch { bloodward.tree.Refused.Failure(_) | bloodward.tree.Refused.Invalid(_) => (), e => { bad = "turn $turn, command ${s.what}: $e" } }; if !bad.is_empty() { break }
+        let shown = (b.applied, sim_shown(s.t, b)); try { sim_command(mut s, mut d)? } catch { bloodward.tree.Refused.Failure(_) | bloodward.tree.Refused.Invalid(_) => { let _ = hits.sometimes("refused", true) }, e => { bad = "turn $turn, command ${s.what}: $e" } }; if !bad.is_empty() { break }
         if sim_publish(mut s, mut d, mut hits, mut b, shown) is .Some(why) { bad = "turn $turn, command ${s.what}: $why"; break }; let _ = hits.sometimes("no output", turn > 20 && s.t.outputs.is_empty()) }
     if bad.is_empty() && sim_wait(mut s, mut d, mut hits, mut b, std.sys.Clock.now() + 4 * bloodward.tree.TXN_TIMEOUT_NS) is .Some(why) { bad = why }
     let applied = b.applied // once nothing happens any more, the loop sleeps

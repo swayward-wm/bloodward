@@ -1,7 +1,7 @@
 namespace bloodward.protocols.screencopy
 
 /// Render source in transformed output pixel coordinates (top-left origin).
-@derive(Copy, Eq) pub struct Source { pub width: i32, pub height: i32, pub scale: i32 }
+@derive(Copy, Eq) pub struct Source { pub width: i32, pub height: i32, pub scale: f64 }
 @derive(Copy, Eq) pub enum Cursor { Include, Exclude }
 @derive(Copy, Eq) pub enum Timing { NextFrame, OnDamage }
 @derive(Copy, Eq) pub enum CopyResult { Written, YInverted, Failed }
@@ -64,16 +64,16 @@ pub fn source_changed(mut s: State, output: u64, source: Option<Source>) needs {
     }
 }
 
+priv fn Source.pixel(s: Source, at: i64) -> i64 { (at.to_f64() * s.scale).round().to_i64() }
 fn capture_box(source: Source, area: Option<bloodward.tree.Rect>) -> Option<bloodward.tree.Rect> {
-    if source.width <= 0 || source.width > std.i32.MAX / 4 || source.height <= 0 || source.scale <= 0 { return .None }
+    if source.width <= 0 || source.width > std.i32.MAX / 4 || source.height <= 0 || source.scale <= 0.0 { return .None }
     let whole = bloodward.tree.Rect { width: source.width, height: source.height }
     let .Some(r) = area else { return .Some(whole) }
     // Scale before clipping. A client can provide any signed position and extent.
-    let scale = source.scale.to_i64()
-    let x = std.num.max(0i64, r.x.to_i64() * scale)
-    let y = std.num.max(0i64, r.y.to_i64() * scale)
-    let right = std.num.min(source.width.to_i64(), (r.x.to_i64() + r.width.to_i64()) * scale)
-    let bottom = std.num.min(source.height.to_i64(), (r.y.to_i64() + r.height.to_i64()) * scale)
+    let x = std.num.max(0i64, source.pixel(r.x.to_i64()))
+    let y = std.num.max(0i64, source.pixel(r.y.to_i64()))
+    let right = std.num.min(source.width.to_i64(), source.pixel(r.x.to_i64() + r.width.to_i64()))
+    let bottom = std.num.min(source.height.to_i64(), source.pixel(r.y.to_i64() + r.height.to_i64()))
     if x >= right || y >= bottom { return .None }
     .Some(.{ x: x.to_i32(), y: y.to_i32(), width: (right - x).to_i32(), height: (bottom - y).to_i32() })
 }
@@ -132,13 +132,16 @@ pub fn invalidate(mut s: State, gate: bloodward.wayland.LockGate) needs { bloodw
 }
 
 /// Renderer uses this to arrange a capture even when the scene has no damage.
-pub fn needs_frame(s: State, output: u64) -> bool {
+pub fn needs_frame(s: State, output: u64) -> bool { !due(s, output, []).is_empty() }
+pub fn waiting(s: State) -> u64 { let n = 0u64; for f in s.frames.values_view() { if f is .Waiting(_, _, _) { n += 1 } }; n }
+/// What the copies that a frame with this damage serves want done about the pointer.
+pub fn due(s: State, output: u64, damage: [bloodward.tree.Rect]) -> Vec<Cursor> {
+    let out: Vec<Cursor> = []
     for frame in s.frames.values_view() {
         let .Waiting(o, _, timing) = frame else { continue }
-        if o.output != output { continue }
-        if timing == .NextFrame || accumulated(s, o) is .Some(_) { return true }
+        if o.output == output && (timing == .NextFrame || !damage.is_empty() || accumulated(s, o) is .Some(_)) { out.push(o.cursor) }
     }
-    false
+    out
 }
 
 fn accumulated(s: State, o: Offer) -> Option<bloodward.tree.Rect> {
@@ -204,202 +207,4 @@ pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64],
         .CopyWithDamage { buffer } => copy(mut s, e, buffer, .OnDamage),
         .Destroy => { gone(mut s, e.iface, e.target); bloodward.wl.Shim.destroy(e.target) },
     }
-}
-
-test "lock_capture refuses a capture at the wire while locked" {
-    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
-        let r = bloodward.protocols.output_wire.open()?
-        defer bloodward.protocols.output_wire.close(move r)
-        advertise(mut r.s)
-        let (manager, _) = bloodward.protocols.output_wire.wire_bind(mut r, "zwlr_screencopy_manager_v1", 3)
-        let output = r.bind("wl_output", 4)
-        source_changed(mut r.s.screencopy, 1, .Some(.{ width: 10, height: 10, scale: 2 }))
-        r.s.lock_gate.phase = .Locked
-        let frame = r.fresh()
-        let events = r.ask(manager, 0, [frame, 0, output])
-        assert bloodward.protocols.output_wire.names(events) == "$frame.3"
-    }
-}
-
-priv fn test_copy_with_damage(mut s: bloodward.wayland.State, buffer: bloodward.wl.WlBuffer) needs { bloodward.wl.Shim, std.os.Libc } fails { std.Malformed } {
-    let batch = bloodward.ffi.Batch.new()
-    let raw = s.screencopy.frames.keys_view().last() ?? 0
-    batch.push(bloodward.ffi.EV_REQUEST, bloodward.wl.ZWLR_SCREENCOPY_FRAME_V1, 2, 0, raw, [buffer.raw], [])
-    request(mut s, batch.events[0], batch.args_of(batch.events[0]), [])?
-    assert s.screencopy.frames.lookup(raw) is .Some(.Waiting(_, dest, timing)) && dest == buffer && timing == .OnDamage
-}
-
-test "lock_capture fails an already waiting copy_with_damage before writing" {
-    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.os.Libc, std.sys.Host } {
-        let r = bloodward.protocols.output_wire.open()?
-        defer bloodward.protocols.output_wire.close(move r)
-        advertise(mut r.s)
-        let (manager, _) = bloodward.protocols.output_wire.wire_bind(mut r, "zwlr_screencopy_manager_v1", 3)
-        let output = r.bind("wl_output", 4)
-        source_changed(mut r.s.screencopy, 1, .Some(.{ width: 10, height: 10, scale: 2 }))
-
-        // Feed a real SHM layout to the copy request; the Rig cannot send SCM_RIGHTS.
-        let pool = bloodward.wl.WlShmPool { raw: 1000 }
-        let buffer = bloodward.wl.WlBuffer { raw: 1001 }
-        let fd = bloodward.wayland.xkb.Xkb.memfd_create(c"capture-test", 1)?
-        bloodward.wayland.shm.on_shm(mut r.s, 0, .{ raw: 0 }, .CreatePool { id: pool, fd, size: 400 })
-        defer bloodward.wayland.shm.gone(mut r.s, bloodward.wl.WL_SHM_POOL, pool.raw)
-        defer bloodward.wayland.shm.gone(mut r.s, bloodward.wl.WL_BUFFER, buffer.raw)
-        bloodward.wayland.shm.on_pool(mut r.s, 0, pool, .CreateBuffer { id: buffer, offset: 0, width: 10, height: 10, stride: 40, format: bloodward.wl.WL_SHM_FORMAT_XRGB8888 })
-
-        let frame = r.fresh()
-        assert bloodward.protocols.output_wire.names(r.ask(manager, 0, [frame, 0, output])) == "$frame.0 $frame.6"
-        test_copy_with_damage(mut r.s, buffer)?
-        assert needs_frame(r.s.screencopy, 1)
-
-        r.s.lock_gate.phase = .Arming
-        present(mut r.s.screencopy, r.s.lock_gate, 1, .Normal, .{ seconds: 0, nanoseconds: 0 }, []) { _ => assert false; .Failed }
-        assert bloodward.protocols.output_wire.names(r.hear()) == "$frame.3"
-        assert r.s.screencopy.frames.is_empty()
-
-        r.s.lock_gate.phase = .Open
-        r.s.lock_gate.lock_gen += 1
-        let region_frame = r.fresh()
-        let offered = r.ask(manager, 1, [region_frame, 1, output, (-1i32).to_u32(), (-1i32).to_u32(), 6, 6])
-        assert bloodward.protocols.output_wire.names(offered) == "$region_frame.0 $region_frame.6"
-        assert offered[0].args == [bloodward.wl.WL_SHM_FORMAT_XRGB8888, 10, 10, 40].to_vec()
-        test_copy_with_damage(mut r.s, buffer)?
-        present(mut r.s.screencopy, r.s.lock_gate, 1, .Normal, .{ seconds: 0x1_0000_0002, nanoseconds: 3 }, []) { dst =>
-            assert dst.buffer == buffer && dst.cursor == .Include && dst.box == bloodward.tree.Rect { width: 10, height: 10 }
-            .YInverted
-        }
-        let result = r.hear()
-        assert bloodward.protocols.output_wire.names(result) == "$region_frame.1 $region_frame.4 $region_frame.2"
-        assert result[0].args == [1u32].to_vec() && result[1].args == [0u32, 0, 10, 10].to_vec() && result[2].args == [1u32, 2, 3].to_vec()
-
-        let waiting = r.make(manager, 0, [0, output])
-        test_copy_with_damage(mut r.s, buffer)?
-        assert !needs_frame(r.s.screencopy, 1)
-        let damage = [bloodward.tree.Rect { x: 9, y: 9, width: 2, height: 2 }]
-        present(mut r.s.screencopy, r.s.lock_gate, 1, .Normal, .{ seconds: 0, nanoseconds: 0 }, damage) { _ => .Written }
-        let result = r.hear()
-        assert bloodward.protocols.output_wire.names(result) == "$waiting.1 $waiting.4 $waiting.2"
-        assert result[1].args == [9u32, 9, 1, 1].to_vec()
-
-        source_changed(mut r.s.screencopy, 1, .Some(.{ width: 10, height: 10, scale: 1 }))
-        let refreshed = r.make(manager, 0, [0, output])
-        let _ = r.ask(manager, 2, []) // the frame can outlive its manager
-        test_copy_with_damage(mut r.s, buffer)?
-        assert needs_frame(r.s.screencopy, 1)
-        present(mut r.s.screencopy, r.s.lock_gate, 1, .Normal, .{ seconds: 0, nanoseconds: 0 }, []) { _ => .Written }
-        let result = r.hear()
-        assert result.any({ e => e.object == refreshed && e.op == 4 && e.args == [0u32, 0, 10, 10].to_vec() })
-        assert r.s.screencopy.damage.is_empty()
-    }
-}
-
-namespace bloodward.protocols.output_wire
-
-// A byte-level socket client for the five sibling protocol tests. Kept here because
-// this unit may not edit the shared *_tests.blood harness (not loaded by blood build).
-
-const Q_SIZE: u64 = 65536
-const REGISTRY: u32 = 2
-
-struct Event { object: u32, op: u32, args: Vec<u32> }
-
-/// The server, and one client of it. `at` is the newest object ID that the client used.
-struct Rig { q: u64, s: bloodward.wayland.State, fd: i32, at: u32 = REGISTRY, globals: Vec<(u32, str)> = [] }
-
-fn open() -> Rig needs { bloodward.wl.Shim, std.os.Libc, std.sys.Env, std.sys.Stdio } fails { std.os.Errno, std.Malformed } {
-    let q = bloodward.ffi.queue_new()
-    assert bloodward.wl.Shim.open(q) >= 0
-    bloodward.wl.register()
-    let s = bloodward.wayland.State.new(false)
-    bloodward.wayland.compositor.advertise()
-    bloodward.wayland.output.advertise(mut s, .{ number: 1, name: "A", description: "a", width: 10, height: 10, refresh_mhz: 1, scale: 2 })
-    let n = bloodward.wl.Shim.socket()
-    assert n > 0 // needs a writable XDG_RUNTIME_DIR
-    let fd = std.os.into_raw(std.os.unix_connect("${std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""}/wayland-$n")?)
-    std.os.fcntl_nonblocking(fd, true)?
-    let r = Rig { q, s: move s, fd }
-    for e in r.ask(1, 1, [REGISTRY]) {
-        let bytes: Vec<u8> = []
-        for w in e.args[2..e.args.len() - 1] { bytes.push_u32_le(w) }
-        r.globals.push((e.args[0], std.text.from_utf8_slice(bytes[0..e.args[1].to_u64() - 1])?))
-    }
-    move r
-}
-fn close(move r: Rig) needs { bloodward.wl.Shim, std.os.Libc } {
-    std.os.close_quiet(std.os.from_raw(r.fd))
-    bloodward.wl.Shim.close()
-    std.hot.box_drop<bloodward.ffi.Batch>(r.q)
-}
-
-/// Sends one request, then returns every event that is waiting.
-fn Rig.ask(mut r: Rig, object: u32, op: u32, args: [u32]) -> Vec<Event> needs { bloodward.wl.Shim, std.os.Libc, std.sys.Stdio } {
-    let out: Vec<u8> = []
-    out.push_u32_le(object)
-    out.push_u32_le((8 + args.len.to_u32() * 4) << 16 | op)
-    for a in args { out.push_u32_le(a) }
-    assert (try std.os.write_raw_all(r.fd, out)).is_ok()
-    r.hear()
-}
-fn Rig.hear(mut r: Rig) -> Vec<Event> needs { bloodward.wl.Shim, std.os.Libc, std.sys.Stdio } {
-    let batch = bloodward.ffi.Batch.new()
-    for _ in 0..3u64 { // accept, read, and whatever handling those queued
-        let _ = bloodward.wl.Shim.dispatch()
-        batch = bloodward.ffi.queue_swap(r.q, move batch)
-        for e in batch.events { bloodward.wayland.handle(mut r.s, e, batch) }
-    }
-    bloodward.wl.Shim.flush()
-    let buf = Vec.zeroed_u8(Q_SIZE)
-    let n = std.os.Libc.read(r.fd, mut buf) ?? 0
-    let (words, out) = (Vec.new<u32>(), Vec.new<Event>())
-    for i in 0..n.to_u64() / 4 { words.push(buf[4 * i].to_u32() | buf[4 * i + 1].to_u32() << 8 | buf[4 * i + 2].to_u32() << 16 | buf[4 * i + 3].to_u32() << 24) }
-    let at = 0u64
-    while at < words.len() {
-        let len = (words[at + 1] >> 18).to_u64()
-        out.push(Event { object: words[at], op: words[at + 1] & 0xffff, args: words[at + 2..at + len].to_vec() })
-        at += len
-    }
-    out
-}
-fn Rig.fresh(mut r: Rig) -> u32 { r.at += 1; r.at }
-
-fn words_of(text: str) -> Vec<u32> {
-    let (bytes, out) = (std.bytes.of_str(text), [text.len.to_u32() + 1].to_vec())
-    while bytes.len() % 4 != 0 || bytes.len() == text.len { bytes.push(0) }
-    for i in 0..bytes.len() / 4 { out.push(bytes[4 * i].to_u32() | bytes[4 * i + 1].to_u32() << 8 | bytes[4 * i + 2].to_u32() << 16 | bytes[4 * i + 3].to_u32() << 24) }
-    out
-}
-fn Rig.bind(mut r: Rig, iface: str, version: u32) -> u32 needs { bloodward.wl.Shim, std.os.Libc, std.sys.Stdio } {
-    let args: Vec<u32> = []
-    for (name, known) in r.globals { if known == iface { args.push(name) } }
-    args.append_move(words_of(iface))
-    let id = r.fresh()
-    args.push(version); args.push(id)
-    let _ = r.ask(REGISTRY, 0, args)
-    id
-}
-/// A request that makes one object, whose ID it takes first.
-fn Rig.make(mut r: Rig, object: u32, op: u32, rest: [u32] = []) -> u32 needs { bloodward.wl.Shim, std.os.Libc, std.sys.Stdio } {
-    let args = [r.fresh()].to_vec()
-    for a in rest { args.push(a) }
-    let _ = r.ask(object, op, args)
-    r.at
-}
-/// The server's handle of the newest surface.
-fn Rig.surface(r: Rig) -> bloodward.wl.WlSurface { .{ raw: r.s.surfaces.objects.keys_view()[r.s.surfaces.objects.len() - 1] } }
-/// `object.opcode` of each event, in order.
-fn names(events: Vec<Event>) -> str { std.text.join(events.map { e => "${e.object}.${e.op}" }, " ") }
-
-// Shared by the output protocol wire tests: bind the global just advertised on this Rig.
-fn wire_bind(mut r: Rig, iface: str, version: u32) -> (u32, Vec<Event>) needs { bloodward.wl.Shim, std.os.Libc, std.sys.Stdio } {
-    let globals = r.hear()
-    assert globals.len() == 1 && globals[0].object == 2 && globals[0].op == 0
-    let g = globals[0].args
-    assert g[g.len() - 1] == version
-    let words = words_of(iface)
-    assert g[1..g.len() - 1] == words.view_of()
-    let id = r.fresh()
-    let args = [g[0]].to_vec()
-    args.append_move(move words)
-    args.push(version); args.push(id)
-    (id, r.ask(2, 0, args))
 }
