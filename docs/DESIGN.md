@@ -1,8 +1,9 @@
 # bloodward — Design & First Principles
 
-**bloodward** is the **suckless** Sway-compatible tiling Wayland compositor,
-written in [Blood](https://blood-lang.org/) and verified against
-[sway-ipc-oracle](https://github.com/swayward-wm/sway-ipc-oracle).
+**Compact, formally verified, drop-in Sway 1.12 replacement written in Blood**
+
+Bloodward uses [Blood](https://blood-lang.org/) and measures Sway compatibility
+against [sway-ipc-oracle](https://github.com/swayward-wm/sway-ipc-oracle).
 
 ---
 
@@ -14,25 +15,94 @@ for evolving Sway, both measured by the same `sway-ipc-oracle`:
 - **`swayward`** *(niri fork, Rust/Smithay)* — the **maximalist** path:
   animations, GNOME screencast portal/PipeWire, AccessKit accessibility, KDL
   config, rich UI overlays, multi-GPU, size no object.
-- **`bloodward`** *(from scratch, Blood)* — the **suckless** path: tiny,
-  auditable, low-RAM, low-CPU, zero-bloat Sway-compatible compositor speaking
-  native Sway config and `SWAYSOCK` IPC.
+- **`bloodward`** *(from scratch, Blood)* — the compact path: an auditable
+  compositor with native Sway config and `SWAYSOCK` IPC, no wlroots or Smithay.
 
-| Codebase | Production | Tests and verification | Total | What you get |
-|---|---:|---:|---:|---|
-| `oxwc` + `owl` | ~17.5k (`owl` 13.4k, `oxwc` 4.0k) | ~0 | **~17.5k** | dwm-style tiling, Lua config, tiny IPC, 21 protocols, Xwayland |
-| **`bloodward`** (cap) | ~30.1k (`shim.c` ≤0.4k) | ~3.6k | **≤33.7k** (hard ceiling 35k) | Full i3/Sway tree and transactions, one parser for Sway config and ~90 commands with criteria, `SWAYSOCK` IPC, 23 Sway protocols, DRM/GLES2, Xwayland |
-| `sway` + `wlroots` | ~160.5k (`sway` 53.7k, `wlroots` 106.8k) | not split out | **~160.5k** (~5x) | The reference |
-| `swayward`, without Smithay | ~140k | ~70k | **~210k+** (~6–7x) | The maximalist track |
+### Measured comparison
 
-Physical lines. The `oxwc` row leaves out its 1.9k-line bar and its vendored Lua (~28.7k).
-`bloodward`'s row is the [plan](PLAN.md)'s cap, not a measurement: nothing is built yet.
-Its verification lines are `pkg/verify` models, contract tests and harness.
+Single x86_64 Linux host, one headless output, empty config, no clients, after
+a 3-second settle. Resident memory is `/proc/PID/status` (`VmRSS`) and `smaps_rollup`
+(`Private_Dirty`). CPU is the delta in user + system ticks over ten idle seconds;
+wakeups are measured as poll-family calls started under `strace` in that window,
+not all scheduler or hardware wakeups. Binary sizes are for the compositor ELF
+only after `strip`, excluding wrappers, helpers, and shared libraries.
 
-> **Launch subnote:** When `bloodward` becomes official, update the
-> `swayward-wm/.github` organization profile (`~/hacking/swayward-wm/org`) to
-> make this dual-track (`swayward` maximalist vs. `bloodward` suckless) angle
-> explicit.
+| Compositor / source | Physical source LOC | Stripped ELF (bytes) | Idle RSS / Private_Dirty (KiB) | CPU ticks / poll starts (10 s) |
+|---|---:|---:|---:|---:|
+| Bloodward 0.1.0, `--opt 3 --lto thin` | 33,633 | 2,727,232 | 20,808 / 3,236 | 0 / 0 |
+| Sway 1.12, NixOS `sway-unwrapped` (pixman) | 53,500 | 637,712 | 25,236 / 7,156 | 0 / 0 |
+| [SwayFX `0.6.2-2-g15f4b26d`](https://github.com/WillPower3309/swayfx/tree/15f4b26d) | 55,755 | Not measured | Not measured | Not measured |
+| Swayward 26.12.1, Nix release (`61546692`) | 216,931 | 31,319,328 | 40,416 / 6,168 | 0 / 11 |
+
+The Bloodward count follows `scripts/verify-gates.sh` (`.blood`, `.c`, `.h`,
+`.sh`, excluding generated `src/wl/gen.blood`). Other counts are physical lines
+in tracked `.c`, `.h`, `.rs`, and `.sh` files at the named source revision. They
+include matching helper and test sources but exclude separately built
+wlroots/scenefx/Smithay. SwayFX had a source checkout but no executable on
+`PATH`, in the local Nix store, or in that checkout. Bloodward's `--opt s` build
+was 2,048,840 bytes stripped. A second Swayward release sample measured
+43,756 / 6,164 KiB, 1 CPU tick, and the same 11 poll starts.
+
+### Formal verification
+
+The 109-line [session-lock spec](../tests/verify/session_lock_tests.blood)
+exhausts **2,155 reachable states**. It requires four race witnesses: unlock →
+in-flight normal KMS flip → relock B, a stale lock flip in flight, an output
+coming on during a lock, and a replacement locker taking over an abandoned lock.
+`Spec.conform` drives real production `LockGate` and `drm.invalidate_cover`.
+Both the model invariants and the production conformance adapter catch six
+lockscreen CVE-style mutants: normal/stale flips counting as cover, early
+`locked`, single-output cover, disconnect-to-unlock and normal desktop while
+locked. The proof is bounded to the modeled transitions; hardware presentation
+and protocol transport are also checked at their own boundaries.
+
+| `pkg/verify` spec | What it checks |
+|---|---|
+| [xdg transaction](../tests/verify/transaction_tests.blood) | Matching ack **and** commit; immutable in-flight epoch, liveness at timeout, pin cleanup. |
+| [X11 transaction](../tests/verify/transaction_tests.blood) | Matching committed geometry for X11 waiters, including position-only moves. |
+| [xdg-shell lifecycle](../tests/verify/xdg_shell_tests.blood) | Configure acknowledgement, parent mapping, size limits and unmap. |
+| [Tree reparent/lifecycle](../tests/verify/tree_reparent_tests.blood) | No cycles, duplicate ownership or stale focus/mark after destruction. |
+| [Tree focus/seats](../tests/verify/tree_focus_tests.blood) | Parent focus preserves leaf history, separate seats, correct split history. |
+| [Tree scratch/fullscreen](../tests/verify/tree_scratch_tests.blood) | Shown vs hidden scratch placement, IPC ownership, fullscreen scope. |
+| [Tree output/sticky](../tests/verify/tree_outputs_tests.blood) | Output evacuation/restoration and sticky placement with a surviving output. |
+| [Config reload](../tests/verify/config_reload_tests.blood) | Last complete config and coherent publication across reload commands. |
+| [Session lock](../tests/verify/session_lock_tests.blood) | Only the current lock frame counts; owner death never unlocks. |
+| [Xwayland pairing](../tests/verify/xwl_pairing_tests.blood) | One live partner per endpoint despite socket interleavings, stale identity, and early buffers. |
+
+Tape checks also exercise the command lexer, IPC framer and criteria parser
+across generated inputs. See [verification design](specs/04-blood-pillars.md)
+for model domains, mutation checks and limits.
+
+### Compatibility scorecard
+
+`sway-ipc-oracle`, recorded on Phase 4's `p4-i3-suite` revision (`8bd1346`):
+
+| Corpus | Match | Mismatch |
+|---|---:|---:|
+| State | 4,981 | 6 |
+| Events | 45 | 0 |
+| i3-derived | 4,160 | 0 |
+| Random v1 | 499 | 1 |
+| Random v2 | 999 | 1 |
+| Random v3 | 32 | 0 |
+| Command fuzz | 449 | 0 |
+| Wire fuzz | 12 | 4 |
+
+The separate O3 run uses the real 242-file i3 suite over X11/Xwayland, not the
+Wayland `i3-derived` corpus:
+
+| Compositor | Pass | Fail | Skip | Unreached |
+|---|---:|---:|---:|---:|
+| Sway 1.12 (committed baseline) | 1,641 | 667 | 20 | 1,401 |
+| Bloodward before `p4-i3-suite` | 1,651 | 628 | 20 | 1,456 |
+| Bloodward at `p4-i3-suite` | 1,666 | 665 | 20 | 1,404 |
+
+The first 128 files agreed across two serial runs; the remaining 114 ran once
+in four shards. Bloodward missed one of 1,517 stable Sway passes (`include`
+does not perform shell command substitution). Higher aggregate pass count is
+not a substitute for checking those stable assertions. We don't copy
+crystal-clear Sway bugs; in grey areas we favor matching pinned Sway 1.12.
+See the [oracle gate and approved deviations](PLAN.md#52-oracle-rungs) for details.
 
 ---
 
@@ -173,7 +243,7 @@ bloodward/
     │   ├── shim.c          # C callback registration, new_id + sync interposition       (≤0.4k)
     │   └── *.blood         # Thin extern service bindings for C system libs             (~1.5k)
     ├── wayland/            # wl_display, globals, surfaces, shm, seat, xkb, output      (~3–4k)
-    ├── protocols/          # Suckless Sway protocol subset (~20–24 protocols)           (~4–5k)
+    ├── protocols/          # Sway protocol subset (~20–24 protocols)           (~4–5k)
     ├── backend/
     │   ├── headless.blood  # WLR_BACKENDS=headless (pure-geometry, last-first outputs)  (~0.5k)
     │   └── drm.blood       # libseat + libdrm + gbm + EGL + GLES2 + libinput            (~3–4k)
@@ -186,11 +256,11 @@ bloodward/
 
 ---
 
-## 5. Suckless Sway 1.12 Protocol Scope (~20–24 Protocols)
+## 5. Sway 1.12 Protocol Scope (~20–24 Protocols)
 
 Every protocol below is a **strict subset of Sway 1.12**. Full 38-protocol
 parity (including HDR/Vulkan, tablets, IMEs, DRM leases) is explicitly cut to
-preserve the ~25–35k LOC suckless ceiling.
+stay below the 35,000 LOC ceiling.
 
 ### In Scope — Phase 1–3 (Core + Sway Daily-Driver Desktop)
 - **Core Wayland:** `wl_compositor`, `wl_subcompositor`, `wl_shm`, `wl_seat`
@@ -223,7 +293,7 @@ preserve the ~25–35k LOC suckless ceiling.
 - `xdg-foreign-v2`, `security-context-v1`, `pointer-gestures-v1`,
   `linux-drm-syncobj-v1`, `tearing-control-v1`.
 
-### Explicitly Out of Scope (Suckless Cuts)
+### Explicitly Out of Scope
 - `color-management-v1` / `wp_color_representation_v1` (HDR requires Vulkan or
   GLES3 + `lcms2`, incompatible with GLES2-only minimalism)
 - `drm-lease-v1` (VR headsets), `tablet-unstable-v2` (drawing tablets),
@@ -319,7 +389,7 @@ figures below are early estimates.
 - **Phase 3 — Bare-Metal Hardware (~22–28k LOC cumulative)**
   - `libseat` + `libdrm` + `gbm` + `EGL` + `GLES2`, `libinput`, Cairo/Pango
     titlebars & borders, remaining in-scope Sway protocols.
-  - Daily-drivable suckless Sway session on bare metal.
+  - Daily-drivable Sway-compatible session on bare metal.
 - **Phase 4 — Native Xwayland, Committed (~25–33k LOC cumulative)**
   - Native `Xwayland` via `libxcb` + `xcb-icccm`/`xcb-ewmh` to unlock legacy
     X11 apps and the i3 X11 conformance suite.

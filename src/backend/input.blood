@@ -137,10 +137,10 @@ fn Keys.of(c: bloodward.command.InputConfig) -> Keys {
 
 /// The most specific selector wins: the identifier, then the type, then `*`.
 priv fn rules_for(configs: [bloodward.command.InputConfig], id: str, kinds: [Kind]) -> bloodward.command.InputConfig {
-    let selectors: Vec<str> = ["*"]
-    for k in kinds { selectors.push("type:${k.name()}") }
-    selectors.push(id.clone())
-    let r = bloodward.command.InputConfig { selector: id.clone() }
+    let selectors: Vec<bloodward.command.DeviceSelector> = [.Any]
+    for k in kinds { selectors.push(.Type(k.name())) }
+    selectors.push(.Id(id.clone()))
+    let r = bloodward.command.InputConfig { selector: .Id(id.clone()) }
     for name in selectors { for c in configs { if c.selector == name { r.merge_input(c) } } }
     r
 }

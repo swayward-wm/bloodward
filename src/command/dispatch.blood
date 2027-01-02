@@ -8,13 +8,15 @@ namespace bloodward.command
 @derive(Copy, Eq) pub enum CommandOwner { Tree, Session, Settings, Bindings, Noop }
 @derive(Copy, Eq) pub enum CommandArguments { Handler, Exactly(u64), AtLeast(u64), AtMost(u64), Range(u64, u64) }
 
+@derive(Copy) pub enum RouteKind { Other, Bar, Mode }
 pub struct CommandRoute {
     pub table: CommandTable, pub name: str, pub owner: CommandOwner, pub arguments: CommandArguments,
+    pub kind: RouteKind = .Other
 }
 
 priv const COMMAND_ROUTES: [CommandRoute; 90] = [
     CommandRoute { table: .Shared, name: "assign", owner: .Session, arguments: .AtLeast(2) },
-    CommandRoute { table: .Shared, name: "bar", owner: .Settings, arguments: .AtLeast(2) },
+    CommandRoute { table: .Shared, name: "bar", owner: .Settings, arguments: .AtLeast(2), kind: .Bar },
     CommandRoute { table: .Shared, name: "bindcode", owner: .Bindings, arguments: .Handler },
     CommandRoute { table: .Shared, name: "bindgesture", owner: .Bindings, arguments: .Handler },
     CommandRoute { table: .Shared, name: "bindswitch", owner: .Bindings, arguments: .Handler },
@@ -45,7 +47,7 @@ priv const COMMAND_ROUTES: [CommandRoute; 90] = [
     CommandRoute { table: .Shared, name: "gaps", owner: .Settings, arguments: .AtLeast(2) },
     CommandRoute { table: .Shared, name: "hide_edge_borders", owner: .Settings, arguments: .AtLeast(1) },
     CommandRoute { table: .Shared, name: "input", owner: .Settings, arguments: .AtLeast(2) },
-    CommandRoute { table: .Shared, name: "mode", owner: .Bindings, arguments: .AtLeast(1) },
+    CommandRoute { table: .Shared, name: "mode", owner: .Bindings, arguments: .AtLeast(1), kind: .Mode },
     CommandRoute { table: .Shared, name: "mouse_warping", owner: .Settings, arguments: .Exactly(1) },
     CommandRoute { table: .Shared, name: "new_float", owner: .Settings, arguments: .Handler },
     CommandRoute { table: .Shared, name: "new_window", owner: .Settings, arguments: .Handler },

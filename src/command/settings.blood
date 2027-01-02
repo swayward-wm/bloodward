@@ -707,8 +707,9 @@ priv fn SessionConfig.device_command(mut c: SessionConfig, name: str, a: [str], 
     }
     if arity_error(key, want, n) is .Some(why) { return invalid(why) }
     if name == "input" {
-        let i = c.inputs.find_index({ x => x.selector == a[0] }) ?? c.inputs.len()
-        let next = if i < c.inputs.len() { c.inputs[i].clone() } else { InputConfig { selector: a[0].clone() } }
+        let selector = DeviceSelector.parse(a[0])
+        let i = c.inputs.find_index({ x => x.selector == selector }) ?? c.inputs.len()
+        let next = if i < c.inputs.len() { c.inputs[i].clone() } else { InputConfig { selector } }
         next.set_input(a[1], args, reading) catch { why => return refusal(why) }
         if i < c.inputs.len() { c.inputs[i] = move next } else { c.inputs.push(move next) }
         return done()
@@ -855,7 +856,7 @@ test "command settings parse into typed options, and a refused one changes nothi
 test "command input settings parse into typed fields, and a refused one changes nothing" {
     let (c, bar) = (SessionConfig {}, Option<u64>.None)
     let want = InputConfig {
-        selector: "*", events: .Some(.DisabledOnExternalMouse), tap: .Some(true), tap_button_map: .Some(.LeftMiddleRight), drag: .Some(false), drag_lock: .Some(.Sticky), pointer_accel: .Some(-0.5)
+        selector: .Any, events: .Some(.DisabledOnExternalMouse), tap: .Some(true), tap_button_map: .Some(.LeftMiddleRight), drag: .Some(false), drag_lock: .Some(.Sticky), pointer_accel: .Some(-0.5)
         accel_profile: .Some(.Flat), natural_scroll: .Some(true), left_handed: .Some(false), middle_emulation: .Some(true), click_method: .Some(.Clickfinger), clickfinger_button_map: .Some(.LeftRightMiddle)
         scroll_method: .Some(.OnButtonDown), scroll_button: .Some(275), scroll_button_lock: .Some(true), scroll_factor: .Some(1.5), dwt: .Some(false), dwtp: .Some(true), rotation_angle: .Some(90)
         mapped_to: .Some(.Output("DP-1")), repeat_rate: .Some(0), repeat_delay: .Some(200), xkb_file: .Some("/K"), xkb_rules: .Some("evdev"), xkb_model: .Some("pc105"), xkb_layout: .Some("us,de"), xkb_variant: .Some(",nodeadkeys")

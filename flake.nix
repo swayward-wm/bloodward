@@ -1,5 +1,5 @@
 {
-  description = "bloodward - the suckless, Sway-compatible Wayland compositor written in Blood";
+  description = "Compact, formally verified, drop-in Sway 1.12 replacement written in Blood";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -85,10 +85,101 @@
         glib
         fontconfig
       ];
+
+    mkBloodward = pkgs: blood: let
+      # Blood 0.0.30 checks Git/tag/workspace receipts as well as package bytes.
+      depCache = pkgs.runCommand "bloodward-package-cache" {
+        nativeBuildInputs = [blood pkgs.gitMinimal];
+        outputHashMode = "recursive";
+        outputHash = "sha256-y2BiVOmDQdaVRx35ZakcSOEqkVhMC0OAeafjssmOj7M=";
+        GIT_SSL_CAINFO = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+      } ''
+        export HOME="$TMPDIR/home" BLOOD_PKG_CACHE="$TMPDIR/packages"
+        mkdir -p "$HOME" "$out" source
+        cd source
+        cp ${./package.blood} package.blood
+        cp ${./package.lock} package.lock
+        blood pkg fetch
+        # Keep the verified trees and receipts, not the mutable Git mirror.
+        cp -R "$BLOOD_PKG_CACHE"/[0-9a-f]* "$BLOOD_PKG_CACHE"/.{git,tag,ws}-* "$out/"
+      '';
+      deps = runtimeDeps pkgs;
+    in pkgs.stdenv.mkDerivation {
+      pname = "bloodward";
+      version = "0.1.0";
+      src = pkgs.lib.fileset.toSource {
+        root = ./.;
+        fileset = pkgs.lib.fileset.unions [./src ./resources ./package.blood ./package.lock];
+      };
+      nativeBuildInputs = [blood pkgs.clang pkgs.lld pkgs.makeWrapper];
+      buildInputs = deps;
+      strictDeps = true;
+      NIX_CFLAGS_COMPILE = "-isystem ${pkgs.libdrm.dev}/include/libdrm";
+      NIX_CFLAGS_LINK = "-Wl,-rpath,${pkgs.lib.makeLibraryPath deps}";
+      BLOOD_LIBLLVM = "${pkgs.llvmPackages.libllvm.lib}/lib/libLLVM.so";
+      buildPhase = ''
+        runHook preBuild
+        export HOME="$TMPDIR/home" BLOOD_PKG_CACHE="$TMPDIR/packages"
+        mkdir -p "$HOME" "$BLOOD_PKG_CACHE"
+        cp -R ${depCache}/. "$BLOOD_PKG_CACHE/"
+        BLOOD_CPU=generic blood build bloodward.main --offline --release --opt 3 --lto thin -o bloodward
+        runHook postBuild
+      '';
+      installPhase = ''
+        runHook preInstall
+        install -Dm755 bloodward "$out/bin/bloodward"
+        wrapProgram "$out/bin/bloodward" --inherit-argv0 --prefix PATH : ${pkgs.lib.makeBinPath [pkgs.xwayland]}
+        ln -s bloodward "$out/bin/bloodwardmsg"
+        install -m755 resources/bloodward-session "$out/bin/bloodward-session"
+        install -Dm644 resources/bloodward.desktop "$out/share/wayland-sessions/bloodward.desktop"
+        install -Dm644 resources/bloodward.service "$out/lib/systemd/user/bloodward.service"
+        install -m644 resources/bloodward-shutdown.target "$out/lib/systemd/user/"
+        install -Dm644 resources/bloodward-portals.conf "$out/share/xdg-desktop-portal/bloodward-portals.conf"
+        substituteInPlace "$out/share/wayland-sessions/bloodward.desktop" "$out/lib/systemd/user/bloodward.service" \
+          --replace-fail '=bloodward-session' "=$out/bin/bloodward-session"
+        runHook postInstall
+      '';
+      doInstallCheck = true;
+      installCheckPhase = ''
+        runHook preInstallCheck
+        WLR_BACKENDS=headless "$out/bin/bloodward" --version | grep '^bloodward version '
+        WLR_BACKENDS=headless "$out/bin/bloodwardmsg" --version | grep '^bloodwardmsg version '
+        runHook postInstallCheck
+      '';
+      passthru.providedSessions = ["bloodward"];
+      meta = {
+        description = "Compact, formally verified, drop-in Sway 1.12 replacement written in Blood";
+        mainProgram = "bloodward";
+        platforms = systems;
+      };
+    };
+
+    mkAsSway = pkgs: bloodward: pkgs.symlinkJoin {
+      name = "bloodward-as-sway-${bloodward.version}";
+      paths = [bloodward];
+      postBuild = ''
+        ln -s bloodward "$out/bin/sway"
+        ln -s bloodwardmsg "$out/bin/swaymsg"
+        substitute "${bloodward}/share/wayland-sessions/bloodward.desktop" "$out/share/wayland-sessions/sway.desktop" \
+          --replace-fail 'Name=Bloodward' 'Name=Sway (Bloodward)'
+      '';
+      passthru.providedSessions = ["bloodward" "sway"];
+      meta = bloodward.meta // {mainProgram = "sway";};
+    };
   in {
-    packages = forAllSystems (system: pkgs: {
+    packages = forAllSystems (system: pkgs: let
       blood = mkBlood system pkgs;
+      bloodward = mkBloodward pkgs blood;
+    in {
+      inherit blood bloodward;
+      bloodward-as-sway = mkAsSway pkgs bloodward;
+      default = bloodward;
     });
+
+    overlays.default = final: _: {
+      bloodward = mkBloodward final (mkBlood final.stdenv.hostPlatform.system final);
+      bloodward-as-sway = mkAsSway final final.bloodward;
+    };
 
     devShells = forAllSystems (system: pkgs: let
       blood = mkBlood system pkgs;

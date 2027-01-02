@@ -1,0 +1,5 @@
+#!/bin/sh
+# Run in the greeter's login session so that libseat can take its devices.
+export XDG_CURRENT_DESKTOP=bloodward XDG_SESSION_DESKTOP=bloodward XDG_SESSION_TYPE=wayland
+unset WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY SWAYSOCK I3SOCK
+exec "$(dirname -- "$0")/bloodward" "$@"

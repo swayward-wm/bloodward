@@ -685,7 +685,6 @@ By choice, not for a bug: `_NET_WM_PID` counts before what XRes says (03 §3.4),
 **Known gaps,** which no corpus sees:
 
 - Sway opens a window on the workspace from which `exec` started it. Here `exec foot; workspace 2` opens it on 2.
-- Without `-c`, no config is looked for. Sway tries `~/.config/sway/config` and others.
 - No drag and drop between X11 and Wayland clients (Xdnd), and an X11 client cannot iconify itself (`WM_CHANGE_STATE`).
 
 Run the oracle inside this repository's `nix develop`. Without `pkg-config`, the runner reports the 230
@@ -797,12 +796,10 @@ Not measured: both DRM rows of the memory table, and the frame time. They need a
 > **Then update the organisation profile.** In `swayward-wm/.github` (checked out at
 > `~/hacking/swayward-wm/org`), edit `profile/README.md`. It currently introduces
 > `swayward` alone. Present both tracks, measured by the same oracle: **`swayward`**, the
-> maximalist (animations, portals, accessibility, KDL), and **`bloodward`**, the suckless
+> maximalist (animations, portals, accessibility, KDL), and **`bloodward`**, the compact
 > one (native Sway config, at most 35k lines). Add `bloodward` to its repository table.
 
 ## 8. Not planned
 
-- **`bloodwardmsg`.** DESIGN mentions it and no spec covers it. `swaymsg` speaks the same
-  protocol, so use that.
 - **Launching a bar for `bar {}`.** 02 covers parsing and `GET_BAR_CONFIG` only. Until
   someone specifies it, start `waybar` with `exec`.

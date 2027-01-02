@@ -1,6 +1,6 @@
 # bloodward: agent conventions
 
-`bloodward` is a small Sway-compatible Wayland compositor written in Blood.
+**Compact, formally verified, drop-in Sway 1.12 replacement written in Blood**
 
 - [docs/PLAN.md](docs/PLAN.md): unit DAG, file ownership, LOC caps, gates. **Start here.**
 - [docs/DESIGN.md](docs/DESIGN.md): principles and protocol scope.
@@ -12,8 +12,8 @@ The `swayward-wm` organisation has two tracks, measured by the same `sway-ipc-or
 
 - **`swayward`** is the maximalist: a niri fork in Rust with animations, portals,
   accessibility and KDL.
-- **`bloodward`** is the suckless one: native Sway config and IPC, small enough for one
-  person to read.
+- **`bloodward`** is the compact track: native Sway config and IPC, small enough for
+  one person to read.
 
 Hard limits:
 

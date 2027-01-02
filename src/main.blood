@@ -286,24 +286,28 @@ priv fn boot(listen: bool, config: Option<str>, request: backend.drm.BackendRequ
 
 /// Answers the options that print something and quit, or starts the compositor.
 priv fn start(args: command.Args) -> u8 needs { std.sys.Threads, xwayland.Platform, ffi.Xcb, wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.ProcSys, ffi.Libseat, ffi.Libinput, backend.input.Knobs, backend.input.XkbState, ffi.Libdrm, ffi.Egl, ffi.EglExt, ffi.Gles2, ffi.Cairo, ffi.PangoCairo, ffi.Xcursor, ffi.Gbm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } fails { std.sys.IoError, std.Malformed, tree.TreeError, backend.drm.DrmError, backend.input.InputError } {
-    if args.version { std.sys.Stdio.write_out("bloodward version ${command.VERSION}\n")?; return 0 }
-    if args.get_socketpath {
-        // ref: sway/main.c:main
-        let .Some(path) = std.sys.Env.var("SWAYSOCK") else { std.sys.Stdio.eprintln("bloodward: SWAYSOCK is not set"); return 1 }
-        std.sys.Stdio.write_out("$path\n")?
-        return 0
+    match args.action {
+        .Help => { std.sys.Stdio.write_out("${command.USAGE}\n")?; 0 },
+        .Version => { std.sys.Stdio.write_out("bloodward version ${command.VERSION}\n")?; 0 },
+        .SocketPath => {
+            let .Some(path) = std.sys.Env.var("SWAYSOCK") else { std.sys.Stdio.eprintln("bloodward: SWAYSOCK is not set"); return 1 }
+            std.sys.Stdio.write_out("$path\n")?
+            0
+        },
+        .LayoutTest => {
+            let fault = try { self_test_layout(1000)? } catch { tree.Refused.Failure(why) | tree.Refused.Invalid(why) => .Some(why), e => fail e }
+            if fault is .Some(why) { std.sys.Stdio.eprintln("bloodward: self-test: $why"); return 1 }
+            0
+        },
+        .Validate => {
+            let .Some(path) = command.config_path(args.config) else { std.sys.Stdio.eprintln("bloodward: no config file found"); return 1 }
+            if command.is_valid(path)? { 0 } else { 1 }
+        },
+        .Run => {
+            let request = backend.drm.backend_request(std.sys.Env.var("WLR_BACKENDS"), std.sys.Env.var("WLR_HEADLESS_OUTPUTS"))
+            boot(true, command.config_path(args.config), request)?
+        },
     }
-    if args.self_test_layout_1000 {
-        let fault = try { self_test_layout(1000)? } catch { tree.Refused.Failure(why) | tree.Refused.Invalid(why) => .Some(why), e => fail e }
-        if fault is .Some(why) { std.sys.Stdio.eprintln("bloodward: self-test: $why"); return 1 }
-        return 0
-    }
-    if args.validate {
-        let .Some(path) = args.config else { std.sys.Stdio.eprintln("bloodward: --validate needs --config"); return 1 }
-        return if command.is_valid(path)? { 0 } else { 1 }
-    }
-    let request = backend.drm.backend_request(std.sys.Env.var("WLR_BACKENDS"), std.sys.Env.var("WLR_HEADLESS_OUTPUTS"))
-    boot(true, args.config, request)?
 }
 
 /// Opens windows on workspaces of 50, in groups of every layout and with some that float, then
@@ -342,11 +346,13 @@ priv fn self_test_layout(count: u64) -> Option<str> fails { tree.TreeError, tree
 
 pub fn main() -> u8 {
     provide { std.sys.Threads.Live, xwayland.Platform, ffi.Xcb, wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Host, std.sys.ProcSys, ffi.Libseat, ffi.Libinput, backend.input.Knobs, backend.input.XkbState, ffi.Libdrm, ffi.Egl, ffi.EglExt, ffi.Gles2, ffi.Cairo, ffi.PangoCairo, ffi.Xcursor, ffi.Gbm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } {
-        try { start(cli.parse<command.Args>(std.os.args())?)? } catch {
-            cli.Usage { message, code, .. } => {
-                if code != 0 { std.sys.Stdio.eprintln(message); return code }
-                if (try std.sys.Stdio.write_out("$message\n")).is_ok() { 0 } else { 1 }
-            },
+        let name = std.os.argv0_bytes().map({ move bytes => std.text.from_utf8_lossy(bytes.view_of()) }) ?? ""
+        let args = std.os.args()
+        if (try std.path.file_name(name)).ok() is .Some(base) && (base == "bloodwardmsg" || base == "swaymsg") {
+            return ipc.msg_main(base, args)
+        }
+        try { start(command.Args.parse(args)?)? } catch {
+            command.ArgError { message } => { std.sys.Stdio.eprintln("bloodward: $message\n${command.USAGE}"); 1 },
             std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("bloodward: ${kind.message()}: $path"); 1 },
             std.Malformed { at } => { std.sys.Stdio.eprintln("bloodward: config is not valid UTF-8 at byte $at"); 1 },
             backend.drm.DrmError.Seat | backend.drm.DrmError.SeatDispatch | backend.drm.DrmError.Inactive |

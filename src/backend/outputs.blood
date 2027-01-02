@@ -74,7 +74,7 @@ priv fn head(o: bloodward.wayland.output.Output, box: Option<bloodward.tree.Rect
     if box is .Some(_) && !modes.any({ m => m.timing == now }) { modes.push(.{ timing: now, preference: .Ordinary }) }
     .{
         number: o.number, name: o.name.clone(), description: o.description.clone(), physical_mm: o.physical_mm, make: o.make.clone(), model: o.model.clone(), modes: move modes
-        serial_number: if o.serial == "Unknown" { .None } else { .Some(o.serial.clone()) }
+        serial_number: o.serial.clone()
         active: if box is .Some(r) { .Some(.{ mode: now, position: (r.x, r.y), transform: o.transform, scale: (scale * 256.0).round().to_i32_sat(), adaptive_sync: .Disabled }) } else { .None }
     }
 }

@@ -568,19 +568,19 @@ test "input pointer clamps to the outputs, finds what is under it and holds a pr
 
 test "input rules go from the general to the specific" {
     let configs: [bloodward.command.InputConfig; 4] = [
-        .{ selector: "1:2:pad", tap: .Some(false), scroll_factor: .Some(0.5), xkb_numlock: .Some(true), mapped_to: .Some(.Layout) }
-        .{ selector: "*", tap: .Some(true), pointer_accel: .Some(-0.25), repeat_rate: .Some(40), xkb_layout: .Some("us,de"), mapped_to: .Some(.Output("DP-1")) }
-        .{ selector: "type:touchpad", natural_scroll: .Some(true), pointer_accel: .Some(0.5), accel_profile: .Some(.Flat) }, .{ selector: "type:pointer", left_handed: .Some(true) }
+        .{ selector: .Id("1:2:pad"), tap: .Some(false), scroll_factor: .Some(0.5), xkb_numlock: .Some(true), mapped_to: .Some(.Layout) }
+        .{ selector: .Any, tap: .Some(true), pointer_accel: .Some(-0.25), repeat_rate: .Some(40), xkb_layout: .Some("us,de"), mapped_to: .Some(.Output("DP-1")) }
+        .{ selector: .Type("touchpad"), natural_scroll: .Some(true), pointer_accel: .Some(0.5), accel_profile: .Some(.Flat) }, .{ selector: .Type("pointer"), left_handed: .Some(true) }
     ]
     let pad = rules_for(configs, "1:2:pad", [.Touchpad])
     assert pad == .{
-        selector: "1:2:pad", tap: .Some(false), scroll_factor: .Some(0.5), xkb_numlock: .Some(true), mapped_to: .Some(.Layout), natural_scroll: .Some(true), pointer_accel: .Some(0.5)
+        selector: .Id("1:2:pad"), tap: .Some(false), scroll_factor: .Some(0.5), xkb_numlock: .Some(true), mapped_to: .Some(.Layout), natural_scroll: .Some(true), pointer_accel: .Some(0.5)
         accel_profile: .Some(.Flat), repeat_rate: .Some(40), xkb_layout: .Some("us,de")
     }
     assert Keys.of(pad) == .{ layout: .Some("us,de"), repeat: .{ rate: 40, delay: 600 }, locks: 16 }
     let mouse = rules_for(configs, "3:4:mouse", [.Pointer])
     assert mouse.tap == .Some(true) && mouse.pointer_accel == .Some(-0.25) && mouse.left_handed == .Some(true) && mouse.natural_scroll is .None && mouse.mapped_to == .Some(.Output("DP-1"))
-    assert Keys.of(.{ selector: "*", xkb_capslock: .Some(true), xkb_numlock: .Some(false) }).locks == 2 && Keys.of(.{ selector: "*" }) == Keys {}
+    assert Keys.of(.{ selector: .Any, xkb_capslock: .Some(true), xkb_numlock: .Some(false) }).locks == 2 && Keys.of(.{ selector: .Any }) == Keys {}
     assert identifier(1133, 16500, " Logitech G\u{e9}nie ") == "1133:16500:Logitech_G__nie"
 }
 

@@ -21,7 +21,7 @@ fn no_size() -> (i32, i32) { (0, 0) }
     pub identifier: str = "Unknown Unknown Unknown"
     pub make: str = "Unknown"
     pub model: str = "Unknown"
-    pub serial: str = "Unknown"
+    pub serial: Option<str> = .None
     pub physical_mm: (i32, i32) = no_size()
     /// A `wl_output.subpixel` value.
     pub subpixel: u32 = bloodward.wl.WL_OUTPUT_SUBPIXEL_UNKNOWN

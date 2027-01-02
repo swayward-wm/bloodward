@@ -54,6 +54,7 @@ jobs:
             LSAN_OPTIONS="suppressions=$PWD/.github/lsan.supp" BLOOD_NO_VERDICT_CACHE=1 blood test --asan --timeout 180
             mkdir -p build
             blood build bloodward.main --asan -o build/bw-asan
+            ASAN_OPTIONS=detect_leaks=1 python3 tests/msg.py build/bw-asan
             XDG_TOPLEVEL_FIXTURE_SOURCE="$PWD/.oracle/contrib/xdg-toplevel-fixture.c" \
               timeout 90 tests/gate.sh build/bw-asan
           '

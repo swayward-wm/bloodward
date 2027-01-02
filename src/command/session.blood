@@ -4,20 +4,65 @@ namespace bloodward.command
 
 pub const VERSION: str = "0.1.0"
 
-/// A Sway-compatible Wayland compositor.
-@derive(cli.Command)
-@cli.Command(name: "bloodward")
-pub struct Args {
-    /// Specify a config file.
-    @cli.Command(short: "c", value_name: "config") pub config: Option<str>
-    /// Check the validity of the config file, then quit.
-    @cli.Command(short: "C") pub validate: bool
-    /// Show the version number and quit.
-    @cli.Command(short: "v") pub version: bool
-    /// Print the IPC socket path from SWAYSOCK, then quit.
-    pub get_socketpath: bool
-    /// Lay out 1,000 windows without a display, check the tree, then quit.
-    pub self_test_layout_1000: bool
+@derive(Copy) pub enum Action { Run, Validate, Version, SocketPath, LayoutTest, Help }
+pub struct Args { action: Action = .Run, config: Option<str> = .None }
+
+pub const USAGE: str = "Usage: bloodward [-c|--config PATH] [-C|--validate] [-v|--version] [-d|--debug] [-V|--verbose] [--unsupported-gpu] [--get-socketpath] [--self-test-layout-1000] [-h|--help]"
+pub struct ArgError { message: str }
+pub fn Args.parse(words: [str]) -> Args fails { ArgError } {
+    let (args, i) = (Args {}, 0u64)
+    while i < words.len() {
+        let word = words[i]
+        i += 1
+        if word == "--" && i == words.len() { break }
+        if word.starts_with("--config=") { args.config = .Some(word[9..word.len()].clone()); continue }
+        if !word.starts_with("-") || word.len() < 2 { fail ArgError { message: "unexpected argument: $word" } }
+        let long = word.starts_with("--")
+        let at = 1u64
+        while at < word.len() {
+            let option = if long { word } else { match word.byte(at) {
+                'c' => "--config", 'C' => "--validate", 'd' => "--debug", 'V' => "--verbose",
+                'v' => "--version", 'h' => "--help", _ => "",
+            } }
+            at = if long { word.len() } else { at + 1 }
+            match option {
+                "--config" => {
+                    if at < word.len() { args.config = .Some(word[at..word.len()].clone()) }
+                    else {
+                        if i == words.len() { fail ArgError { message: "missing config path" } }
+                        args.config = .Some(words[i].clone())
+                        i += 1
+                    }
+                    break
+                },
+                "--version" => return Args { action: .Version },
+                "--get-socketpath" => args.action = .SocketPath,
+                "--self-test-layout-1000" => args.action = .LayoutTest,
+                "--validate" => args.action = .Validate,
+                "--help" => return Args { action: .Help },
+                // Compatibility flags; Bloodward does not use Sway's logging or GPU checks.
+                "--debug" | "--verbose" | "--unsupported-gpu" | "--my-next-gpu-wont-be-nvidia" => (),
+                _ => fail ArgError { message: "unexpected argument: $word" },
+            }
+        }
+    }
+    args
+}
+
+test "launcher parses clustered options and attached config paths" {
+    for words in [["-Cc", "file"], ["-C", "-cfile"], ["-cc", "-C"], ["--config=file", "--validate"]] {
+        let a = Args.parse(words)?
+        assert a.action is .Validate && a.config == .Some(if words[0] == "-cc" { "c" } else { "file" })
+    }
+    assert Args.parse(["-vC"])?.action is .Version
+    assert (try Args.parse(["-Cc"])).is_err()
+    assert (try Args.parse(["-Cz"])).is_err()
+}
+
+test "launcher accepts Sway logging and GPU compatibility switches" {
+    for name in ["-dV", "--debug", "--verbose", "--unsupported-gpu", "--my-next-gpu-wont-be-nvidia"] {
+        assert Args.parse([name.clone()])?.action is .Run
+    }
 }
 
 @derive(Copy)
@@ -115,7 +160,7 @@ priv fn set_gap(n: i32) -> Option<i32> { if n == GAP_UNSET { .None } else { .Som
 /// ref: sway/tree/workspace.c:workspace_name_from_binding
 priv fn bound_workspace(b: Binding, symbols: [(str, str)]) -> Option<bloodward.tree.WorkspaceRef> {
     let words = raw_words(b.command[0..command_end(b.command, 0)])
-    if !one_of(b.kind, "bindsym bindcode") || words.len() < 2 || words[0] != "workspace" { return .None }
+    if !(b.kind is .Keysym(_) || b.kind is .Keycode(_)) || words.len() < 2 || words[0] != "workspace" { return .None }
     let .Some(name) = expand(join_words(words[1..words.len()]), symbols) else { return .None }
     let target: Vec<str> = []
     for w in raw_words(name) { target.push(unquote(w)) }
@@ -628,16 +673,13 @@ priv fn Session.run_words(mut s: Session, ctx: CommandContext, words: [str], at:
                 "set" => s.settings.set_symbol(args),
                 _ => s.settings.window_rule(route.name, args, s.focused_con_id()),
             }),
-            .Settings => .Some(s.run_setting(route.name, cooked_words(args), at)),
+            .Settings => .Some(s.run_setting(route, cooked_words(args), at)),
             .Bindings => {
                 let r = s.settings.binding_command(route.name, args, mut s.mode)
                 s.sync_modes()
                 s.apply_policy()
-                if r.success && route.name == "mode" {
-                    let prefix = if args[0] == "--pango_markup" { 1u64 } else { 0u64 }
-                    if args.len() == prefix + 1 && mode_index(s.settings, s.mode) is .Some(i) {
-                        bloodward.ipc.capture_event(mut s.tree, .Mode { name: s.mode.clone(), pango_markup: s.settings.modes[i].pango })
-                    }
+                if r.success && switches_mode(route, args) && mode_index(s.settings, s.mode) is .Some(i) {
+                    bloodward.ipc.capture_event(mut s.tree, .Mode { name: s.mode.clone(), pango_markup: s.settings.modes[i].pango })
                 }
                 .Some(r)
             },
@@ -647,11 +689,11 @@ priv fn Session.run_words(mut s: Session, ctx: CommandContext, words: [str], at:
     })
 }
 
-priv fn Session.run_setting(mut s: Session, name: str, args: [str], at: Target) -> CommandResult needs { bloodward.ffi.Pango } {
-    let watch_bar = name == "bar" && s.tree.ipc_events.interested.contains(.BarConfigUpdate)
+priv fn Session.run_setting(mut s: Session, route: CommandRoute, args: [str], at: Target) -> CommandResult needs { bloodward.ffi.Pango } {
+    let watch_bar = route.kind is .Bar && s.tree.ipc_events.interested.contains(.BarConfigUpdate)
     let id: Option<str> = if watch_bar { explicit_bar_id(args) } else { .None }
     let before: Option<Vec<BarConfig>> = if watch_bar && id.is_none() { .Some(s.settings.bars.clone()) } else { .None }
-    let result = s.setting_command(name, args, at)
+    let result = s.setting_command(route.name, args, at)
     s.apply_policy()
     s.tree.ipc_events.update_decoration(s.arranger)
     if id is .Some(selected) && result.success {
@@ -882,8 +924,8 @@ workspace_auto_back_and_forth yes
             assert s.run(bad).contains(r#""parse_error":true"#)
         }
         assert !s.run("default_border pixel; floating_modifier Mod4; tiling_drag_threshold 5").contains("false")
-        assert s.settings.inputs.len() == 2 && s.settings.inputs[0].selector == "type:touchpad"
-        assert s.settings.inputs[0] == .{ selector: "type:touchpad", tap: .Some(true), pointer_accel: .Some(0.25) }
+        assert s.settings.inputs.len() == 2 && s.settings.inputs[0].selector == .Type("touchpad")
+        assert s.settings.inputs[0] == .{ selector: .Type("touchpad"), tap: .Some(true), pointer_accel: .Some(0.25) }
         assert (bloodward.ipc.query(s, bloodward.ipc.GET_SEATS, "") ?? "").contains("developer")
         assert s.settings.bars.len() == 1 && s.settings.bars[0].id == "status"
         assert s.settings.bars[0].settings.contains(("background", "#000055ff"))

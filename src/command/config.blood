@@ -60,8 +60,12 @@ pub fn Transform.is_sideways(t: Transform) -> bool { match t { .Turn90 | .Turn27
 @derive(Eq) pub enum MappedTo { Layout, Output(str) }
 /// What `input` commands say. `.None` leaves the choice to less specific rules, and then to the device.
 /// ref: include/sway/config.h:input_config
+@derive(Eq) pub enum DeviceSelector { Any, Type(str), Id(str) }
+pub fn DeviceSelector.parse(value: str) -> DeviceSelector {
+    if value == "*" { .Any } else if value.starts_with("type:") { .Type(value[5..value.len()].clone()) } else { .Id(value.clone()) }
+}
 @derive(Eq) pub struct InputConfig {
-    pub selector: str
+    pub selector: DeviceSelector
     pub events: Option<SendEvents> = .None
     pub tap: Option<bool> = .None
     pub tap_button_map: Option<FingerButtons> = .None
@@ -280,6 +284,27 @@ priv struct Load {
     errors: u64 = 0
 }
 
+/// Selects a config only for the executable; callers that already know the path do not search.
+pub fn config_path(explicit: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if explicit.is_some() { return explicit.clone() }
+    discover_config(std.sys.Env.var("HOME") ?? "", std.sys.Env.var("XDG_CONFIG_HOME") ?? "")
+}
+priv fn discover_config(home: str, xdg: str) -> Option<str> needs { std.sys.Fs } {
+    let config = if xdg.is_empty() && !home.is_empty() { "$home/.config" } else { xdg.clone() }
+    for (dir, tail) in [(config.clone(), "bloodward"), (home.clone(), ".sway"), (config.clone(), "sway"), (home.clone(), ".i3"), (config.clone(), "i3"), ("/etc", "sway"), ("/etc", "i3")] {
+        if dir.is_empty() { continue }
+        let path = "$dir/$tail/config"
+        if (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind is .File {
+            let opened = try {
+                let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+                std.sys.Fs.close_quiet(move fd)
+            }
+            if opened.is_ok() { return .Some(path) }
+        }
+    }
+    .None
+}
+
 pub fn SessionConfig.load(path: str) -> SessionConfig needs { bloodward.wayland.xkb.Xkb, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let l = Load {}
     l.file(path, 0)?
@@ -366,14 +391,14 @@ priv fn Load.command(mut l: Load, raw: str, path: str, depth: u64, mut bar: Opti
     dispatch_registered(.ConfigRead, name, args[1..args.len()], { route, args =>
         .Some(match route.owner {
             .Settings => l.config.configure_setting(route.name, cooked_words(args), mut bar, true),
-            .Bindings => if switches_mode(route.name, args) { l.defer_command(command) } else { let mode = "default"; l.config.binding_command(route.name, args, mut mode) },
+            .Bindings => if switches_mode(route, args) { l.defer_command(command) } else { let mode = "default"; l.config.binding_command(route.name, args, mut mode) },
             .Session => l.session_command(route.name, args, command, expanded, path, depth),
             .Tree => if route.name == "workspace" && l.config.workspace_setting(args) is .Some(r) { r } else { l.defer_command(command) },
             .Noop => done(),
         })
     })
 }
-priv fn switches_mode(name: str, args: [str]) -> bool { name == "mode" && args.len() == (if args[0] == "--pango_markup" { 2 } else { 1 }) }
+priv fn switches_mode(route: CommandRoute, args: [str]) -> bool { route.kind is .Mode && args.len() == (if args[0] == "--pango_markup" { 2 } else { 1 }) }
 priv fn Load.defer_command(mut l: Load, command: str) -> CommandResult { l.config.deferred.push(command.clone()); done() }
 priv fn Load.session_command(mut l: Load, name: str, args: [str], command: str, expanded: str, path: str, depth: u64) -> CommandResult needs { bloodward.wayland.xkb.Xkb, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     match name {
@@ -636,6 +661,37 @@ test "config bar lines join the open bar, and a block ends it" {
         assert c.bars.map({ b => "${b.id} ${setting_value(b.settings, "position", "")} ${setting_value(b.settings, "mode", "")}" }) == ["bar-0 top hide", "bar-1 top dock", "bar-2 bottom invisible"]
         assert c.options.mouse_warping is .None
     } }
+}
+
+test "config discovery picks the first regular file and falls back in order" {
+    provide { std.sys.Host } { provide { std.sys.MemFs() } {
+        let paths = ["/xdg/bloodward/config", "/home/.sway/config", "/xdg/sway/config", "/home/.i3/config", "/xdg/i3/config", "/etc/sway/config", "/etc/i3/config"]
+        for path in paths { std.sys.Fs.make_dir_all((try std.path.parent(path)).unwrap_or("/"))?; std.sys.Fs.write(path, b"# config")? }
+        assert config_path(.Some("/not-discovered")) == .Some("/not-discovered")
+        for path in paths { assert discover_config("/home", "/xdg") == .Some(path.clone()); std.sys.Fs.remove(path)? }
+        assert discover_config("/home", "/xdg").is_none()
+        std.sys.Fs.make_dir_all("/home/.config/bloodward/config")?
+        std.sys.Fs.make_dir_all("/home/.config/sway")?
+        std.sys.Fs.write("/home/.config/sway/config", b"# config")?
+        assert discover_config("/home", "") == .Some("/home/.config/sway/config")
+    } }
+}
+
+test "config discovery skips an unreadable mode-000 file" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let first = "$root/bloodward/config"
+        let fallback = "$root/sway/config"
+        std.sys.Fs.make_dir_all("$root/bloodward")?
+        std.sys.Fs.make_dir_all("$root/sway")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(first), .CreateNew, 0)?
+        std.sys.Fs.close(move fd)?
+        std.sys.Fs.write(fallback, b"# config")?
+        // A privileged test runner can read mode-000 files, as can Sway.
+        if (try std.sys.Fs.read(first)).is_err() { assert discover_config("", root) == .Some(fallback.clone()) }
+    }
 }
 
 test "config validation finds errors in includes and blocks too" {

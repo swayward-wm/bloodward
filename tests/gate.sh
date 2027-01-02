@@ -48,8 +48,9 @@ wayland-scanner private-code "$xml" "$tmp/xdg-shell.c"
 cc -Wall -Wextra -I"$tmp" tests/probe.c "$tmp/xdg-shell.c" -lwayland-client -o "$tmp/probe"
 cc -Wall -Wextra -I"$tmp" "$fixture" "$tmp/xdg-shell.c" -lwayland-client -o "$tmp/fixture"
 unset WAYLAND_SOCKET WAYLAND_DEBUG LSAN_OPTIONS
-export XDG_RUNTIME_DIR="$tmp" WAYLAND_DISPLAY=wayland-1 WLR_HEADLESS_OUTPUTS=3 BW_LOG="$tmp/server"
-BLOODWARD_TRACE=1 ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 "$bw" >"$BW_LOG" 2>&1 & server=$!
+export XDG_RUNTIME_DIR="$tmp" WAYLAND_DISPLAY=wayland-1 WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=3 BW_LOG="$tmp/server"
+: > "$tmp/config"
+BLOODWARD_TRACE=1 ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 "$bw" -c "$tmp/config" >"$BW_LOG" 2>&1 & server=$!
 await test -S "$tmp/wayland-1"
 # Run shut-rd first so it cannot mistake a previous client's EV_CLIENT_GONE for its own.
 for mode in shut-rd order malformed bad-request fullscreen; do

@@ -160,7 +160,7 @@ test "output power cannot be switched on for an output that is off" {
 }
 
 test "output heads name the monitor and its modes" {
-    let o: bloodward.wayland.output.Output = .{ number: 3, name: "DP-1", description: "d", width: 800, height: 600, refresh_mhz: 60_000, scale: 2, serial: "S1", physical_mm: (300, 200), modes: [.{ width: 1024, height: 768, refresh_mhz: 60_000, preferred: true }] }
+    let o: bloodward.wayland.output.Output = .{ number: 3, name: "DP-1", description: "d", width: 800, height: 600, refresh_mhz: 60_000, scale: 2, serial: .Some("S1"), physical_mm: (300, 200), modes: [.{ width: 1024, height: 768, refresh_mhz: 60_000, preferred: true }] }
     let h = head(o, .Some(.{ x: 5, y: 6, width: 533, height: 400 }), 1.5)
     assert h.modes.len() == 2 && h.modes[0].preference == .Preferred && h.modes[1].timing.width == 800 && h.serial_number == .Some("S1")
     assert h.active is .Some(a) && a.position == (5, 6) && a.scale == 384

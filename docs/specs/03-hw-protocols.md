@@ -162,7 +162,7 @@ EGL buffer age; KMS damage clips are not yet submitted.
   // ref: sway/sway/sway_text_node.c:render_backing_buffer
   // ref: sway/sway/sway_text_node.c:text_calc_size
 
-### 1.6 Suckless Simplifications vs. `wlroots` (and Vulkan/HDR Note)
+### 1.6 Simplifications vs. `wlroots` (and Vulkan/HDR Note)
 
 | Subsystem | `wlroots` (~90k LOC) | `bloodward` (~5.5k LOC hw+render) | Rationale |
 |---|---|---|---|

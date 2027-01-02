@@ -338,7 +338,7 @@ priv fn aspect_name(a: bloodward.wayland.output.Aspect) -> str { match a { .Unst
 /// ref: sway/ipc-json.c:ipc_json_describe_wlr_output, ipc_json_output_mode_description
 priv fn put_wlr_output(mut w: std.json.Writer, o: bloodward.wayland.output.Output, on: bool) {
     w.field_bool("primary", false)
-    for (name, value) in [("make", o.make.clone()), ("model", o.model.clone()), ("serial", o.serial.clone())] { w.field_str(name, value) }
+    for (name, value) in [("make", o.make.clone()), ("model", o.model.clone()), ("serial", o.serial.clone() ?? "Unknown")] { w.field_str(name, value) }
     w.field_array("modes") { mut w => for m in o.modes { w.object() { mut w => w.field_i64("width", m.width.to_i64()); w.field_i64("height", m.height.to_i64()); w.field_i64("refresh", m.refresh_mhz.to_i64()); if on { w.field_str("picture_aspect_ratio", aspect_name(m.aspect)) } } } }
     w.field_object("features") { mut w =>
         w.field_bool("adaptive_sync", false)
@@ -691,7 +691,7 @@ test "ipc output power off preserves active output and physical mode" {
 test "ipc outputs show what the monitor says of itself" {
     let s = bloodward.command.Session { tree: bloodward.tree.Tree.new(), config_path: "", config_text: "", output_factory: .Drm }
     let panel: bloodward.wayland.output.Output = .{
-        number: 1, name: "DP-1", description: "", identifier: "Acme Wide 7", make: "Acme", model: "Wide", serial: "7", subpixel: 4, width: 2560, height: 1440, refresh_mhz: 143_912, scale: 1
+        number: 1, name: "DP-1", description: "", identifier: "Acme Wide 7", make: "Acme", model: "Wide", serial: .Some("7"), subpixel: 4, width: 2560, height: 1440, refresh_mhz: 143_912, scale: 1
         modes: [.{ width: 2560, height: 1440, refresh_mhz: 143_912, preferred: true }, .{ width: 1920, height: 1080, refresh_mhz: 60_000, aspect: .Ratio16x9 }]
     }
     s.attach_output(move panel)?

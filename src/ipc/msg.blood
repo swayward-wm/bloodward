@@ -1,0 +1,185 @@
+// The blocking i3/Sway IPC client, in the same executable as the compositor.
+namespace bloodward.ipc
+
+priv const FLAGS: str = "[-t|--type TYPE] [-s|--socket PATH] [-r|--raw] [-p|--pretty] [-q|--quiet] [-m|--monitor] [-v|--version] [-h|--help] [--] [message ...]"
+@derive(Copy) priv enum Action { Request, Help, Version }
+priv struct MsgArgs {
+    action: Action = .Request
+    kind: str = "command"
+    socket: Option<str> = .None
+    pretty: bool = false
+    quiet: bool = false
+    monitor: bool = false
+    words: Vec<str> = []
+}
+
+priv fn parse(mut a: MsgArgs, words: [str]) -> Option<str> {
+    let (i, positional) = (0u64, false)
+    while i < words.len() {
+        let word = words[i]
+        i += 1
+        if positional || !word.starts_with("-") || word == "-" { a.words.push(word.clone()); continue }
+        if word == "--" { positional = true; continue }
+        if word.starts_with("--type=") { a.kind = word[7..word.len()].clone(); continue }
+        if word.starts_with("--socket=") { a.socket = .Some(word[9..word.len()].clone()); continue }
+        let long = word.starts_with("--")
+        let at = 1u64
+        while at < word.len() {
+            let option = if long { word } else { match word.byte(at) {
+                'h' => "--help", 'v' => "--version", 'p' => "--pretty", 'r' => "--raw",
+                'q' => "--quiet", 'm' => "--monitor", 's' => "--socket", 't' => "--type", _ => "",
+            } }
+            at = if long { word.len() } else { at + 1 }
+            match option {
+                "--help" => { a.action = .Help; return .None },
+                "--version" => { a.action = .Version; return .None },
+                "--pretty" => a.pretty = true,
+                "--raw" => a.pretty = false,
+                "--quiet" => a.quiet = true,
+                "--monitor" => a.monitor = true,
+                "--socket" | "--type" => {
+                    // An option that takes a value owns the rest of its cluster.
+                    let value = if at < word.len() { word[at..word.len()].clone() } else {
+                        if i == words.len() { return .Some("missing argument to $word") }
+                        i += 1
+                        words[i - 1].clone()
+                    }
+                    if option == "--socket" { a.socket = .Some(value) } else { a.kind = value }
+                    break
+                },
+                _ => return .Some("unknown option $word"),
+            }
+        }
+    }
+    .None
+}
+
+priv fn message_type(name: str) -> Option<u32> {
+    .Some(match std.text.ascii_lower_str(name) {
+        "command" => bloodward.ipc.RUN_COMMAND, "subscribe" => bloodward.ipc.SUBSCRIBE, "send_tick" => bloodward.ipc.SEND_TICK,
+        "get_workspaces" => bloodward.ipc.GET_WORKSPACES, "get_outputs" => bloodward.ipc.GET_OUTPUTS,
+        "get_tree" => bloodward.ipc.GET_TREE, "get_marks" => bloodward.ipc.GET_MARKS,
+        "get_bar_config" => bloodward.ipc.GET_BAR_CONFIG, "get_version" => bloodward.ipc.GET_VERSION,
+        "get_binding_modes" => bloodward.ipc.GET_BINDING_MODES, "get_binding_state" => bloodward.ipc.GET_BINDING_STATE,
+        "get_config" => bloodward.ipc.GET_CONFIG, "get_inputs" => bloodward.ipc.GET_INPUTS, "get_seats" => bloodward.ipc.GET_SEATS,
+        "sync" => bloodward.ipc.SYNC, _ => return .None,
+    })
+}
+
+priv fn invalid_reply() -> std.sys.IoError { .{ kind: .Invalid, path: "invalid IPC reply" } }
+
+priv fn read_frame(fd: std.os.Fd, mut d: bloodward.ipc.Decoder, mut p: std.sys.Poller, timeout: Option<u64>) -> Option<(u32, Vec<u8>)> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let events = Vec.new<std.sys.PollEvent>()
+    while true {
+        match d.next() {
+            .Frame { kind, body } => return .Some((kind, move body)),
+            .Close => fail invalid_reply(),
+            .More => (),
+        }
+        if std.sys.Poll.wait(mut p, mut events, timeout)? == 0 {
+            if p.was_interrupted() { continue }
+            fail std.sys.IoError { kind: .Invalid, path: "timed out waiting for IPC reply" }
+        }
+        if std.sys.Net.recv_upto(fd, mut d.buf, 65536)? == 0 {
+            if !d.buf.is_empty() || d.discard != 0 { fail invalid_reply() }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn object_success(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if c.kind()? is .Object { c.bool_or("success", true)? } else { true }
+}
+priv fn response_ok(text: str) -> bool fails { std.json.Bad, std.sys.IoError } {
+    let docs = std.json.Cursor.new(std.bytes.of_str(text))
+    let .Some(reply) = docs.next_doc()? else { fail invalid_reply() }
+    if docs.next_doc()?.is_some() || reply.kind()? is .Null { fail invalid_reply() }
+    if !(reply.kind()? is .Array) { return object_success(reply)? }
+    let array = std.json.Cursor.new(reply.raw()?)
+    while array.next_elem()? is .Some(item) { if !object_success(item)? { return false } }
+    true
+}
+
+priv fn print_reply(text: str, pretty: bool) needs { std.sys.Stdio } fails { std.json.Bad, std.sys.IoError } {
+    let output = if pretty { std.json.format_pretty(text)? } else { text.clone() }
+    std.sys.Stdio.write_out("$output\n")?
+}
+
+priv fn request(a: MsgArgs, kind: u32, socket: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let body = std.text.join(a.words, " ")
+    if body.len() > bloodward.ipc.MAX_BODY { fail std.sys.IoError { kind: .Invalid, path: "IPC request too large" } }
+    let fd = std.sys.Unix.connect(socket)?
+    defer std.sys.Net.close(move fd)?
+    let p = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut p)?
+    std.sys.Poll.register_fd(mut p, fd.borrow(), .{ raw: 1 }, std.sys.Interest.of(.Readable))?
+    let tx = std.bytes.Bytes.new()
+    bloodward.ipc.encode(mut tx, kind, std.bytes.of_str(body))
+    std.sys.Net.send(fd, tx.view_of())?
+    let d = bloodward.ipc.Decoder.new()
+    let .Some((actual, reply)) = read_frame(fd, mut d, mut p, .Some(3_000_000_000))? else { fail invalid_reply() }
+    if actual != kind { fail invalid_reply() }
+    let text = std.text.from_utf8_slice(reply.view_of())?
+    let ok = response_ok(text)?
+    if kind != bloodward.ipc.SUBSCRIBE || !ok {
+        if !a.quiet { print_reply(text, a.pretty)? }
+        return if ok { 0 } else { 2 }
+    }
+    // Don't print the subscribe ACK. Without -m, report just the first event.
+    while read_frame(fd, mut d, mut p, .None)? is .Some((event, bytes)) {
+        if (event & 0x80000000) == 0 { fail invalid_reply() }
+        let value = std.text.from_utf8_slice(bytes.view_of())?
+        let _ = response_ok(value)?
+        if !a.quiet { print_reply(value, a.pretty)? }
+        if !a.monitor { break }
+    }
+    0
+}
+
+priv fn report(name: str, quiet: bool, why: str) -> u8 needs { std.sys.Stdio } {
+    if !quiet { std.sys.Stdio.eprintln("$name: $why") }
+    1
+}
+
+pub fn msg_main(name: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    let a = MsgArgs {}
+    if parse(mut a, args) is .Some(why) { return report(name, a.quiet, "$why\nUsage: $name $FLAGS") }
+    if a.action is .Help { return if (try std.sys.Stdio.write_out("Usage: $name $FLAGS\n")).is_ok() { 0 } else { 1 } }
+    if a.action is .Version { return if (try std.sys.Stdio.write_out("$name version ${bloodward.command.VERSION}\n")).is_ok() { 0 } else { 1 } }
+    let .Some(kind) = message_type(a.kind) else { return report(name, a.quiet, "unknown message type ${a.kind}") }
+    if a.monitor && kind != bloodward.ipc.SUBSCRIBE { return report(name, a.quiet, "--monitor requires --type subscribe") }
+    let socket = a.socket.clone() ?? (std.sys.Env.var("SWAYSOCK").filter({ s => !s.is_empty() }) ?? (std.sys.Env.var("I3SOCK") ?? ""))
+    if socket.is_empty() {
+        return report(name, a.quiet, "no socket: set SWAYSOCK or I3SOCK, or use --socket")
+    }
+    try { request(a, kind, socket)? } catch {
+        std.sys.IoError { kind, path } => report(name, a.quiet, "${kind.message()}: $path"),
+        _ => report(name, a.quiet, "invalid JSON reply"),
+    }
+}
+
+test "msg raw overrides pretty and double dash keeps payload flags" {
+    let a = MsgArgs {}
+    assert parse(mut a, ["--type=Get_Outputs", "--socket", "/tmp/test.sock", "-p", "-r", "--", "-q"]).is_none()
+    assert message_type(a.kind) == .Some(3) && a.socket == .Some("/tmp/test.sock") && !a.pretty && !a.quiet && a.words == ["-q"]
+    assert parse(mut a, ["--type"]).is_some()
+}
+
+test "msg parses clustered flags and consumes attached arguments as values" {
+    let a = MsgArgs {}
+    assert parse(mut a, ["-rp", "-qr", "-mt", "subscribe", "-s/tmp/test.sock", r#"["tick"]"#]).is_none()
+    assert a.kind == "subscribe" && a.socket == .Some("/tmp/test.sock") && a.monitor && a.quiet && !a.pretty && a.words == [r#"["tick"]"#]
+    assert parse(mut a, ["-rtget_version", "--socket=/other"]).is_none()
+    assert a.kind == "get_version" && a.socket == .Some("/other")
+    assert parse(mut a, ["-rt"]).is_some()
+    assert parse(mut a, ["-rz"]).is_some()
+}
+
+test "msg detects failed commands anywhere in the reply and rejects trailing JSON" {
+    assert response_ok(r#"[{"success":true},{"name":"main"}]"#)?
+    assert !response_ok(r#"[{"success":true},{"success":false}]"#)?
+    assert !response_ok(r#"{"success":false}"#)?
+    let trailing: Option<bool> = try response_ok("{} []")
+    assert trailing.is_none()
+}

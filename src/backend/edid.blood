@@ -21,19 +21,19 @@ pub fn Subpixel.wire(s: Subpixel) -> u32 {
 pub struct DisplayInfo {
     pub make: str = "Unknown"
     pub model: str = "Unknown"
-    pub serial: str = "Unknown"
+    pub serial: Option<str> = .None
     pub phys_width_mm: u32 = 0
     pub phys_height_mm: u32 = 0
     pub subpixel: Subpixel = .Unknown
 }
 
-pub fn DisplayInfo.identifier(d: DisplayInfo) -> str { "${d.make} ${d.model} ${d.serial}" }
+pub fn DisplayInfo.identifier(d: DisplayInfo) -> str { "${d.make} ${d.model} ${d.serial ?? "Unknown"}" }
 
-priv fn owned_text(raw: Option<std.ffi.CStr>, fallback: str) -> str needs { bloodward.ffi.DisplayInfo } {
-    let .Some(text) = raw else { return fallback.clone() }
+priv fn owned_text(raw: Option<std.ffi.CStr>) -> Option<str> needs { bloodward.ffi.DisplayInfo } {
+    let .Some(text) = raw else { return .None }
     defer bloodward.ffi.DisplayInfo.free_string(text)
-    let .Some(value) = (try text.to_str()).ok() else { return fallback.clone() }
-    if value.is_empty() { fallback.clone() } else { value.clone() }
+    let .Some(value) = (try text.to_str()).ok() else { return .None }
+    if value.is_empty() { .None } else { .Some(value.clone()) }
 }
 
 priv fn pnp_id(a: u8, b: u8) -> str {
@@ -51,9 +51,9 @@ pub fn parse_edid(bytes: [u8], width_mm: u32, height_mm: u32, subpixel: Subpixel
     if bytes.len() < 128 { return out }
     let .Some(info) = bloodward.ffi.DisplayInfo.parse_edid(bytes) else { return out }
     defer bloodward.ffi.DisplayInfo.destroy(info)
-    out.make = owned_text(bloodward.ffi.DisplayInfo.make(info), pnp_id(bytes[8], bytes[9]))
-    out.model = owned_text(bloodward.ffi.DisplayInfo.model(info), "Unknown")
-    out.serial = owned_text(bloodward.ffi.DisplayInfo.serial(info), "Unknown")
+    out.make = owned_text(bloodward.ffi.DisplayInfo.make(info)) ?? pnp_id(bytes[8], bytes[9])
+    out.model = owned_text(bloodward.ffi.DisplayInfo.model(info)) ?? "Unknown"
+    out.serial = owned_text(bloodward.ffi.DisplayInfo.serial(info))
     if bytes[21] != 0 && bytes[22] != 0 {
         if width_mm == 0 { out.phys_width_mm = bytes[21].to_u32() * 10 }
         if height_mm == 0 { out.phys_height_mm = bytes[22].to_u32() * 10 }
@@ -81,7 +81,7 @@ test "edid parses base block descriptors and dimensions" {
     let bytes = panel_edid()
     provide { bloodward.ffi.DisplayInfo } {
         let info = parse_edid(bytes, 0, 0, .HorizontalRgb)
-        assert info.make != "Unknown" && info.model == "Blood Panel" && info.serial == "BW-001"
+        assert info.make != "Unknown" && info.model == "Blood Panel" && info.serial == .Some("BW-001")
         assert info.phys_width_mm == 520 && info.phys_height_mm == 290 && info.subpixel == .HorizontalRgb
         bytes[10] = 2
         assert parse_edid(bytes, 700, 300, .VerticalBgr).model == "Unknown"

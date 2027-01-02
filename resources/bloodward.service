@@ -1,0 +1,10 @@
+[Unit]
+Description=Bloodward Wayland compositor
+PartOf=graphical-session.target
+Wants=graphical-session-pre.target
+After=graphical-session-pre.target
+
+[Service]
+Type=exec
+Slice=session.slice
+ExecStart=bloodward-session

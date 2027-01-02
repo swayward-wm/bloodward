@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Bloodward
+Comment=Compact, formally verified, drop-in Sway 1.12 replacement written in Blood
+Exec=bloodward-session
+Type=Application
+DesktopNames=bloodward
