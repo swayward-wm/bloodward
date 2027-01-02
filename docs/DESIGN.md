@@ -20,28 +20,32 @@ for evolving Sway, both measured by the same `sway-ipc-oracle`:
 
 ### Measured comparison
 
-Single x86_64 Linux host, one headless output, empty config, no clients, after
-a 3-second settle. Resident memory is `/proc/PID/status` (`VmRSS`) and `smaps_rollup`
-(`Private_Dirty`). CPU is the delta in user + system ticks over ten idle seconds;
-wakeups are measured as poll-family calls started under `strace` in that window,
-not all scheduler or hardware wakeups. Binary sizes are for the compositor ELF
-only after `strip`, excluding wrappers, helpers, and shared libraries.
+Single x86_64 Linux host, one headless output, empty config, after a 3-second
+settle. Resident memory is `/proc/PID/status` (`VmRSS`) and `smaps_rollup`
+(`Private_Dirty`). Idle CPU/wakeups are measured over ten idle seconds via
+`/proc/PID/stat` ticks and `strace` poll-family syscalls. Binary sizes are for
+the compositor ELF only after `strip`, excluding wrappers, helpers, and shared
+libraries. The two CPU benchmarks run against **20 live tiled Wayland windows**
+(`xdg-toplevel-fixture`): `1,000 × GET_TREE` (pure tree traversal + JSON IPC
+serialization) and a `1,000`-command layout/tree/criteria storm (`splitv`,
+`splith`, `layout toggle tabbed split`, `focus next`, `resize grow/shrink`,
+`mark`, `[con_mark] focus`, `floating toggle` × 100).
 
-| Compositor / source | Physical source LOC | Stripped ELF (bytes) | Idle RSS / Private_Dirty (KiB) | CPU ticks / poll starts (10 s) |
-|---|---:|---:|---:|---:|
-| Bloodward 0.1.0, `--opt 3 --lto thin` | 33,633 | 2,727,232 | 20,808 / 3,236 | 0 / 0 |
-| Sway 1.12, NixOS `sway-unwrapped` (pixman) | 53,500 | 637,712 | 25,236 / 7,156 | 0 / 0 |
-| [SwayFX `0.6.2-2-g15f4b26d`](https://github.com/WillPower3309/swayfx/tree/15f4b26d) | 55,755 | Not measured | Not measured | Not measured |
-| Swayward 26.12.1, Nix release (`61546692`) | 216,931 | 31,319,328 | 40,416 / 6,168 | 0 / 11 |
+| Compositor / source | Source LOC | Stripped ELF | Idle RSS / Dirty | 20-win RSS / Dirty | Idle ticks / polls (10 s) | `1,000 × GET_TREE` (wall / CPU) | `1,000` Layout Storm (wall / CPU) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Bloodward 0.1.0 (`--opt 3 --lto thin`) | 33,633 | 2.6 MiB (2,754,736 B) | 20.2 / 3.1 MiB (20,732 / 3,184 KiB) | 21.1 / 3.8 MiB (21,620 / 3,880 KiB) | 0 / 0 | 53.2 ms / 40 ms (18,799 q/s) | 46.1 ms / 50 ms |
+| Sway 1.12 (`sway-unwrapped`, pixman) | 53,500 | 0.6 MiB (637,712 B) | 24.5 / 6.9 MiB (25,100 / 7,100 KiB) | 27.3 / 9.0 MiB (27,976 / 9,256 KiB) | 0 / 0 | 591.5 ms / 560 ms (1,691 q/s) | 3,720.3 ms / 3,640 ms |
+| [SwayFX 0.6.1](https://github.com/WillPower3309/swayfx) (`swayfx-unwrapped`, pixman) | 55,755 | 0.6 MiB (666,464 B) | 98.9 / 22.7 MiB (101,280 / 23,208 KiB) | 102.6 / 25.7 MiB (105,052 / 26,336 KiB) | 0 / 0 | 318.8 ms / 300 ms (3,137 q/s) | 2,103.0 ms / 2,080 ms |
+| Swayward 26.12 (`6f85012`, Nix release) | 216,931 | 29.9 MiB (31,335,712 B) | 42.4 / 6.4 MiB (43,464 / 6,568 KiB) | 45.0 / 8.5 MiB (46,060 / 8,672 KiB) | 1 / 0 | 581.1 ms / 580 ms (1,721 q/s) | 3,244.9 ms / 3,230 ms |
 
 The Bloodward count follows `scripts/verify-gates.sh` (`.blood`, `.c`, `.h`,
 `.sh`, excluding generated `src/wl/gen.blood`). Other counts are physical lines
-in tracked `.c`, `.h`, `.rs`, and `.sh` files at the named source revision. They
-include matching helper and test sources but exclude separately built
-wlroots/scenefx/Smithay. SwayFX had a source checkout but no executable on
-`PATH`, in the local Nix store, or in that checkout. Bloodward's `--opt s` build
-was 2,048,840 bytes stripped. A second Swayward release sample measured
-43,756 / 6,164 KiB, 1 CPU tick, and the same 11 poll starts.
+in tracked `.c`, `.h`, `.rs`, and `.sh` files and exclude separately built
+wlroots/scenefx/Smithay. Bloodward's `--opt s` build strips to **2.0 MiB**
+(2,048,840 B). In headless mode, Sway and SwayFX with `WLR_RENDERER=pixman`
+software-repaint pixman buffers during the layout storm whereas Bloodward skips
+headless GPU rendering; `1,000 × GET_TREE` performs zero repaints on all four
+compositors and isolates pure tree traversal and JSON IPC serialization.
 
 ### Formal verification
 

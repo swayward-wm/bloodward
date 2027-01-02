@@ -2,96 +2,51 @@
 
 **Compact, formally verified, drop-in Sway 1.12 replacement written in Blood**
 
-Bloodward reads native Sway config and speaks `SWAYSOCK` IPC. It uses no
-wlroots, Smithay, or C compositor library; standard Linux libraries sit behind
-an at-most-400-line C shim. The implementation is in [Blood](https://blood-lang.org/),
-with a hard ceiling of fewer than 35,000 hand-written lines.
+> **Status: Early Beta.** Bloodward runs daily-driver bare-metal Wayland + Xwayland sessions (DRM/KMS, GLES2, libinput, fractional scaling, Waybar, kanshi, swaylock, Chrome, Ghostty) and passes 99.9% of the Sway IPC oracle and i3's 242-file X11 suite — but it is young and still gaining real-world hardware mileage.
 
-## Install and use
+<!-- TODO: capture live browser + Ghostty/fastfetch screenshot to docs/screenshot.png -->
+
+## What & Why
+
+Sway is great, but modern compositors have quietly drifted toward 60k–250k+ lines of C or Rust split across giant compositor frameworks (`wlroots`, `scenefx`, `Smithay`).
+
+**Bloodward** is an auditable, from-scratch Sway 1.12 replacement written in [Blood](https://blood-lang.org/) with a **hard ceiling of 35,000 hand-written lines** and **zero compositor framework dependencies** — no `wlroots`, no `Smithay`, no third-party packages; standard Linux libraries (`libdrm`, `libgbm`, `EGL`/`GLES2`, `libinput`, `libseat`, `libxcb`, `Pango`/`Cairo`) sit behind an at-most-400-line C shim (`398` lines today).
+
+- **True drop-in:** reads your existing `~/.config/sway/config` unmodified, speaks `SWAYSOCK` IPC, ships multicall `bloodwardmsg` (and a `bloodward-as-sway` Nix package providing `sway` + `swaymsg`), and includes native rootless Xwayland with bidirectional `CLIPBOARD`/`PRIMARY` (`INCR`).
+- **Proven compatibility:** **1,666 passing assertions** on i3's real 242-file X11 suite (vs **1,641** for pinned Sway 1.12) and **99.9%** agreement across `sway-ipc-oracle`'s 11,000+ cases (`i3-derived` 4,160/0, `events` 45/0, `command-fuzz` 449/0, `state` 4,981/6).
+- **Tiny footprint & zero idle wakeups:** **2.0 MiB** stripped (`--opt s`) / **2.6 MiB** (`--opt 3`), **3.1 MiB** headless idle `Private_Dirty`, and **0** idle wakeups or CPU ticks over 10 seconds.
+
+## Measured Comparison
+
+Single x86_64 Linux host, headless 1-output session, empty config. CPU benchmarks run against **20 live tiled Wayland windows** (`xdg-toplevel-fixture`). Rounded for readability; exact byte/KiB measurements and methodology live in [docs/DESIGN.md](docs/DESIGN.md#measured-comparison).
+
+| Compositor | Source LOC | Stripped ELF | Idle RSS / Dirty | 20-win RSS / Dirty | Idle wakeups (10 s) | `1,000 × GET_TREE` (20 win) | `1,000` Layout Storm (20 win) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Bloodward 0.1.0** | **33.6k** | **2.6 MiB** *(2.0 `-Os`)* | **20 / 3.1 MiB** | **21 / 3.8 MiB** | **0** | **53 ms** *(18.8k q/s)* | **46 ms** |
+| **Sway 1.12** | 53.5k *(+wlroots)* | 0.6 MiB *(+wlroots)* | 25 / 6.9 MiB | 27 / 9.0 MiB | 0 | 592 ms *(1.7k q/s)* | 3,720 ms |
+| **SwayFX 0.6.1** | 55.8k *(+scenefx)* | 0.6 MiB *(+scenefx)* | 99 / 22.7 MiB | 103 / 25.7 MiB | 0 | 319 ms *(3.1k q/s)* | 2,103 ms |
+| **Swayward 26.12** | 216.9k | 29.9 MiB | 42 / 6.4 MiB | 45 / 8.5 MiB | 0 *(1 tick)* | 581 ms *(1.7k q/s)* | 3,245 ms |
+
+*Note: Sway and SwayFX link dynamically against separately built `wlroots`/`scenefx` and software-render pixman frames during headless layout storms; `1,000 × GET_TREE` measures pure tree traversal and JSON IPC serialization with zero repaints (where Bloodward is **6×–11× faster**).*
+
+## Blood, Types & What "Formally Verified" Means
+
+Bloodward leans heavily on Blood's type system, linear resource tracking, effect capabilities, and built-in model checker (`pkg/verify`):
+
+- **Illegal states are unrepresentable:** protocol lifecycles, seat operations, lock phases, and Xwayland pairing are modeled as algebraic enums instead of boolean flags, and CLI/config/IPC inputs are parsed into typed structures at the boundary.
+- **Exhaustive state-machine proofs bound to production code:** 10 critical concurrency and lifecycle state machines are modeled in `tests/verify/` and exhaustively checked via `Spec.conform` directly against the real production reducers — including the 109-line [session-lock proof](tests/verify/session_lock_tests.blood), which explores **2,155 reachable states**, checks 4 race witnesses (such as `unlock A → in-flight normal KMS flip → relock B`), and catches 6 classic lockscreen CVE mutants against production `LockGate` and `drm.invalidate_cover`. (Those same models also uncovered 4 real lockscreen/capture bugs when audited against `swayward`.)
+- **Being honest about the boundary:** *"Formally verified"* does **not** mean the entire compositor is mathematically proved bug-free. What *is* formally verified are the **10 bounded state-machine models** (tree reparenting, focus, outputs, scratchpad, XDG shell FSM, XDG + X11 transaction barriers, config reload, session lock + DRM flip coverage, Xwayland serial/ID pairing) and their conformance to the production Blood reducers. The C FFI shim, Linux kernel DRM/KMS drivers, Mesa/GLES2, libinput, Xwayland, and arbitrary client behavior sit *outside* the formal proof and are covered by ASan/LSan, live Xwayland/Wayland wire tests, and the Sway/i3 oracles.
+
+See the [full ten-spec table](docs/DESIGN.md#formal-verification) and [compatibility scorecard](docs/DESIGN.md#compatibility-scorecard).
+
+## Quick Start
 
 ```sh
+# Install bloodward + bloodwardmsg:
 nix profile install github:swayward-wm/bloodward
-# Or install the same compositor with `sway` and `swaymsg` compatibility names:
+
+# Or as a full drop-in providing `sway` and `swaymsg`:
 nix profile install github:swayward-wm/bloodward#bloodward-as-sway
 ```
 
-Install one package or the other, not both. On NixOS, add the chosen package to
-`services.displayManager.sessionPackages` to expose its login entries. The flake's
-`overlays.default` provides `bloodward` and `bloodward-as-sway`.
-
-Without Nix profile installation, build with `nix develop -c blood build
-bloodward.main --release -o build/bloodward` and run `contrib/install-session.sh`
-(or pass an existing binary). It installs the launcher, client alias, optional
-systemd user units, and portal preferences under your home directory. Run the
-printed `sudo install` command to register the greeter entry. `--uninstall`
-removes the user files and prints how to remove the greeter entry; neither mode
-changes your compositor config. Install Xwayland and the GTK/wlr portal backends
-separately if you use them. If your portals run as systemd user services, import
-this session's environment from your Sway config, e.g.
-`exec dbus-update-activation-environment --systemd WAYLAND_DISPLAY SWAYSOCK XDG_CURRENT_DESKTOP`.
-
-For a system-style install, pass `--prefix /usr/local` to install the greeter
-entry along with the binary, units, and portals. Set `DESTDIR` to stage those
-files elsewhere without changing their runtime paths. Pass the same prefix
-and staging directory to `--uninstall`.
-
-### Config discovery
-
-An explicit `bloodward -c PATH` bypasses discovery completely. Otherwise Bloodward
-uses the first readable regular file in this order:
-
-1. `$XDG_CONFIG_HOME/bloodward/config`
-2. `$HOME/.sway/config`
-3. `$XDG_CONFIG_HOME/sway/config`
-4. `$HOME/.i3/config`
-5. `$XDG_CONFIG_HOME/i3/config`
-6. `/etc/sway/config`
-7. `/etc/i3/config`
-
-If `XDG_CONFIG_HOME` is unset or empty, it defaults to `$HOME/.config`.
-With no file, Bloodward starts with built-in settings. `bloodward -C` validates
-using the same lookup and requires a file.
-
-### IPC client
-
-```sh
-bloodwardmsg -t get_version
-bloodwardmsg -r -t get_workspaces
-bloodwardmsg -s /path/to/socket -p -t get_outputs
-bloodwardmsg -m -t subscribe '["workspace"]'
-```
-
-`bloodwardmsg` (and the optional `swaymsg` alias) is the same executable,
-dispatched by its invocation name. `-s` overrides `SWAYSOCK`, then `I3SOCK`.
-`-r` emits the wire JSON, `-p` indents JSON, and `-q` suppresses output without
-changing status: **0** for success, **1** for usage, socket or invalid-reply
-errors, and **2** for a valid reply reporting failure. Subscriptions print one
-event, or keep listening with `-m`.
-
-## Verification and compatibility
-
-The 109-line [session-lock proof](tests/verify/session_lock_tests.blood) explores
-**2,155 reachable states** and checks four race witnesses, including unlock →
-in-flight normal KMS flip → relock B. `Spec.conform` runs against production
-`LockGate` and `drm.invalidate_cover`, catching six lockscreen CVE-style mutants.
-This verifies the bounded model and production reducer, not arbitrary hardware or
-Wayland clients. See the [full ten-spec table](docs/DESIGN.md#formal-verification).
-
-The real **242-file i3 X11 suite** recorded **1,666 passing assertions** for
-Bloodward vs **1,641** for Sway 1.12. That is not perfect compatibility: one
-stable assertion that passes in Sway is intentionally not supported. See the
-[full IPC oracle and i3 scorecard](docs/DESIGN.md#compatibility-scorecard) and the
-[measured size and idle comparison](docs/DESIGN.md#measured-comparison), which
-uses the Swayward 26.12.1 release build (29.9 MiB stripped).
-
-## Development
-
-```sh
-nix develop
-blood check && blood lint
-BLOOD_NO_VERDICT_CACHE=1 blood test
-WLR_BACKENDS=headless scripts/verify-gates.sh
-```
-
-See [Design](docs/DESIGN.md) for the architecture and [Plan](docs/PLAN.md) for
-protocol scope, known differences and verification commands.
+For NixOS session setup, manual/prefix installation, config discovery order, `bloodwardmsg` usage, and development commands, see **[docs/INSTALL.md](docs/INSTALL.md)**.
