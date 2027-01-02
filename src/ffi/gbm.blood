@@ -1,0 +1,28 @@
+namespace bloodward.ffi
+
+@repr(transparent) @derive(Copy) pub struct GbmDevice { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct GbmSurface { priv raw: u64 }
+@repr(transparent) @derive(Copy, Eq, Hash) pub struct GbmBo { priv raw: u64 }
+
+pub const GBM_BO_USE_SCANOUT: u32 = 1 << 0
+pub const GBM_BO_USE_RENDERING: u32 = 1 << 2
+
+pub extern service Gbm {
+    /// The caller retains the DRM fd until after device destruction.
+    fn create(fd: i32) -> Option<GbmDevice> = "gbm_create_device"
+    fn destroy(device: GbmDevice) = "gbm_device_destroy"
+    fn surface(device: GbmDevice, width: u32, height: u32, format: u32, flags: u32) -> Option<GbmSurface> = "gbm_surface_create"
+    fn surface_modifiers(device: GbmDevice, width: u32, height: u32, format: u32, @ptr modifiers: [u64], count: u32, flags: u32) -> Option<GbmSurface> = "gbm_surface_create_with_modifiers2"
+    fn destroy_surface(surface: GbmSurface) = "gbm_surface_destroy"
+    /// Release each locked BO back to this surface; GBM owns the BO.
+    fn lock_front(surface: GbmSurface) -> Option<GbmBo> = "gbm_surface_lock_front_buffer"
+    fn release(surface: GbmSurface, bo: GbmBo) = "gbm_surface_release_buffer"
+    fn width(bo: GbmBo) -> u32 = "gbm_bo_get_width"
+    fn height(bo: GbmBo) -> u32 = "gbm_bo_get_height"
+    fn format(bo: GbmBo) -> u32 = "gbm_bo_get_format"
+    fn modifier(bo: GbmBo) -> u64 = "gbm_bo_get_modifier"
+    fn plane_count(bo: GbmBo) -> i32 = "gbm_bo_get_plane_count"
+    fn handle(bo: GbmBo, plane: i32) -> u32 = "bw_gbm_handle"
+    fn stride(bo: GbmBo, plane: i32) -> u32 = "gbm_bo_get_stride_for_plane"
+    fn offset(bo: GbmBo, plane: i32) -> u32 = "gbm_bo_get_offset"
+}

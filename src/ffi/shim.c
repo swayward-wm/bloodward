@@ -1,4 +1,4 @@
-/* bloodward C shim: libwayland trampolines only. No protocol or WM logic.
+/* bloodward C shim: native ABI adapters only. No protocol or WM policy.
  * Single display, single thread. Hard cap: 400 lines. */
 #include <stdint.h>
 #include <stdio.h>
@@ -6,8 +6,14 @@
 #include <string.h>
 #include <unistd.h>
 #include <wayland-server.h> /* not -core.h: public struct wl_resource layout */
+#include <gbm.h>
+#include <GLES2/gl2.h>
+#include <libinput.h>
+#include <libseat.h>
+#include <xf86drm.h>
 
-enum { EV_REQUEST, EV_BIND, EV_SYNC, EV_GONE, EV_CLIENT, EV_CLIENT_GONE };
+enum { EV_REQUEST, EV_BIND, EV_SYNC, EV_GONE, EV_CLIENT, EV_CLIENT_GONE,
+       EV_SEAT_ENABLE, EV_SEAT_DISABLE, EV_DRM_FLIP };
 enum { MAX_ARGS = 20, MAX_BYTES = 4096 };
 #define NIL UINT64_MAX /* null string/array slot */
 _Static_assert(UINTPTR_MAX == UINT64_MAX, "resource handles require 64-bit user data");
@@ -320,13 +326,9 @@ void bw_destroy(uint64_t h) {
 /* Server-created object on the client and version of `like`. */
 uint64_t bw_create(uint64_t like, uint32_t iface) {
 	struct wl_resource *r = res_get(like);
-	if (!r || iface >= bw.n_ifaces) return 0;
-	return res_new(wl_resource_get_client(r), &bw.ifaces[iface], wl_resource_get_version(r), 0);
+	return (r && iface < bw.n_ifaces) ? res_new(wl_resource_get_client(r), &bw.ifaces[iface], wl_resource_get_version(r), 0) : 0;
 }
-int32_t bw_version(uint64_t h) {
-	struct wl_resource *r = res_get(h);
-	return r ? wl_resource_get_version(r) : 0;
-}
+int32_t bw_version(uint64_t h) { struct wl_resource *r = res_get(h); return r ? wl_resource_get_version(r) : 0; }
 
 /* ---- wl_interface tables, filled once by wlgen output; never freed */
 int32_t bw_proto(uint32_t n) {
@@ -342,11 +344,38 @@ void bw_iface(uint32_t i, const char *name, int32_t version, int32_t requests, i
 }
 
 /* m counts requests first, then events; types are interface indices, -1 = untyped */
-void bw_msg(uint32_t i, uint32_t m, const char *name, const char *sig,
-		const int32_t *types, size_t n) {
+void bw_msg(uint32_t i, uint32_t m, const char *name, const char *sig, const int32_t *types, size_t n) {
 	const struct wl_interface **t = calloc(n + 1, sizeof(*t));
 	if (!t || i >= bw.n_ifaces) abort();
-	for (size_t k = 0; k < n; k++)
-		if (types[k] >= 0) t[k] = &bw.ifaces[types[k]];
+	for (size_t k = 0; k < n; k++) if (types[k] >= 0) t[k] = &bw.ifaces[types[k]];
 	((struct wl_message *)bw.ifaces[i].methods)[m] = (struct wl_message){ name, sig, t };
 }
+
+static void seat_enable(struct libseat *s, void *q) { bw_on_event((uintptr_t)q, EV_SEAT_ENABLE, 0, 0, 0, (uintptr_t)s, NULL, 0, NULL, 0); }
+static void seat_disable(struct libseat *s, void *q) { bw_on_event((uintptr_t)q, EV_SEAT_DISABLE, 0, 0, 0, (uintptr_t)s, NULL, 0, NULL, 0); }
+struct libseat *bw_seat_open(uint64_t queue) {
+	static const struct libseat_seat_listener listener = { seat_enable, seat_disable };
+	return libseat_open_seat(&listener, (void *)(uintptr_t)queue);
+}
+
+/* drmHandleEvent invokes its handlers synchronously on this thread. */
+static _Thread_local uint64_t drm_queue;
+static void drm_flip(int fd, unsigned seq, unsigned sec, unsigned usec, unsigned crtc, void *cookie) {
+	(void)fd; uint64_t args[] = { crtc, sec, usec, seq };
+	bw_on_event(drm_queue, EV_DRM_FLIP, 0, 0, 0, (uintptr_t)cookie, args, 4, NULL, 0);
+}
+int bw_drm_dispatch(int fd, uint64_t queue) {
+	drmEventContext ctx = { .version = 3, .page_flip_handler2 = drm_flip };
+	drm_queue = queue; return drmHandleEvent(fd, &ctx);
+}
+
+extern int bw_on_input_open(const char *path, int flags, uint64_t cookie);
+extern void bw_on_input_close(int fd, uint64_t cookie);
+static int input_open(const char *path, int flags, void *data) { return bw_on_input_open(path, flags, (uintptr_t)data); }
+static void input_close(int fd, void *data) { bw_on_input_close(fd, (uintptr_t)data); }
+struct libinput *bw_input_create(struct udev *udev, uint64_t cookie) {
+	static const struct libinput_interface iface = { input_open, input_close };
+	return libinput_udev_create_context(&iface, (void *)(uintptr_t)cookie, udev);
+}
+uint32_t bw_gbm_handle(struct gbm_bo *bo, int plane) { return gbm_bo_get_handle_for_plane(bo, plane).u32; }
+void bw_gl_shader_source(GLuint shader, const char *source) { glShaderSource(shader, 1, &source, NULL); }

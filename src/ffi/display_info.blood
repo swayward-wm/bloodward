@@ -1,0 +1,13 @@
+namespace bloodward.ffi
+
+@repr(transparent) @derive(Copy) pub struct DisplayInfoHandle { priv raw: u64 }
+
+pub extern service DisplayInfo {
+    fn parse_edid(data: [u8]) -> Option<DisplayInfoHandle> = "di_info_parse_edid"
+    fn destroy(info: DisplayInfoHandle) = "di_info_destroy"
+    /// Owned strings: copy if needed, then free (not with di_info_destroy).
+    fn make(info: DisplayInfoHandle) -> Option<std.ffi.CStr> = "di_info_get_make"
+    fn model(info: DisplayInfoHandle) -> Option<std.ffi.CStr> = "di_info_get_model"
+    fn serial(info: DisplayInfoHandle) -> Option<std.ffi.CStr> = "di_info_get_serial"
+    fn free_string(text: std.ffi.CStr) = "free"
+}

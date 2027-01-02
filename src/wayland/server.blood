@@ -14,6 +14,28 @@ pub struct State {
     pub shell: bloodward.protocols.xdg_shell.State
     pub popups: bloodward.protocols.xdg_popup.State
     pub toplevels: bloodward.protocols.foreign_toplevel.State
+    pub lock_gate: LockGate
+    pub activation: bloodward.protocols.activation.State
+    pub cursor_shape: bloodward.protocols.cursor_shape.State
+    pub data_control: bloodward.protocols.data_control.State
+    pub dmabuf: bloodward.protocols.dmabuf.State
+    pub fractional_scale: bloodward.protocols.fractional_scale.State
+    pub gamma_control: bloodward.protocols.gamma_control.State
+    pub idle: bloodward.protocols.idle.State
+    pub kde_decoration: bloodward.protocols.kde_decoration.State
+    pub layer_shell: bloodward.protocols.layer_shell.State
+    pub output_management: bloodward.protocols.output_management.State
+    pub output_power: bloodward.protocols.output_power.State
+    pub pointer_constraints: bloodward.protocols.pointer_constraints.State
+    pub presentation_time: bloodward.protocols.presentation_time.State
+    pub primary_selection: bloodward.protocols.primary_selection.State
+    pub screencopy: bloodward.protocols.screencopy.State
+    pub session_lock: bloodward.protocols.session_lock.State
+    pub shortcuts_inhibit: bloodward.protocols.shortcuts_inhibit.State
+    pub single_pixel: bloodward.protocols.single_pixel.State
+    pub viewporter: bloodward.protocols.viewporter.State
+    pub xdg_decoration: bloodward.protocols.xdg_decoration.State
+    pub xdg_output: bloodward.protocols.xdg_output.State
 }
 
 pub fn State.new(trace: bool) -> State {
@@ -23,6 +45,28 @@ pub fn State.new(trace: bool) -> State {
         data: data_device.State.new(), seat: seat.State.new(), outputs: output.State.new()
         shell: bloodward.protocols.xdg_shell.State.new(), popups: bloodward.protocols.xdg_popup.State.new()
         toplevels: bloodward.protocols.foreign_toplevel.State.new()
+        lock_gate: LockGate.new()
+        activation: bloodward.protocols.activation.State.new()
+        cursor_shape: bloodward.protocols.cursor_shape.State.new()
+        data_control: bloodward.protocols.data_control.State.new()
+        dmabuf: bloodward.protocols.dmabuf.State.new()
+        fractional_scale: bloodward.protocols.fractional_scale.State.new()
+        gamma_control: bloodward.protocols.gamma_control.State.new()
+        idle: bloodward.protocols.idle.State.new()
+        kde_decoration: bloodward.protocols.kde_decoration.State.new()
+        layer_shell: bloodward.protocols.layer_shell.State.new()
+        output_management: bloodward.protocols.output_management.State.new()
+        output_power: bloodward.protocols.output_power.State.new()
+        pointer_constraints: bloodward.protocols.pointer_constraints.State.new()
+        presentation_time: bloodward.protocols.presentation_time.State.new()
+        primary_selection: bloodward.protocols.primary_selection.State.new()
+        screencopy: bloodward.protocols.screencopy.State.new()
+        session_lock: bloodward.protocols.session_lock.State.new()
+        shortcuts_inhibit: bloodward.protocols.shortcuts_inhibit.State.new()
+        single_pixel: bloodward.protocols.single_pixel.State.new()
+        viewporter: bloodward.protocols.viewporter.State.new()
+        xdg_decoration: bloodward.protocols.xdg_decoration.State.new()
+        xdg_output: bloodward.protocols.xdg_output.State.new()
     }
 }
 
@@ -48,6 +92,27 @@ pub fn start(mut s: State, outputs: Option<str>) needs { bloodward.wl.Shim, xkb.
     bloodward.protocols.xdg_shell.advertise()
     bloodward.protocols.foreign_toplevel.advertise()
     bloodward.backend.headless.advertise(mut s, outputs)
+    bloodward.protocols.activation.advertise(mut s)
+    bloodward.protocols.cursor_shape.advertise(mut s)
+    bloodward.protocols.data_control.advertise(mut s)
+    bloodward.protocols.dmabuf.advertise(mut s)
+    bloodward.protocols.fractional_scale.advertise(mut s)
+    bloodward.protocols.gamma_control.advertise(mut s)
+    bloodward.protocols.idle.advertise(mut s)
+    bloodward.protocols.kde_decoration.advertise(mut s)
+    bloodward.protocols.layer_shell.advertise(mut s)
+    bloodward.protocols.output_management.advertise(mut s)
+    bloodward.protocols.output_power.advertise(mut s)
+    bloodward.protocols.pointer_constraints.advertise(mut s)
+    bloodward.protocols.presentation_time.advertise(mut s)
+    bloodward.protocols.primary_selection.advertise(mut s)
+    bloodward.protocols.screencopy.advertise(mut s)
+    bloodward.protocols.session_lock.advertise(mut s)
+    bloodward.protocols.shortcuts_inhibit.advertise(mut s)
+    bloodward.protocols.single_pixel.advertise(mut s)
+    bloodward.protocols.viewporter.advertise(mut s)
+    bloodward.protocols.xdg_decoration.advertise(mut s)
+    bloodward.protocols.xdg_output.advertise(mut s)
 }
 
 /// Posts a protocol error and hangs up. `target` may be any object of `client`; if it is
@@ -82,6 +147,12 @@ pub fn handle(mut s: State, e: bloodward.ffi.Event, batch: bloodward.ffi.Batch) 
     }
 }
 
+/// Unwired extension handlers must not claim descriptors or silently accept requests.
+pub fn unimplemented_request(mut s: State, e: bloodward.ffi.Event, a: [u64]) needs { bloodward.wl.Shim, std.os.Libc } {
+    bloodward.wl.close_fds(e.iface, e.op, a)
+    reject(mut s, e.client, e.target, 0, c"protocol handler not implemented")
+}
+
 // Routes. Each file owns its interfaces: fill in the handlers there, not here.
 
 priv fn bind(mut s: State, e: bloodward.ffi.Event, token: u64) needs { bloodward.wl.Shim } {
@@ -95,6 +166,27 @@ priv fn bind(mut s: State, e: bloodward.ffi.Event, token: u64) needs { bloodward
         },
         bloodward.wl.XDG_WM_BASE => bloodward.protocols.xdg_shell.bind(mut s, c, .{ raw: h }),
         bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1 => bloodward.protocols.foreign_toplevel.bind(mut s, c, .{ raw: h }),
+        bloodward.wl.XDG_ACTIVATION_V1 => bloodward.protocols.activation.bind(mut s, e),
+        bloodward.wl.WP_CURSOR_SHAPE_MANAGER_V1 => bloodward.protocols.cursor_shape.bind(mut s, e),
+        bloodward.wl.EXT_DATA_CONTROL_MANAGER_V1 | bloodward.wl.ZWLR_DATA_CONTROL_MANAGER_V1 => bloodward.protocols.data_control.bind(mut s, e),
+        bloodward.wl.ZWP_LINUX_DMABUF_V1 => bloodward.protocols.dmabuf.bind(mut s, e),
+        bloodward.wl.WP_FRACTIONAL_SCALE_MANAGER_V1 => bloodward.protocols.fractional_scale.bind(mut s, e),
+        bloodward.wl.ZWLR_GAMMA_CONTROL_MANAGER_V1 => bloodward.protocols.gamma_control.bind(mut s, e),
+        bloodward.wl.EXT_IDLE_NOTIFIER_V1 | bloodward.wl.ZWP_IDLE_INHIBIT_MANAGER_V1 => bloodward.protocols.idle.bind(mut s, e),
+        bloodward.wl.ORG_KDE_KWIN_SERVER_DECORATION_MANAGER => bloodward.protocols.kde_decoration.bind(mut s, e),
+        bloodward.wl.ZWLR_LAYER_SHELL_V1 => bloodward.protocols.layer_shell.bind(mut s, e),
+        bloodward.wl.ZWLR_OUTPUT_MANAGER_V1 => bloodward.protocols.output_management.bind(mut s, e),
+        bloodward.wl.ZWLR_OUTPUT_POWER_MANAGER_V1 => bloodward.protocols.output_power.bind(mut s, e),
+        bloodward.wl.ZWP_POINTER_CONSTRAINTS_V1 | bloodward.wl.ZWP_RELATIVE_POINTER_MANAGER_V1 => bloodward.protocols.pointer_constraints.bind(mut s, e),
+        bloodward.wl.WP_PRESENTATION => bloodward.protocols.presentation_time.bind(mut s, e),
+        bloodward.wl.ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1 => bloodward.protocols.primary_selection.bind(mut s, e),
+        bloodward.wl.ZWLR_SCREENCOPY_MANAGER_V1 => bloodward.protocols.screencopy.bind(mut s, e),
+        bloodward.wl.EXT_SESSION_LOCK_MANAGER_V1 => bloodward.protocols.session_lock.bind(mut s, e),
+        bloodward.wl.ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1 => bloodward.protocols.shortcuts_inhibit.bind(mut s, e),
+        bloodward.wl.WP_SINGLE_PIXEL_BUFFER_MANAGER_V1 => bloodward.protocols.single_pixel.bind(mut s, e),
+        bloodward.wl.WP_VIEWPORTER => bloodward.protocols.viewporter.bind(mut s, e),
+        bloodward.wl.ZXDG_DECORATION_MANAGER_V1 => bloodward.protocols.xdg_decoration.bind(mut s, e),
+        bloodward.wl.ZXDG_OUTPUT_MANAGER_V1 => bloodward.protocols.xdg_output.bind(mut s, e),
         _ => {} // wl_compositor, wl_subcompositor and wl_data_device_manager have no events
     }
 }
@@ -115,9 +207,9 @@ priv fn request(mut s: State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs {
         bloodward.wl.WL_DATA_SOURCE => data_device.on_source(mut s, c, .{ raw: h }, bloodward.wl.WlDataSource.decode(op, a, b)?),
         bloodward.wl.WL_DATA_OFFER => data_device.on_offer(mut s, c, .{ raw: h }, bloodward.wl.WlDataOffer.decode(op, a, b)?),
         bloodward.wl.WL_SEAT => seat.on_seat(mut s, c, .{ raw: h }, bloodward.wl.WlSeat.decode(op, a, b)?),
-        bloodward.wl.WL_POINTER => seat.on_pointer(mut s, c, .{ raw: h }, bloodward.wl.WlPointer.decode(op, a, b)?),
+        bloodward.wl.WL_POINTER => pointer.request(mut s, c, .{ raw: h }, bloodward.wl.WlPointer.decode(op, a, b)?),
         bloodward.wl.WL_KEYBOARD => seat.on_keyboard(mut s, c, .{ raw: h }, bloodward.wl.WlKeyboard.decode(op, a, b)?),
-        bloodward.wl.WL_TOUCH => seat.on_touch(mut s, c, .{ raw: h }, bloodward.wl.WlTouch.decode(op, a, b)?),
+        bloodward.wl.WL_TOUCH => touch.request(mut s, c, .{ raw: h }, bloodward.wl.WlTouch.decode(op, a, b)?),
         bloodward.wl.WL_OUTPUT => output.on_output(mut s, c, .{ raw: h }, bloodward.wl.WlOutput.decode(op, a, b)?),
         bloodward.wl.XDG_WM_BASE => bloodward.protocols.xdg_shell.on_wm_base(mut s, c, .{ raw: h }, bloodward.wl.XdgWmBase.decode(op, a, b)?),
         bloodward.wl.XDG_SURFACE => bloodward.protocols.xdg_shell.on_surface(mut s, c, .{ raw: h }, bloodward.wl.XdgSurface.decode(op, a, b)?),
@@ -126,6 +218,27 @@ priv fn request(mut s: State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs {
         bloodward.wl.XDG_POPUP => bloodward.protocols.xdg_popup.on_popup(mut s, c, .{ raw: h }, bloodward.wl.XdgPopup.decode(op, a, b)?),
         bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1 => bloodward.protocols.foreign_toplevel.on_manager(mut s, c, .{ raw: h }, bloodward.wl.ZwlrForeignToplevelManagerV1.decode(op, a, b)?),
         bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1 => bloodward.protocols.foreign_toplevel.on_handle(mut s, c, .{ raw: h }, bloodward.wl.ZwlrForeignToplevelHandleV1.decode(op, a, b)?),
+        bloodward.wl.XDG_ACTIVATION_V1 | bloodward.wl.XDG_ACTIVATION_TOKEN_V1 => bloodward.protocols.activation.request(mut s, e, a, b)?,
+        bloodward.wl.WP_CURSOR_SHAPE_MANAGER_V1 | bloodward.wl.WP_CURSOR_SHAPE_DEVICE_V1 => bloodward.protocols.cursor_shape.request(mut s, e, a, b)?,
+        bloodward.wl.EXT_DATA_CONTROL_MANAGER_V1 | bloodward.wl.EXT_DATA_CONTROL_DEVICE_V1 | bloodward.wl.EXT_DATA_CONTROL_SOURCE_V1 | bloodward.wl.EXT_DATA_CONTROL_OFFER_V1 | bloodward.wl.ZWLR_DATA_CONTROL_MANAGER_V1 | bloodward.wl.ZWLR_DATA_CONTROL_DEVICE_V1 | bloodward.wl.ZWLR_DATA_CONTROL_SOURCE_V1 | bloodward.wl.ZWLR_DATA_CONTROL_OFFER_V1 => bloodward.protocols.data_control.request(mut s, e, a, b)?,
+        bloodward.wl.ZWP_LINUX_DMABUF_V1 | bloodward.wl.ZWP_LINUX_BUFFER_PARAMS_V1 | bloodward.wl.ZWP_LINUX_DMABUF_FEEDBACK_V1 => bloodward.protocols.dmabuf.request(mut s, e, a, b)?,
+        bloodward.wl.WP_FRACTIONAL_SCALE_MANAGER_V1 | bloodward.wl.WP_FRACTIONAL_SCALE_V1 => bloodward.protocols.fractional_scale.request(mut s, e, a, b)?,
+        bloodward.wl.ZWLR_GAMMA_CONTROL_MANAGER_V1 | bloodward.wl.ZWLR_GAMMA_CONTROL_V1 => bloodward.protocols.gamma_control.request(mut s, e, a, b)?,
+        bloodward.wl.EXT_IDLE_NOTIFIER_V1 | bloodward.wl.EXT_IDLE_NOTIFICATION_V1 | bloodward.wl.ZWP_IDLE_INHIBIT_MANAGER_V1 | bloodward.wl.ZWP_IDLE_INHIBITOR_V1 => bloodward.protocols.idle.request(mut s, e, a, b)?,
+        bloodward.wl.ORG_KDE_KWIN_SERVER_DECORATION_MANAGER | bloodward.wl.ORG_KDE_KWIN_SERVER_DECORATION => bloodward.protocols.kde_decoration.request(mut s, e, a, b)?,
+        bloodward.wl.ZWLR_LAYER_SHELL_V1 | bloodward.wl.ZWLR_LAYER_SURFACE_V1 => bloodward.protocols.layer_shell.request(mut s, e, a, b)?,
+        bloodward.wl.ZWLR_OUTPUT_MANAGER_V1 | bloodward.wl.ZWLR_OUTPUT_HEAD_V1 | bloodward.wl.ZWLR_OUTPUT_MODE_V1 | bloodward.wl.ZWLR_OUTPUT_CONFIGURATION_V1 | bloodward.wl.ZWLR_OUTPUT_CONFIGURATION_HEAD_V1 => bloodward.protocols.output_management.request(mut s, e, a, b)?,
+        bloodward.wl.ZWLR_OUTPUT_POWER_MANAGER_V1 | bloodward.wl.ZWLR_OUTPUT_POWER_V1 => bloodward.protocols.output_power.request(mut s, e, a, b)?,
+        bloodward.wl.ZWP_POINTER_CONSTRAINTS_V1 | bloodward.wl.ZWP_LOCKED_POINTER_V1 | bloodward.wl.ZWP_CONFINED_POINTER_V1 | bloodward.wl.ZWP_RELATIVE_POINTER_MANAGER_V1 | bloodward.wl.ZWP_RELATIVE_POINTER_V1 => bloodward.protocols.pointer_constraints.request(mut s, e, a, b)?,
+        bloodward.wl.WP_PRESENTATION | bloodward.wl.WP_PRESENTATION_FEEDBACK => bloodward.protocols.presentation_time.request(mut s, e, a, b)?,
+        bloodward.wl.ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1 | bloodward.wl.ZWP_PRIMARY_SELECTION_DEVICE_V1 | bloodward.wl.ZWP_PRIMARY_SELECTION_OFFER_V1 | bloodward.wl.ZWP_PRIMARY_SELECTION_SOURCE_V1 => bloodward.protocols.primary_selection.request(mut s, e, a, b)?,
+        bloodward.wl.ZWLR_SCREENCOPY_MANAGER_V1 | bloodward.wl.ZWLR_SCREENCOPY_FRAME_V1 => bloodward.protocols.screencopy.request(mut s, e, a, b)?,
+        bloodward.wl.EXT_SESSION_LOCK_MANAGER_V1 | bloodward.wl.EXT_SESSION_LOCK_V1 | bloodward.wl.EXT_SESSION_LOCK_SURFACE_V1 => bloodward.protocols.session_lock.request(mut s, e, a, b)?,
+        bloodward.wl.ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1 | bloodward.wl.ZWP_KEYBOARD_SHORTCUTS_INHIBITOR_V1 => bloodward.protocols.shortcuts_inhibit.request(mut s, e, a, b)?,
+        bloodward.wl.WP_SINGLE_PIXEL_BUFFER_MANAGER_V1 => bloodward.protocols.single_pixel.request(mut s, e, a, b)?,
+        bloodward.wl.WP_VIEWPORTER | bloodward.wl.WP_VIEWPORT => bloodward.protocols.viewporter.request(mut s, e, a, b)?,
+        bloodward.wl.ZXDG_DECORATION_MANAGER_V1 | bloodward.wl.ZXDG_TOPLEVEL_DECORATION_V1 => bloodward.protocols.xdg_decoration.request(mut s, e, a, b)?,
+        bloodward.wl.ZXDG_OUTPUT_MANAGER_V1 | bloodward.wl.ZXDG_OUTPUT_V1 => bloodward.protocols.xdg_output.request(mut s, e, a, b)?,
         _ => bloodward.wl.close_fds(e.iface, e.op, a), // never advertised
     }
 }
@@ -134,13 +247,41 @@ priv fn gone(mut s: State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
     match iface {
         bloodward.wl.WL_COMPOSITOR | bloodward.wl.WL_SURFACE | bloodward.wl.WL_REGION => compositor.gone(mut s, iface, raw),
         bloodward.wl.WL_SUBCOMPOSITOR | bloodward.wl.WL_SUBSURFACE => subcompositor.gone(mut s, iface, raw),
-        bloodward.wl.WL_SHM | bloodward.wl.WL_SHM_POOL | bloodward.wl.WL_BUFFER => shm.gone(mut s, iface, raw),
+        bloodward.wl.WL_SHM | bloodward.wl.WL_SHM_POOL => shm.gone(mut s, iface, raw),
+        bloodward.wl.WL_BUFFER => {
+            shm.gone(mut s, iface, raw)
+            bloodward.protocols.dmabuf.gone(mut s, iface, raw)
+            bloodward.protocols.single_pixel.gone(mut s, iface, raw)
+        },
         bloodward.wl.WL_DATA_DEVICE_MANAGER | bloodward.wl.WL_DATA_DEVICE | bloodward.wl.WL_DATA_SOURCE | bloodward.wl.WL_DATA_OFFER => data_device.gone(mut s, iface, raw),
-        bloodward.wl.WL_SEAT | bloodward.wl.WL_POINTER | bloodward.wl.WL_KEYBOARD | bloodward.wl.WL_TOUCH => seat.gone(mut s, iface, raw),
+        bloodward.wl.WL_SEAT | bloodward.wl.WL_KEYBOARD => seat.gone(mut s, iface, raw),
+        bloodward.wl.WL_POINTER => pointer.gone(mut s, raw),
+        bloodward.wl.WL_TOUCH => touch.gone(mut s, raw),
         bloodward.wl.WL_OUTPUT => output.gone(mut s, iface, raw),
         bloodward.wl.XDG_WM_BASE | bloodward.wl.XDG_SURFACE | bloodward.wl.XDG_TOPLEVEL => bloodward.protocols.xdg_shell.gone(mut s, iface, raw),
         bloodward.wl.XDG_POSITIONER | bloodward.wl.XDG_POPUP => bloodward.protocols.xdg_popup.gone(mut s, iface, raw),
         bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1 | bloodward.wl.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1 => bloodward.protocols.foreign_toplevel.gone(mut s, iface, raw),
+        bloodward.wl.XDG_ACTIVATION_V1 | bloodward.wl.XDG_ACTIVATION_TOKEN_V1 => bloodward.protocols.activation.gone(mut s, iface, raw),
+        bloodward.wl.WP_CURSOR_SHAPE_MANAGER_V1 | bloodward.wl.WP_CURSOR_SHAPE_DEVICE_V1 => bloodward.protocols.cursor_shape.gone(mut s, iface, raw),
+        bloodward.wl.EXT_DATA_CONTROL_MANAGER_V1 | bloodward.wl.EXT_DATA_CONTROL_DEVICE_V1 | bloodward.wl.EXT_DATA_CONTROL_SOURCE_V1 | bloodward.wl.EXT_DATA_CONTROL_OFFER_V1 | bloodward.wl.ZWLR_DATA_CONTROL_MANAGER_V1 | bloodward.wl.ZWLR_DATA_CONTROL_DEVICE_V1 | bloodward.wl.ZWLR_DATA_CONTROL_SOURCE_V1 | bloodward.wl.ZWLR_DATA_CONTROL_OFFER_V1 => bloodward.protocols.data_control.gone(mut s, iface, raw),
+        bloodward.wl.ZWP_LINUX_DMABUF_V1 | bloodward.wl.ZWP_LINUX_BUFFER_PARAMS_V1 | bloodward.wl.ZWP_LINUX_DMABUF_FEEDBACK_V1 => bloodward.protocols.dmabuf.gone(mut s, iface, raw),
+        bloodward.wl.WP_FRACTIONAL_SCALE_MANAGER_V1 | bloodward.wl.WP_FRACTIONAL_SCALE_V1 => bloodward.protocols.fractional_scale.gone(mut s, iface, raw),
+        bloodward.wl.ZWLR_GAMMA_CONTROL_MANAGER_V1 | bloodward.wl.ZWLR_GAMMA_CONTROL_V1 => bloodward.protocols.gamma_control.gone(mut s, iface, raw),
+        bloodward.wl.EXT_IDLE_NOTIFIER_V1 | bloodward.wl.EXT_IDLE_NOTIFICATION_V1 | bloodward.wl.ZWP_IDLE_INHIBIT_MANAGER_V1 | bloodward.wl.ZWP_IDLE_INHIBITOR_V1 => bloodward.protocols.idle.gone(mut s, iface, raw),
+        bloodward.wl.ORG_KDE_KWIN_SERVER_DECORATION_MANAGER | bloodward.wl.ORG_KDE_KWIN_SERVER_DECORATION => bloodward.protocols.kde_decoration.gone(mut s, iface, raw),
+        bloodward.wl.ZWLR_LAYER_SHELL_V1 | bloodward.wl.ZWLR_LAYER_SURFACE_V1 => bloodward.protocols.layer_shell.gone(mut s, iface, raw),
+        bloodward.wl.ZWLR_OUTPUT_MANAGER_V1 | bloodward.wl.ZWLR_OUTPUT_HEAD_V1 | bloodward.wl.ZWLR_OUTPUT_MODE_V1 | bloodward.wl.ZWLR_OUTPUT_CONFIGURATION_V1 | bloodward.wl.ZWLR_OUTPUT_CONFIGURATION_HEAD_V1 => bloodward.protocols.output_management.gone(mut s, iface, raw),
+        bloodward.wl.ZWLR_OUTPUT_POWER_MANAGER_V1 | bloodward.wl.ZWLR_OUTPUT_POWER_V1 => bloodward.protocols.output_power.gone(mut s, iface, raw),
+        bloodward.wl.ZWP_POINTER_CONSTRAINTS_V1 | bloodward.wl.ZWP_LOCKED_POINTER_V1 | bloodward.wl.ZWP_CONFINED_POINTER_V1 | bloodward.wl.ZWP_RELATIVE_POINTER_MANAGER_V1 | bloodward.wl.ZWP_RELATIVE_POINTER_V1 => bloodward.protocols.pointer_constraints.gone(mut s, iface, raw),
+        bloodward.wl.WP_PRESENTATION | bloodward.wl.WP_PRESENTATION_FEEDBACK => bloodward.protocols.presentation_time.gone(mut s, iface, raw),
+        bloodward.wl.ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1 | bloodward.wl.ZWP_PRIMARY_SELECTION_DEVICE_V1 | bloodward.wl.ZWP_PRIMARY_SELECTION_OFFER_V1 | bloodward.wl.ZWP_PRIMARY_SELECTION_SOURCE_V1 => bloodward.protocols.primary_selection.gone(mut s, iface, raw),
+        bloodward.wl.ZWLR_SCREENCOPY_MANAGER_V1 | bloodward.wl.ZWLR_SCREENCOPY_FRAME_V1 => bloodward.protocols.screencopy.gone(mut s, iface, raw),
+        bloodward.wl.EXT_SESSION_LOCK_MANAGER_V1 | bloodward.wl.EXT_SESSION_LOCK_V1 | bloodward.wl.EXT_SESSION_LOCK_SURFACE_V1 => bloodward.protocols.session_lock.gone(mut s, iface, raw),
+        bloodward.wl.ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1 | bloodward.wl.ZWP_KEYBOARD_SHORTCUTS_INHIBITOR_V1 => bloodward.protocols.shortcuts_inhibit.gone(mut s, iface, raw),
+        bloodward.wl.WP_SINGLE_PIXEL_BUFFER_MANAGER_V1 => bloodward.protocols.single_pixel.gone(mut s, iface, raw),
+        bloodward.wl.WP_VIEWPORTER | bloodward.wl.WP_VIEWPORT => bloodward.protocols.viewporter.gone(mut s, iface, raw),
+        bloodward.wl.ZXDG_DECORATION_MANAGER_V1 | bloodward.wl.ZXDG_TOPLEVEL_DECORATION_V1 => bloodward.protocols.xdg_decoration.gone(mut s, iface, raw),
+        bloodward.wl.ZXDG_OUTPUT_MANAGER_V1 | bloodward.wl.ZXDG_OUTPUT_V1 => bloodward.protocols.xdg_output.gone(mut s, iface, raw),
         _ => {}
     }
 }

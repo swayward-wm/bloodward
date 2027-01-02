@@ -1,0 +1,100 @@
+namespace bloodward.ffi
+
+// GLES 2.0 and EXT/OES tokens used by the textured-quad renderer.
+pub const GL_FALSE: u8 = 0
+pub const GL_EXTENSIONS: u32 = 0x1F03
+pub const GL_VERTEX_SHADER: u32 = 0x8B31
+pub const GL_FRAGMENT_SHADER: u32 = 0x8B30
+pub const GL_COMPILE_STATUS: u32 = 0x8B81
+pub const GL_LINK_STATUS: u32 = 0x8B82
+pub const GL_INFO_LOG_LENGTH: u32 = 0x8B84
+pub const GL_FLOAT: u32 = 0x1406
+pub const GL_UNSIGNED_BYTE: u32 = 0x1401
+pub const GL_RGBA: u32 = 0x1908
+pub const GL_BGRA_EXT: u32 = 0x80E1
+pub const GL_TEXTURE_2D: u32 = 0x0DE1
+pub const GL_TEXTURE_EXTERNAL_OES: u32 = 0x8D65
+pub const GL_TEXTURE0: u32 = 0x84C0
+pub const GL_TEXTURE_MIN_FILTER: u32 = 0x2801
+pub const GL_TEXTURE_MAG_FILTER: u32 = 0x2800
+pub const GL_TEXTURE_WRAP_S: u32 = 0x2802
+pub const GL_TEXTURE_WRAP_T: u32 = 0x2803
+pub const GL_CLAMP_TO_EDGE: i32 = 0x812F
+pub const GL_LINEAR: i32 = 0x2601
+pub const GL_NEAREST: i32 = 0x2600
+pub const GL_PACK_ALIGNMENT: u32 = 0x0D05
+pub const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5
+pub const GL_UNPACK_ROW_LENGTH_EXT: u32 = 0x0CF2
+pub const GL_UNPACK_SKIP_ROWS_EXT: u32 = 0x0CF3
+pub const GL_UNPACK_SKIP_PIXELS_EXT: u32 = 0x0CF4
+pub const GL_COLOR_BUFFER_BIT: u32 = 0x4000
+pub const GL_SCISSOR_TEST: u32 = 0x0C11
+pub const GL_BLEND: u32 = 0x0BE2
+pub const GL_ONE: u32 = 1
+pub const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303
+pub const GL_TRIANGLE_STRIP: u32 = 0x0005
+pub const GL_ARRAY_BUFFER: u32 = 0x8892
+pub const GL_STATIC_DRAW: u32 = 0x88E4
+pub const GL_STREAM_DRAW: u32 = 0x88E0
+pub const GL_FRAMEBUFFER: u32 = 0x8D40
+pub const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0
+pub const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5
+
+pub extern service Gles2 {
+    fn string(name: u32) -> Option<std.ffi.CStr> = "glGetString"
+    fn error() -> u32 = "glGetError"
+    fn create_shader(kind: u32) -> u32 = "glCreateShader"
+    fn shader_source(shader: u32, source: std.ffi.CStr) = "bw_gl_shader_source"
+    fn compile(shader: u32) = "glCompileShader"
+    fn shader_param(shader: u32, name: u32, mut value: i32) = "glGetShaderiv"
+    fn shader_log(shader: u32, capacity: i32, mut length: i32, @ptr mut log: [u8]) = "glGetShaderInfoLog"
+    fn delete_shader(shader: u32) = "glDeleteShader"
+    fn create_program() -> u32 = "glCreateProgram"
+    fn attach_shader(program: u32, shader: u32) = "glAttachShader"
+    fn link(program: u32) = "glLinkProgram"
+    fn program_param(program: u32, name: u32, mut value: i32) = "glGetProgramiv"
+    fn program_log(program: u32, capacity: i32, mut length: i32, @ptr mut log: [u8]) = "glGetProgramInfoLog"
+    fn use_program(program: u32) = "glUseProgram"
+    fn delete_program(program: u32) = "glDeleteProgram"
+    fn attrib(program: u32, name: std.ffi.CStr) -> i32 = "glGetAttribLocation"
+    fn uniform(program: u32, name: std.ffi.CStr) -> i32 = "glGetUniformLocation"
+    fn uniform_i(location: i32, value: i32) = "glUniform1i"
+    fn uniform_f(location: i32, value: f32) = "glUniform1f"
+    fn uniform_rgba(location: i32, r: f32, g: f32, b: f32, a: f32) = "glUniform4f"
+    fn uniform_matrix3(location: i32, count: i32, transpose: u8, @ptr value: [f32]) = "glUniformMatrix3fv"
+
+    fn gen_texture(count: i32, mut texture: u32) = "glGenTextures" // count must be 1
+    fn delete_texture(count: i32, @ptr textures: [u32]) = "glDeleteTextures"
+    fn active_texture(unit: u32) = "glActiveTexture"
+    fn bind_texture(target: u32, texture: u32) = "glBindTexture"
+    fn texture_param(target: u32, name: u32, value: i32) = "glTexParameteri"
+    fn pixel_store(name: u32, value: i32) = "glPixelStorei"
+    fn texture_image(target: u32, level: i32, internal: i32, width: i32, height: i32, border: i32, format: u32, kind: u32, pixels: Option<std.ffi.Ptr<u8>>) = "glTexImage2D"
+    fn texture_sub_image(target: u32, level: i32, x: i32, y: i32, width: i32, height: i32, format: u32, kind: u32, pixels: std.ffi.Ptr<u8>) = "glTexSubImage2D"
+    fn copy_texture_image(target: u32, level: i32, format: u32, x: i32, y: i32, width: i32, height: i32, border: i32) = "glCopyTexImage2D"
+
+    fn gen_buffer(count: i32, mut buffer: u32) = "glGenBuffers" // count must be 1
+    fn bind_buffer(target: u32, buffer: u32) = "glBindBuffer"
+    fn buffer_data(target: u32, len: i64, @ptr data: [f32], usage: u32) = "glBufferData"
+    fn delete_buffer(count: i32, @ptr buffers: [u32]) = "glDeleteBuffers"
+    /// With a VBO bound, offset is a byte offset (not a host pointer).
+    fn attrib_pointer(index: u32, size: i32, kind: u32, normalized: u8, stride: i32, offset: u64) = "glVertexAttribPointer"
+    fn enable_attrib(index: u32) = "glEnableVertexAttribArray"
+    fn disable_attrib(index: u32) = "glDisableVertexAttribArray"
+    fn viewport(x: i32, y: i32, width: i32, height: i32) = "glViewport"
+    fn scissor(x: i32, y: i32, width: i32, height: i32) = "glScissor"
+    fn enable(cap: u32) = "glEnable"
+    fn disable(cap: u32) = "glDisable"
+    fn blend_func(src: u32, dst: u32) = "glBlendFunc"
+    fn clear_color(r: f32, g: f32, b: f32, a: f32) = "glClearColor"
+    fn clear(mask: u32) = "glClear"
+    fn draw_arrays(kind: u32, first: i32, count: i32) = "glDrawArrays"
+    fn finish() = "glFinish"
+
+    fn gen_framebuffer(count: i32, mut fbo: u32) = "glGenFramebuffers" // count must be 1
+    fn bind_framebuffer(target: u32, fbo: u32) = "glBindFramebuffer"
+    fn framebuffer_texture(target: u32, attachment: u32, texture_target: u32, texture: u32, level: i32) = "glFramebufferTexture2D"
+    fn framebuffer_status(target: u32) -> u32 = "glCheckFramebufferStatus"
+    fn delete_framebuffer(count: i32, @ptr fbos: [u32]) = "glDeleteFramebuffers"
+    fn read_pixels(x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, pixels: std.ffi.MutPtr<u8>) = "glReadPixels"
+}

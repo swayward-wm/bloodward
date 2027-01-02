@@ -1,0 +1,21 @@
+namespace bloodward.ffi
+
+@repr(transparent) @derive(Copy) pub struct SeatHandle { priv raw: u64 }
+
+pub const EV_SEAT_ENABLE: u32 = 6
+pub const EV_SEAT_DISABLE: u32 = 7
+
+pub extern service Libseat {
+    /// The event queue must outlive the seat. The callbacks only enqueue.
+    fn open(queue: u64) -> Option<SeatHandle> = "bw_seat_open"
+    fn close(seat: SeatHandle) -> i32 = "libseat_close_seat"
+    fn fd(seat: SeatHandle) -> i32 = "libseat_get_fd"
+    fn name(seat: SeatHandle) -> std.ffi.CStr = "libseat_seat_name"
+    fn dispatch(seat: SeatHandle, timeout_ms: i32) -> i32 = "libseat_dispatch"
+    fn disable(seat: SeatHandle) -> i32 = "libseat_disable_seat"
+    fn switch_vt(seat: SeatHandle, vt: i32) -> i32 = "libseat_switch_session"
+    /// Returns the seat device ID separately from the fd.
+    fn open_device(seat: SeatHandle, path: std.ffi.CStr, mut fd: i32) -> i32 fails { std.os.Errno } = "libseat_open_device"
+    /// Releases the seat device ID; the caller must also close the fd.
+    fn close_device(seat: SeatHandle, id: i32) -> i32 = "libseat_close_device"
+}

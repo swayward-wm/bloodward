@@ -3,11 +3,16 @@ Package {
     toolchain: "0.0.30"
     entry: "bloodward.main"
     ffi: Ffi {
-        symbols: ["bw_*", "xkb_*", "free", "memfd_create", "wl_client_get_credentials", "pango_*", "cairo_*", "g_object_*", "FcFini"]
+        symbols: ["bw_*", "xkb_*", "free", "memfd_create", "wl_client_get_credentials", "pango_*", "cairo_*", "g_object_*", "FcFini",
+            "libseat_*", "drm*", "gbm_*", "egl*", "gl*", "libinput_*", "udev_*", "di_info_*",
+            "Xcursor*", "mmap", "munmap", "@indirect"
+        ]
         linux: Link {
             c_sources: ["src/ffi/shim.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
-            libs: ["wayland-server", "xkbcommon", "pangocairo-1.0", "pango-1.0", "cairo", "gobject-2.0", "fontconfig"]
+            libs: ["wayland-server", "xkbcommon", "pangocairo-1.0", "pango-1.0", "cairo", "gobject-2.0", "fontconfig",
+                "seat", "drm", "gbm", "EGL", "GLESv2", "input", "udev", "display-info", "Xcursor"
+            ]
         }
     }
     test_deps: [Dep { name: "verify", source: .Blood }]

@@ -1,0 +1,12 @@
+namespace bloodward.protocols.xdg_output
+
+pub struct State {}
+pub fn State.new() -> State { State {} }
+
+// Register this global only once the handlers are implemented.
+pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {}
+pub fn bind(mut s: bloodward.wayland.State, e: bloodward.ffi.Event) needs { bloodward.wl.Shim } {}
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs { bloodward.wl.Shim, std.os.Libc } fails { std.Malformed } {
+    bloodward.wayland.unimplemented_request(mut s, e, a)
+}

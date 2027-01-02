@@ -43,14 +43,7 @@ pub fn on_seat(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlS
     }
 }
 
-/// Nothing draws a cursor yet, so `set_cursor` is accepted and ignored.
-pub fn on_pointer(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlPointer, move req: bloodward.wl.WlPointerRequest) needs { bloodward.wl.Shim } {
-    if req is .Release { bloodward.wl.Shim.destroy(me.raw) }
-}
 pub fn on_keyboard(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlKeyboard, move req: bloodward.wl.WlKeyboardRequest) needs { bloodward.wl.Shim } {
-    match req { .Release => bloodward.wl.Shim.destroy(me.raw) }
-}
-pub fn on_touch(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlTouch, move req: bloodward.wl.WlTouchRequest) needs { bloodward.wl.Shim } {
     match req { .Release => bloodward.wl.Shim.destroy(me.raw) }
 }
 pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}

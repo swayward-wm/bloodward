@@ -1,0 +1,38 @@
+namespace bloodward.ffi
+
+@repr(transparent) @derive(Copy) pub struct CairoSurface { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct CairoContext { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct PangoLayout { priv raw: u64 }
+
+pub const CAIRO_FORMAT_ARGB32: u32 = 0
+pub const CAIRO_STATUS_SUCCESS: u32 = 0
+pub const PANGO_ELLIPSIZE_END: u32 = 3
+pub const PANGO_UNITS_PER_PIXEL: i32 = 1024
+
+pub extern service Cairo {
+    /// Even a non-null surface can have an error status; check before reading its pixels.
+    fn image(format: u32, width: i32, height: i32) -> CairoSurface = "cairo_image_surface_create"
+    fn surface_status(surface: CairoSurface) -> u32 = "cairo_surface_status"
+    fn destroy_surface(surface: CairoSurface) = "cairo_surface_destroy"
+    fn flush(surface: CairoSurface) = "cairo_surface_flush"
+    /// Borrowed storage, valid until surface destruction. Flush before reading.
+    fn pixels(surface: CairoSurface) -> Option<std.ffi.Ptr<u8>> = "cairo_image_surface_get_data"
+    fn stride(surface: CairoSurface) -> i32 = "cairo_image_surface_get_stride"
+    fn create(surface: CairoSurface) -> CairoContext = "cairo_create"
+    fn status(ctx: CairoContext) -> u32 = "cairo_status"
+    fn destroy(ctx: CairoContext) = "cairo_destroy"
+    fn scale(ctx: CairoContext, x: f64, y: f64) = "cairo_scale"
+    fn source_rgba(ctx: CairoContext, r: f64, g: f64, b: f64, a: f64) = "cairo_set_source_rgba"
+    fn move_to(ctx: CairoContext, x: f64, y: f64) = "cairo_move_to"
+}
+
+pub extern service PangoCairo {
+    fn create_layout(ctx: CairoContext) -> PangoLayout = "pango_cairo_create_layout"
+    fn set_font(layout: PangoLayout, font: FontDescription) = "pango_layout_set_font_description"
+    fn set_text(layout: PangoLayout, text: std.ffi.CStr, length: i32) = "pango_layout_set_text"
+    fn ellipsize(layout: PangoLayout, mode: u32) = "pango_layout_set_ellipsize"
+    fn width(layout: PangoLayout, pango_units: i32) = "pango_layout_set_width"
+    fn pixels(layout: PangoLayout, mut width: i32, mut height: i32) = "pango_layout_get_pixel_size"
+    fn show_layout(ctx: CairoContext, layout: PangoLayout) = "pango_cairo_show_layout"
+    fn unref_layout(layout: PangoLayout) = "g_object_unref"
+}

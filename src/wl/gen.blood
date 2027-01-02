@@ -31,10 +31,78 @@ pub const XDG_TOPLEVEL: u32 = 26
 pub const XDG_POPUP: u32 = 27
 pub const ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1: u32 = 28
 pub const ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1: u32 = 29
+pub const WP_CURSOR_SHAPE_MANAGER_V1: u32 = 30
+pub const WP_CURSOR_SHAPE_DEVICE_V1: u32 = 31
+pub const EXT_DATA_CONTROL_MANAGER_V1: u32 = 32
+pub const EXT_DATA_CONTROL_DEVICE_V1: u32 = 33
+pub const EXT_DATA_CONTROL_SOURCE_V1: u32 = 34
+pub const EXT_DATA_CONTROL_OFFER_V1: u32 = 35
+pub const EXT_IDLE_NOTIFIER_V1: u32 = 36
+pub const EXT_IDLE_NOTIFICATION_V1: u32 = 37
+pub const EXT_SESSION_LOCK_MANAGER_V1: u32 = 38
+pub const EXT_SESSION_LOCK_V1: u32 = 39
+pub const EXT_SESSION_LOCK_SURFACE_V1: u32 = 40
+pub const WP_FRACTIONAL_SCALE_MANAGER_V1: u32 = 41
+pub const WP_FRACTIONAL_SCALE_V1: u32 = 42
+pub const ZWP_IDLE_INHIBIT_MANAGER_V1: u32 = 43
+pub const ZWP_IDLE_INHIBITOR_V1: u32 = 44
+pub const ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1: u32 = 45
+pub const ZWP_KEYBOARD_SHORTCUTS_INHIBITOR_V1: u32 = 46
+pub const ZWP_LINUX_DMABUF_V1: u32 = 47
+pub const ZWP_LINUX_BUFFER_PARAMS_V1: u32 = 48
+pub const ZWP_LINUX_DMABUF_FEEDBACK_V1: u32 = 49
+pub const ZWP_POINTER_CONSTRAINTS_V1: u32 = 50
+pub const ZWP_LOCKED_POINTER_V1: u32 = 51
+pub const ZWP_CONFINED_POINTER_V1: u32 = 52
+pub const WP_PRESENTATION: u32 = 53
+pub const WP_PRESENTATION_FEEDBACK: u32 = 54
+pub const ZWP_PRIMARY_SELECTION_DEVICE_MANAGER_V1: u32 = 55
+pub const ZWP_PRIMARY_SELECTION_DEVICE_V1: u32 = 56
+pub const ZWP_PRIMARY_SELECTION_OFFER_V1: u32 = 57
+pub const ZWP_PRIMARY_SELECTION_SOURCE_V1: u32 = 58
+pub const ZWP_RELATIVE_POINTER_MANAGER_V1: u32 = 59
+pub const ZWP_RELATIVE_POINTER_V1: u32 = 60
+pub const ORG_KDE_KWIN_SERVER_DECORATION_MANAGER: u32 = 61
+pub const ORG_KDE_KWIN_SERVER_DECORATION: u32 = 62
+pub const WP_SINGLE_PIXEL_BUFFER_MANAGER_V1: u32 = 63
+pub const ZWP_TABLET_MANAGER_V2: u32 = 64
+pub const ZWP_TABLET_SEAT_V2: u32 = 65
+pub const ZWP_TABLET_TOOL_V2: u32 = 66
+pub const ZWP_TABLET_V2: u32 = 67
+pub const ZWP_TABLET_PAD_RING_V2: u32 = 68
+pub const ZWP_TABLET_PAD_STRIP_V2: u32 = 69
+pub const ZWP_TABLET_PAD_GROUP_V2: u32 = 70
+pub const ZWP_TABLET_PAD_V2: u32 = 71
+pub const ZWP_TABLET_PAD_DIAL_V2: u32 = 72
+pub const WP_VIEWPORTER: u32 = 73
+pub const WP_VIEWPORT: u32 = 74
+pub const ZWLR_DATA_CONTROL_MANAGER_V1: u32 = 75
+pub const ZWLR_DATA_CONTROL_DEVICE_V1: u32 = 76
+pub const ZWLR_DATA_CONTROL_SOURCE_V1: u32 = 77
+pub const ZWLR_DATA_CONTROL_OFFER_V1: u32 = 78
+pub const ZWLR_GAMMA_CONTROL_MANAGER_V1: u32 = 79
+pub const ZWLR_GAMMA_CONTROL_V1: u32 = 80
+pub const ZWLR_LAYER_SHELL_V1: u32 = 81
+pub const ZWLR_LAYER_SURFACE_V1: u32 = 82
+pub const ZWLR_OUTPUT_MANAGER_V1: u32 = 83
+pub const ZWLR_OUTPUT_HEAD_V1: u32 = 84
+pub const ZWLR_OUTPUT_MODE_V1: u32 = 85
+pub const ZWLR_OUTPUT_CONFIGURATION_V1: u32 = 86
+pub const ZWLR_OUTPUT_CONFIGURATION_HEAD_V1: u32 = 87
+pub const ZWLR_OUTPUT_POWER_MANAGER_V1: u32 = 88
+pub const ZWLR_OUTPUT_POWER_V1: u32 = 89
+pub const ZWLR_SCREENCOPY_MANAGER_V1: u32 = 90
+pub const ZWLR_SCREENCOPY_FRAME_V1: u32 = 91
+pub const XDG_ACTIVATION_V1: u32 = 92
+pub const XDG_ACTIVATION_TOKEN_V1: u32 = 93
+pub const ZXDG_DECORATION_MANAGER_V1: u32 = 94
+pub const ZXDG_TOPLEVEL_DECORATION_V1: u32 = 95
+pub const ZXDG_OUTPUT_MANAGER_V1: u32 = 96
+pub const ZXDG_OUTPUT_V1: u32 = 97
 
 /// Publishes every wl_interface to the shim. Call once, before any global.
 pub fn register() needs { Shim } {
-    let _ = Shim.proto(30)
+    let _ = Shim.proto(98)
     Shim.iface(0, c"wl_display", 1, 2, 2)
     Shim.msg(0, 0, c"sync", c"n", [2])
     Shim.msg(0, 1, c"get_registry", c"n", [1])
@@ -265,13 +333,405 @@ pub fn register() needs { Shim } {
     Shim.msg(29, 15, c"done", c"", [])
     Shim.msg(29, 16, c"closed", c"", [])
     Shim.msg(29, 17, c"parent", c"3?o", [29])
+    Shim.iface(30, c"wp_cursor_shape_manager_v1", 2, 3, 0)
+    Shim.msg(30, 0, c"destroy", c"", [])
+    Shim.msg(30, 1, c"get_pointer", c"no", [31, 15])
+    Shim.msg(30, 2, c"get_tablet_tool_v2", c"no", [31, 66])
+    Shim.iface(31, c"wp_cursor_shape_device_v1", 2, 2, 0)
+    Shim.msg(31, 0, c"destroy", c"", [])
+    Shim.msg(31, 1, c"set_shape", c"uu", [-1, -1])
+    Shim.iface(32, c"ext_data_control_manager_v1", 1, 3, 0)
+    Shim.msg(32, 0, c"create_data_source", c"n", [34])
+    Shim.msg(32, 1, c"get_data_device", c"no", [33, 14])
+    Shim.msg(32, 2, c"destroy", c"", [])
+    Shim.iface(33, c"ext_data_control_device_v1", 1, 3, 4)
+    Shim.msg(33, 0, c"set_selection", c"?o", [34])
+    Shim.msg(33, 1, c"destroy", c"", [])
+    Shim.msg(33, 2, c"set_primary_selection", c"?o", [34])
+    Shim.msg(33, 3, c"data_offer", c"n", [35])
+    Shim.msg(33, 4, c"selection", c"?o", [35])
+    Shim.msg(33, 5, c"finished", c"", [])
+    Shim.msg(33, 6, c"primary_selection", c"?o", [35])
+    Shim.iface(34, c"ext_data_control_source_v1", 1, 2, 2)
+    Shim.msg(34, 0, c"offer", c"s", [-1])
+    Shim.msg(34, 1, c"destroy", c"", [])
+    Shim.msg(34, 2, c"send", c"sh", [-1, -1])
+    Shim.msg(34, 3, c"cancelled", c"", [])
+    Shim.iface(35, c"ext_data_control_offer_v1", 1, 2, 1)
+    Shim.msg(35, 0, c"receive", c"sh", [-1, -1])
+    Shim.msg(35, 1, c"destroy", c"", [])
+    Shim.msg(35, 2, c"offer", c"s", [-1])
+    Shim.iface(36, c"ext_idle_notifier_v1", 2, 3, 0)
+    Shim.msg(36, 0, c"destroy", c"", [])
+    Shim.msg(36, 1, c"get_idle_notification", c"nuo", [37, -1, 14])
+    Shim.msg(36, 2, c"get_input_idle_notification", c"2nuo", [37, -1, 14])
+    Shim.iface(37, c"ext_idle_notification_v1", 2, 1, 2)
+    Shim.msg(37, 0, c"destroy", c"", [])
+    Shim.msg(37, 1, c"idled", c"", [])
+    Shim.msg(37, 2, c"resumed", c"", [])
+    Shim.iface(38, c"ext_session_lock_manager_v1", 1, 2, 0)
+    Shim.msg(38, 0, c"destroy", c"", [])
+    Shim.msg(38, 1, c"lock", c"n", [39])
+    Shim.iface(39, c"ext_session_lock_v1", 1, 3, 2)
+    Shim.msg(39, 0, c"destroy", c"", [])
+    Shim.msg(39, 1, c"get_lock_surface", c"noo", [40, 13, 18])
+    Shim.msg(39, 2, c"unlock_and_destroy", c"", [])
+    Shim.msg(39, 3, c"locked", c"", [])
+    Shim.msg(39, 4, c"finished", c"", [])
+    Shim.iface(40, c"ext_session_lock_surface_v1", 1, 2, 1)
+    Shim.msg(40, 0, c"destroy", c"", [])
+    Shim.msg(40, 1, c"ack_configure", c"u", [-1])
+    Shim.msg(40, 2, c"configure", c"uuu", [-1, -1, -1])
+    Shim.iface(41, c"wp_fractional_scale_manager_v1", 1, 2, 0)
+    Shim.msg(41, 0, c"destroy", c"", [])
+    Shim.msg(41, 1, c"get_fractional_scale", c"no", [42, 13])
+    Shim.iface(42, c"wp_fractional_scale_v1", 1, 1, 1)
+    Shim.msg(42, 0, c"destroy", c"", [])
+    Shim.msg(42, 1, c"preferred_scale", c"u", [-1])
+    Shim.iface(43, c"zwp_idle_inhibit_manager_v1", 1, 2, 0)
+    Shim.msg(43, 0, c"destroy", c"", [])
+    Shim.msg(43, 1, c"create_inhibitor", c"no", [44, 13])
+    Shim.iface(44, c"zwp_idle_inhibitor_v1", 1, 1, 0)
+    Shim.msg(44, 0, c"destroy", c"", [])
+    Shim.iface(45, c"zwp_keyboard_shortcuts_inhibit_manager_v1", 1, 2, 0)
+    Shim.msg(45, 0, c"destroy", c"", [])
+    Shim.msg(45, 1, c"inhibit_shortcuts", c"noo", [46, 13, 14])
+    Shim.iface(46, c"zwp_keyboard_shortcuts_inhibitor_v1", 1, 1, 2)
+    Shim.msg(46, 0, c"destroy", c"", [])
+    Shim.msg(46, 1, c"active", c"", [])
+    Shim.msg(46, 2, c"inactive", c"", [])
+    Shim.iface(47, c"zwp_linux_dmabuf_v1", 6, 4, 2)
+    Shim.msg(47, 0, c"destroy", c"", [])
+    Shim.msg(47, 1, c"create_params", c"n", [48])
+    Shim.msg(47, 2, c"get_default_feedback", c"4n", [49])
+    Shim.msg(47, 3, c"get_surface_feedback", c"4no", [49, 13])
+    Shim.msg(47, 4, c"format", c"u", [-1])
+    Shim.msg(47, 5, c"modifier", c"3uuu", [-1, -1, -1])
+    Shim.iface(48, c"zwp_linux_buffer_params_v1", 6, 5, 2)
+    Shim.msg(48, 0, c"destroy", c"", [])
+    Shim.msg(48, 1, c"add", c"huuuuu", [-1, -1, -1, -1, -1, -1])
+    Shim.msg(48, 2, c"create", c"iiuu", [-1, -1, -1, -1])
+    Shim.msg(48, 3, c"create_immed", c"2niiuu", [6, -1, -1, -1, -1])
+    Shim.msg(48, 4, c"set_sampling_device", c"6a", [-1])
+    Shim.msg(48, 5, c"created", c"n", [6])
+    Shim.msg(48, 6, c"failed", c"", [])
+    Shim.iface(49, c"zwp_linux_dmabuf_feedback_v1", 6, 1, 7)
+    Shim.msg(49, 0, c"destroy", c"", [])
+    Shim.msg(49, 1, c"done", c"", [])
+    Shim.msg(49, 2, c"format_table", c"hu", [-1, -1])
+    Shim.msg(49, 3, c"main_device", c"a", [-1])
+    Shim.msg(49, 4, c"tranche_done", c"", [])
+    Shim.msg(49, 5, c"tranche_target_device", c"a", [-1])
+    Shim.msg(49, 6, c"tranche_formats", c"a", [-1])
+    Shim.msg(49, 7, c"tranche_flags", c"u", [-1])
+    Shim.iface(50, c"zwp_pointer_constraints_v1", 1, 3, 0)
+    Shim.msg(50, 0, c"destroy", c"", [])
+    Shim.msg(50, 1, c"lock_pointer", c"noo?ou", [51, 13, 15, 19, -1])
+    Shim.msg(50, 2, c"confine_pointer", c"noo?ou", [52, 13, 15, 19, -1])
+    Shim.iface(51, c"zwp_locked_pointer_v1", 1, 3, 2)
+    Shim.msg(51, 0, c"destroy", c"", [])
+    Shim.msg(51, 1, c"set_cursor_position_hint", c"ff", [-1, -1])
+    Shim.msg(51, 2, c"set_region", c"?o", [19])
+    Shim.msg(51, 3, c"locked", c"", [])
+    Shim.msg(51, 4, c"unlocked", c"", [])
+    Shim.iface(52, c"zwp_confined_pointer_v1", 1, 2, 2)
+    Shim.msg(52, 0, c"destroy", c"", [])
+    Shim.msg(52, 1, c"set_region", c"?o", [19])
+    Shim.msg(52, 2, c"confined", c"", [])
+    Shim.msg(52, 3, c"unconfined", c"", [])
+    Shim.iface(53, c"wp_presentation", 3, 2, 1)
+    Shim.msg(53, 0, c"destroy", c"", [])
+    Shim.msg(53, 1, c"feedback", c"on", [13, 54])
+    Shim.msg(53, 2, c"clock_id", c"u", [-1])
+    Shim.iface(54, c"wp_presentation_feedback", 3, 0, 3)
+    Shim.msg(54, 0, c"sync_output", c"o", [18])
+    Shim.msg(54, 1, c"presented", c"uuuuuuu", [-1, -1, -1, -1, -1, -1, -1])
+    Shim.msg(54, 2, c"discarded", c"", [])
+    Shim.iface(55, c"zwp_primary_selection_device_manager_v1", 1, 3, 0)
+    Shim.msg(55, 0, c"create_source", c"n", [58])
+    Shim.msg(55, 1, c"get_device", c"no", [56, 14])
+    Shim.msg(55, 2, c"destroy", c"", [])
+    Shim.iface(56, c"zwp_primary_selection_device_v1", 1, 2, 2)
+    Shim.msg(56, 0, c"set_selection", c"?ou", [58, -1])
+    Shim.msg(56, 1, c"destroy", c"", [])
+    Shim.msg(56, 2, c"data_offer", c"n", [57])
+    Shim.msg(56, 3, c"selection", c"?o", [57])
+    Shim.iface(57, c"zwp_primary_selection_offer_v1", 1, 2, 1)
+    Shim.msg(57, 0, c"receive", c"sh", [-1, -1])
+    Shim.msg(57, 1, c"destroy", c"", [])
+    Shim.msg(57, 2, c"offer", c"s", [-1])
+    Shim.iface(58, c"zwp_primary_selection_source_v1", 1, 2, 2)
+    Shim.msg(58, 0, c"offer", c"s", [-1])
+    Shim.msg(58, 1, c"destroy", c"", [])
+    Shim.msg(58, 2, c"send", c"sh", [-1, -1])
+    Shim.msg(58, 3, c"cancelled", c"", [])
+    Shim.iface(59, c"zwp_relative_pointer_manager_v1", 1, 2, 0)
+    Shim.msg(59, 0, c"destroy", c"", [])
+    Shim.msg(59, 1, c"get_relative_pointer", c"no", [60, 15])
+    Shim.iface(60, c"zwp_relative_pointer_v1", 1, 1, 1)
+    Shim.msg(60, 0, c"destroy", c"", [])
+    Shim.msg(60, 1, c"relative_motion", c"uuffff", [-1, -1, -1, -1, -1, -1])
+    Shim.iface(61, c"org_kde_kwin_server_decoration_manager", 1, 1, 1)
+    Shim.msg(61, 0, c"create", c"no", [62, 13])
+    Shim.msg(61, 1, c"default_mode", c"u", [-1])
+    Shim.iface(62, c"org_kde_kwin_server_decoration", 1, 2, 1)
+    Shim.msg(62, 0, c"release", c"", [])
+    Shim.msg(62, 1, c"request_mode", c"u", [-1])
+    Shim.msg(62, 2, c"mode", c"u", [-1])
+    Shim.iface(63, c"wp_single_pixel_buffer_manager_v1", 1, 2, 0)
+    Shim.msg(63, 0, c"destroy", c"", [])
+    Shim.msg(63, 1, c"create_u32_rgba_buffer", c"nuuuu", [6, -1, -1, -1, -1])
+    Shim.iface(64, c"zwp_tablet_manager_v2", 2, 2, 0)
+    Shim.msg(64, 0, c"get_tablet_seat", c"no", [65, 14])
+    Shim.msg(64, 1, c"destroy", c"", [])
+    Shim.iface(65, c"zwp_tablet_seat_v2", 2, 1, 3)
+    Shim.msg(65, 0, c"destroy", c"", [])
+    Shim.msg(65, 1, c"tablet_added", c"n", [67])
+    Shim.msg(65, 2, c"tool_added", c"n", [66])
+    Shim.msg(65, 3, c"pad_added", c"n", [71])
+    Shim.iface(66, c"zwp_tablet_tool_v2", 2, 2, 19)
+    Shim.msg(66, 0, c"set_cursor", c"u?oii", [-1, 13, -1, -1])
+    Shim.msg(66, 1, c"destroy", c"", [])
+    Shim.msg(66, 2, c"type", c"u", [-1])
+    Shim.msg(66, 3, c"hardware_serial", c"uu", [-1, -1])
+    Shim.msg(66, 4, c"hardware_id_wacom", c"uu", [-1, -1])
+    Shim.msg(66, 5, c"capability", c"u", [-1])
+    Shim.msg(66, 6, c"done", c"", [])
+    Shim.msg(66, 7, c"removed", c"", [])
+    Shim.msg(66, 8, c"proximity_in", c"uoo", [-1, 67, 13])
+    Shim.msg(66, 9, c"proximity_out", c"", [])
+    Shim.msg(66, 10, c"down", c"u", [-1])
+    Shim.msg(66, 11, c"up", c"", [])
+    Shim.msg(66, 12, c"motion", c"ff", [-1, -1])
+    Shim.msg(66, 13, c"pressure", c"u", [-1])
+    Shim.msg(66, 14, c"distance", c"u", [-1])
+    Shim.msg(66, 15, c"tilt", c"ff", [-1, -1])
+    Shim.msg(66, 16, c"rotation", c"f", [-1])
+    Shim.msg(66, 17, c"slider", c"i", [-1])
+    Shim.msg(66, 18, c"wheel", c"fi", [-1, -1])
+    Shim.msg(66, 19, c"button", c"uuu", [-1, -1, -1])
+    Shim.msg(66, 20, c"frame", c"u", [-1])
+    Shim.iface(67, c"zwp_tablet_v2", 2, 1, 6)
+    Shim.msg(67, 0, c"destroy", c"", [])
+    Shim.msg(67, 1, c"name", c"s", [-1])
+    Shim.msg(67, 2, c"id", c"uu", [-1, -1])
+    Shim.msg(67, 3, c"path", c"s", [-1])
+    Shim.msg(67, 4, c"done", c"", [])
+    Shim.msg(67, 5, c"removed", c"", [])
+    Shim.msg(67, 6, c"bustype", c"2u", [-1])
+    Shim.iface(68, c"zwp_tablet_pad_ring_v2", 2, 2, 4)
+    Shim.msg(68, 0, c"set_feedback", c"su", [-1, -1])
+    Shim.msg(68, 1, c"destroy", c"", [])
+    Shim.msg(68, 2, c"source", c"u", [-1])
+    Shim.msg(68, 3, c"angle", c"f", [-1])
+    Shim.msg(68, 4, c"stop", c"", [])
+    Shim.msg(68, 5, c"frame", c"u", [-1])
+    Shim.iface(69, c"zwp_tablet_pad_strip_v2", 2, 2, 4)
+    Shim.msg(69, 0, c"set_feedback", c"su", [-1, -1])
+    Shim.msg(69, 1, c"destroy", c"", [])
+    Shim.msg(69, 2, c"source", c"u", [-1])
+    Shim.msg(69, 3, c"position", c"u", [-1])
+    Shim.msg(69, 4, c"stop", c"", [])
+    Shim.msg(69, 5, c"frame", c"u", [-1])
+    Shim.iface(70, c"zwp_tablet_pad_group_v2", 2, 1, 7)
+    Shim.msg(70, 0, c"destroy", c"", [])
+    Shim.msg(70, 1, c"buttons", c"a", [-1])
+    Shim.msg(70, 2, c"ring", c"n", [68])
+    Shim.msg(70, 3, c"strip", c"n", [69])
+    Shim.msg(70, 4, c"modes", c"u", [-1])
+    Shim.msg(70, 5, c"done", c"", [])
+    Shim.msg(70, 6, c"mode_switch", c"uuu", [-1, -1, -1])
+    Shim.msg(70, 7, c"dial", c"2n", [72])
+    Shim.iface(71, c"zwp_tablet_pad_v2", 2, 2, 8)
+    Shim.msg(71, 0, c"set_feedback", c"usu", [-1, -1, -1])
+    Shim.msg(71, 1, c"destroy", c"", [])
+    Shim.msg(71, 2, c"group", c"n", [70])
+    Shim.msg(71, 3, c"path", c"s", [-1])
+    Shim.msg(71, 4, c"buttons", c"u", [-1])
+    Shim.msg(71, 5, c"done", c"", [])
+    Shim.msg(71, 6, c"button", c"uuu", [-1, -1, -1])
+    Shim.msg(71, 7, c"enter", c"uoo", [-1, 67, 13])
+    Shim.msg(71, 8, c"leave", c"uo", [-1, 13])
+    Shim.msg(71, 9, c"removed", c"", [])
+    Shim.iface(72, c"zwp_tablet_pad_dial_v2", 2, 2, 2)
+    Shim.msg(72, 0, c"set_feedback", c"su", [-1, -1])
+    Shim.msg(72, 1, c"destroy", c"", [])
+    Shim.msg(72, 2, c"delta", c"i", [-1])
+    Shim.msg(72, 3, c"frame", c"u", [-1])
+    Shim.iface(73, c"wp_viewporter", 1, 2, 0)
+    Shim.msg(73, 0, c"destroy", c"", [])
+    Shim.msg(73, 1, c"get_viewport", c"no", [74, 13])
+    Shim.iface(74, c"wp_viewport", 1, 3, 0)
+    Shim.msg(74, 0, c"destroy", c"", [])
+    Shim.msg(74, 1, c"set_source", c"ffff", [-1, -1, -1, -1])
+    Shim.msg(74, 2, c"set_destination", c"ii", [-1, -1])
+    Shim.iface(75, c"zwlr_data_control_manager_v1", 2, 3, 0)
+    Shim.msg(75, 0, c"create_data_source", c"n", [77])
+    Shim.msg(75, 1, c"get_data_device", c"no", [76, 14])
+    Shim.msg(75, 2, c"destroy", c"", [])
+    Shim.iface(76, c"zwlr_data_control_device_v1", 2, 3, 4)
+    Shim.msg(76, 0, c"set_selection", c"?o", [77])
+    Shim.msg(76, 1, c"destroy", c"", [])
+    Shim.msg(76, 2, c"set_primary_selection", c"2?o", [77])
+    Shim.msg(76, 3, c"data_offer", c"n", [78])
+    Shim.msg(76, 4, c"selection", c"?o", [78])
+    Shim.msg(76, 5, c"finished", c"", [])
+    Shim.msg(76, 6, c"primary_selection", c"2?o", [78])
+    Shim.iface(77, c"zwlr_data_control_source_v1", 1, 2, 2)
+    Shim.msg(77, 0, c"offer", c"s", [-1])
+    Shim.msg(77, 1, c"destroy", c"", [])
+    Shim.msg(77, 2, c"send", c"sh", [-1, -1])
+    Shim.msg(77, 3, c"cancelled", c"", [])
+    Shim.iface(78, c"zwlr_data_control_offer_v1", 1, 2, 1)
+    Shim.msg(78, 0, c"receive", c"sh", [-1, -1])
+    Shim.msg(78, 1, c"destroy", c"", [])
+    Shim.msg(78, 2, c"offer", c"s", [-1])
+    Shim.iface(79, c"zwlr_gamma_control_manager_v1", 1, 2, 0)
+    Shim.msg(79, 0, c"get_gamma_control", c"no", [80, 18])
+    Shim.msg(79, 1, c"destroy", c"", [])
+    Shim.iface(80, c"zwlr_gamma_control_v1", 1, 2, 2)
+    Shim.msg(80, 0, c"set_gamma", c"h", [-1])
+    Shim.msg(80, 1, c"destroy", c"", [])
+    Shim.msg(80, 2, c"gamma_size", c"u", [-1])
+    Shim.msg(80, 3, c"failed", c"", [])
+    Shim.iface(81, c"zwlr_layer_shell_v1", 5, 2, 0)
+    Shim.msg(81, 0, c"get_layer_surface", c"no?ous", [82, 13, 18, -1, -1])
+    Shim.msg(81, 1, c"destroy", c"3", [])
+    Shim.iface(82, c"zwlr_layer_surface_v1", 5, 10, 2)
+    Shim.msg(82, 0, c"set_size", c"uu", [-1, -1])
+    Shim.msg(82, 1, c"set_anchor", c"u", [-1])
+    Shim.msg(82, 2, c"set_exclusive_zone", c"i", [-1])
+    Shim.msg(82, 3, c"set_margin", c"iiii", [-1, -1, -1, -1])
+    Shim.msg(82, 4, c"set_keyboard_interactivity", c"u", [-1])
+    Shim.msg(82, 5, c"get_popup", c"o", [27])
+    Shim.msg(82, 6, c"ack_configure", c"u", [-1])
+    Shim.msg(82, 7, c"destroy", c"", [])
+    Shim.msg(82, 8, c"set_layer", c"2u", [-1])
+    Shim.msg(82, 9, c"set_exclusive_edge", c"5u", [-1])
+    Shim.msg(82, 10, c"configure", c"uuu", [-1, -1, -1])
+    Shim.msg(82, 11, c"closed", c"", [])
+    Shim.iface(83, c"zwlr_output_manager_v1", 4, 2, 3)
+    Shim.msg(83, 0, c"create_configuration", c"nu", [86, -1])
+    Shim.msg(83, 1, c"stop", c"", [])
+    Shim.msg(83, 2, c"head", c"n", [84])
+    Shim.msg(83, 3, c"done", c"u", [-1])
+    Shim.msg(83, 4, c"finished", c"", [])
+    Shim.iface(84, c"zwlr_output_head_v1", 4, 1, 14)
+    Shim.msg(84, 0, c"release", c"3", [])
+    Shim.msg(84, 1, c"name", c"s", [-1])
+    Shim.msg(84, 2, c"description", c"s", [-1])
+    Shim.msg(84, 3, c"physical_size", c"ii", [-1, -1])
+    Shim.msg(84, 4, c"mode", c"n", [85])
+    Shim.msg(84, 5, c"enabled", c"i", [-1])
+    Shim.msg(84, 6, c"current_mode", c"o", [85])
+    Shim.msg(84, 7, c"position", c"ii", [-1, -1])
+    Shim.msg(84, 8, c"transform", c"i", [-1])
+    Shim.msg(84, 9, c"scale", c"f", [-1])
+    Shim.msg(84, 10, c"finished", c"", [])
+    Shim.msg(84, 11, c"make", c"2s", [-1])
+    Shim.msg(84, 12, c"model", c"2s", [-1])
+    Shim.msg(84, 13, c"serial_number", c"2s", [-1])
+    Shim.msg(84, 14, c"adaptive_sync", c"4u", [-1])
+    Shim.iface(85, c"zwlr_output_mode_v1", 3, 1, 4)
+    Shim.msg(85, 0, c"release", c"3", [])
+    Shim.msg(85, 1, c"size", c"ii", [-1, -1])
+    Shim.msg(85, 2, c"refresh", c"i", [-1])
+    Shim.msg(85, 3, c"preferred", c"", [])
+    Shim.msg(85, 4, c"finished", c"", [])
+    Shim.iface(86, c"zwlr_output_configuration_v1", 4, 5, 3)
+    Shim.msg(86, 0, c"enable_head", c"no", [87, 84])
+    Shim.msg(86, 1, c"disable_head", c"o", [84])
+    Shim.msg(86, 2, c"apply", c"", [])
+    Shim.msg(86, 3, c"test", c"", [])
+    Shim.msg(86, 4, c"destroy", c"", [])
+    Shim.msg(86, 5, c"succeeded", c"", [])
+    Shim.msg(86, 6, c"failed", c"", [])
+    Shim.msg(86, 7, c"cancelled", c"", [])
+    Shim.iface(87, c"zwlr_output_configuration_head_v1", 4, 6, 0)
+    Shim.msg(87, 0, c"set_mode", c"o", [85])
+    Shim.msg(87, 1, c"set_custom_mode", c"iii", [-1, -1, -1])
+    Shim.msg(87, 2, c"set_position", c"ii", [-1, -1])
+    Shim.msg(87, 3, c"set_transform", c"i", [-1])
+    Shim.msg(87, 4, c"set_scale", c"f", [-1])
+    Shim.msg(87, 5, c"set_adaptive_sync", c"4u", [-1])
+    Shim.iface(88, c"zwlr_output_power_manager_v1", 1, 2, 0)
+    Shim.msg(88, 0, c"get_output_power", c"no", [89, 18])
+    Shim.msg(88, 1, c"destroy", c"", [])
+    Shim.iface(89, c"zwlr_output_power_v1", 1, 2, 2)
+    Shim.msg(89, 0, c"set_mode", c"u", [-1])
+    Shim.msg(89, 1, c"destroy", c"", [])
+    Shim.msg(89, 2, c"mode", c"u", [-1])
+    Shim.msg(89, 3, c"failed", c"", [])
+    Shim.iface(90, c"zwlr_screencopy_manager_v1", 3, 3, 0)
+    Shim.msg(90, 0, c"capture_output", c"nio", [91, -1, 18])
+    Shim.msg(90, 1, c"capture_output_region", c"nioiiii", [91, -1, 18, -1, -1, -1, -1])
+    Shim.msg(90, 2, c"destroy", c"", [])
+    Shim.iface(91, c"zwlr_screencopy_frame_v1", 3, 3, 7)
+    Shim.msg(91, 0, c"copy", c"o", [6])
+    Shim.msg(91, 1, c"destroy", c"", [])
+    Shim.msg(91, 2, c"copy_with_damage", c"2o", [6])
+    Shim.msg(91, 3, c"buffer", c"uuuu", [-1, -1, -1, -1])
+    Shim.msg(91, 4, c"flags", c"u", [-1])
+    Shim.msg(91, 5, c"ready", c"uuu", [-1, -1, -1])
+    Shim.msg(91, 6, c"failed", c"", [])
+    Shim.msg(91, 7, c"damage", c"2uuuu", [-1, -1, -1, -1])
+    Shim.msg(91, 8, c"linux_dmabuf", c"3uuu", [-1, -1, -1])
+    Shim.msg(91, 9, c"buffer_done", c"3", [])
+    Shim.iface(92, c"xdg_activation_v1", 1, 3, 0)
+    Shim.msg(92, 0, c"destroy", c"", [])
+    Shim.msg(92, 1, c"get_activation_token", c"n", [93])
+    Shim.msg(92, 2, c"activate", c"so", [-1, 13])
+    Shim.iface(93, c"xdg_activation_token_v1", 1, 5, 1)
+    Shim.msg(93, 0, c"set_serial", c"uo", [-1, 14])
+    Shim.msg(93, 1, c"set_app_id", c"s", [-1])
+    Shim.msg(93, 2, c"set_surface", c"o", [13])
+    Shim.msg(93, 3, c"commit", c"", [])
+    Shim.msg(93, 4, c"destroy", c"", [])
+    Shim.msg(93, 5, c"done", c"s", [-1])
+    Shim.iface(94, c"zxdg_decoration_manager_v1", 2, 2, 0)
+    Shim.msg(94, 0, c"destroy", c"", [])
+    Shim.msg(94, 1, c"get_toplevel_decoration", c"no", [95, 26])
+    Shim.iface(95, c"zxdg_toplevel_decoration_v1", 2, 3, 1)
+    Shim.msg(95, 0, c"destroy", c"", [])
+    Shim.msg(95, 1, c"set_mode", c"u", [-1])
+    Shim.msg(95, 2, c"unset_mode", c"", [])
+    Shim.msg(95, 3, c"configure", c"u", [-1])
+    Shim.iface(96, c"zxdg_output_manager_v1", 3, 2, 0)
+    Shim.msg(96, 0, c"destroy", c"", [])
+    Shim.msg(96, 1, c"get_xdg_output", c"no", [97, 18])
+    Shim.iface(97, c"zxdg_output_v1", 3, 1, 5)
+    Shim.msg(97, 0, c"destroy", c"", [])
+    Shim.msg(97, 1, c"logical_position", c"ii", [-1, -1])
+    Shim.msg(97, 2, c"logical_size", c"ii", [-1, -1])
+    Shim.msg(97, 3, c"done", c"", [])
+    Shim.msg(97, 4, c"name", c"2s", [-1])
+    Shim.msg(97, 5, c"description", c"2s", [-1])
 }
 
 /// Closes the fds of a request nobody will decode.
 pub fn close_fds(iface: u32, op: u32, a: [u64]) needs { std.os.Libc } {
     match (iface, op) {
-        (5, 0) => std.os.close_quiet(std.os.from_raw(a[1].to_i32())),
-        (7, 1) => std.os.close_quiet(std.os.from_raw(a[1].to_i32())),
+        (5, 0) => {
+            std.os.close_quiet(std.os.from_raw(a[1].to_i32()))
+        },
+        (7, 1) => {
+            std.os.close_quiet(std.os.from_raw(a[1].to_i32()))
+        },
+        (35, 0) => {
+            std.os.close_quiet(std.os.from_raw(a[1].to_i32()))
+        },
+        (48, 1) => {
+            std.os.close_quiet(std.os.from_raw(a[0].to_i32()))
+        },
+        (57, 0) => {
+            std.os.close_quiet(std.os.from_raw(a[1].to_i32()))
+        },
+        (78, 0) => {
+            std.os.close_quiet(std.os.from_raw(a[1].to_i32()))
+        },
+        (80, 0) => {
+            std.os.close_quiet(std.os.from_raw(a[0].to_i32()))
+        },
         _ => {}
     }
 }
@@ -1612,4 +2072,2091 @@ pub fn ZwlrForeignToplevelHandleV1.send_closed(me: ZwlrForeignToplevelHandleV1) 
 pub fn ZwlrForeignToplevelHandleV1.send_parent(me: ZwlrForeignToplevelHandleV1, parent: Option<ZwlrForeignToplevelHandleV1>) needs { Shim } {
     let args: [u64; 1] = [if parent is .Some(v) { v.raw } else { 0 }]
     let _ = Shim.post(me.raw, 7, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct WpCursorShapeManagerV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum WpCursorShapeManagerV1Request {
+    Destroy
+    GetPointer { cursor_shape_device: WpCursorShapeDeviceV1, pointer: WlPointer }
+    GetTabletToolV2 { cursor_shape_device: WpCursorShapeDeviceV1, tablet_tool: ZwpTabletToolV2 }
+}
+
+pub fn WpCursorShapeManagerV1.decode(op: u32, a: [u64], b: [u8]) -> WpCursorShapeManagerV1Request fails { std.Malformed } {
+    match op {
+        0 => WpCursorShapeManagerV1Request.Destroy,
+        1 => WpCursorShapeManagerV1Request.GetPointer { cursor_shape_device: WpCursorShapeDeviceV1 { raw: a[0] }, pointer: WlPointer { raw: a[1] } },
+        2 => WpCursorShapeManagerV1Request.GetTabletToolV2 { cursor_shape_device: WpCursorShapeDeviceV1 { raw: a[0] }, tablet_tool: ZwpTabletToolV2 { raw: a[1] } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct WpCursorShapeDeviceV1 { pub raw: u64 }
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT: u32 = 1
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CONTEXT_MENU: u32 = 2
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_HELP: u32 = 3
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER: u32 = 4
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_PROGRESS: u32 = 5
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_WAIT: u32 = 6
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CELL: u32 = 7
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR: u32 = 8
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT: u32 = 9
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_VERTICAL_TEXT: u32 = 10
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALIAS: u32 = 11
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_COPY: u32 = 12
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_MOVE: u32 = 13
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NO_DROP: u32 = 14
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NOT_ALLOWED: u32 = 15
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRAB: u32 = 16
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING: u32 = 17
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_E_RESIZE: u32 = 18
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_N_RESIZE: u32 = 19
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NE_RESIZE: u32 = 20
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NW_RESIZE: u32 = 21
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_S_RESIZE: u32 = 22
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SE_RESIZE: u32 = 23
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SW_RESIZE: u32 = 24
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_W_RESIZE: u32 = 25
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE: u32 = 26
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE: u32 = 27
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NESW_RESIZE: u32 = 28
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NWSE_RESIZE: u32 = 29
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_COL_RESIZE: u32 = 30
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ROW_RESIZE: u32 = 31
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_SCROLL: u32 = 32
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ZOOM_IN: u32 = 33
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ZOOM_OUT: u32 = 34
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DND_ASK: u32 = 35
+pub const WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_RESIZE: u32 = 36
+pub const WP_CURSOR_SHAPE_DEVICE_V1_ERROR_INVALID_SHAPE: u32 = 1
+
+@derive(Copy)
+pub enum WpCursorShapeDeviceV1Request {
+    Destroy
+    SetShape { serial: u32, shape: u32 }
+}
+
+pub fn WpCursorShapeDeviceV1.decode(op: u32, a: [u64], b: [u8]) -> WpCursorShapeDeviceV1Request fails { std.Malformed } {
+    match op {
+        0 => WpCursorShapeDeviceV1Request.Destroy,
+        1 => WpCursorShapeDeviceV1Request.SetShape { serial: a[0].to_u32(), shape: a[1].to_u32() },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExtDataControlManagerV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ExtDataControlManagerV1Request {
+    CreateDataSource { id: ExtDataControlSourceV1 }
+    GetDataDevice { id: ExtDataControlDeviceV1, seat: WlSeat }
+    Destroy
+}
+
+pub fn ExtDataControlManagerV1.decode(op: u32, a: [u64], b: [u8]) -> ExtDataControlManagerV1Request fails { std.Malformed } {
+    match op {
+        0 => ExtDataControlManagerV1Request.CreateDataSource { id: ExtDataControlSourceV1 { raw: a[0] } },
+        1 => ExtDataControlManagerV1Request.GetDataDevice { id: ExtDataControlDeviceV1 { raw: a[0] }, seat: WlSeat { raw: a[1] } },
+        2 => ExtDataControlManagerV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExtDataControlDeviceV1 { pub raw: u64 }
+pub const EXT_DATA_CONTROL_DEVICE_V1_ERROR_USED_SOURCE: u32 = 1
+
+@derive(Copy)
+pub enum ExtDataControlDeviceV1Request {
+    SetSelection { source: Option<ExtDataControlSourceV1> }
+    Destroy
+    SetPrimarySelection { source: Option<ExtDataControlSourceV1> }
+}
+
+pub fn ExtDataControlDeviceV1.decode(op: u32, a: [u64], b: [u8]) -> ExtDataControlDeviceV1Request fails { std.Malformed } {
+    match op {
+        0 => ExtDataControlDeviceV1Request.SetSelection { source: if a[0] == 0 { .None } else { .Some(ExtDataControlSourceV1 { raw: a[0] }) } },
+        1 => ExtDataControlDeviceV1Request.Destroy,
+        2 => ExtDataControlDeviceV1Request.SetPrimarySelection { source: if a[0] == 0 { .None } else { .Some(ExtDataControlSourceV1 { raw: a[0] }) } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ExtDataControlDeviceV1.send_data_offer(me: ExtDataControlDeviceV1, id: ExtDataControlOfferV1) needs { Shim } {
+    let args: [u64; 1] = [id.raw]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ExtDataControlDeviceV1.send_selection(me: ExtDataControlDeviceV1, id: Option<ExtDataControlOfferV1>) needs { Shim } {
+    let args: [u64; 1] = [if id is .Some(v) { v.raw } else { 0 }]
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+pub fn ExtDataControlDeviceV1.send_finished(me: ExtDataControlDeviceV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 2, args, [])
+}
+
+pub fn ExtDataControlDeviceV1.send_primary_selection(me: ExtDataControlDeviceV1, id: Option<ExtDataControlOfferV1>) needs { Shim } {
+    let args: [u64; 1] = [if id is .Some(v) { v.raw } else { 0 }]
+    let _ = Shim.post(me.raw, 3, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExtDataControlSourceV1 { pub raw: u64 }
+pub const EXT_DATA_CONTROL_SOURCE_V1_ERROR_INVALID_OFFER: u32 = 1
+
+pub enum ExtDataControlSourceV1Request {
+    Offer { mime_type: str }
+    Destroy
+}
+
+pub fn ExtDataControlSourceV1.decode(op: u32, a: [u64], b: [u8]) -> ExtDataControlSourceV1Request fails { std.Malformed } {
+    match op {
+        0 => ExtDataControlSourceV1Request.Offer { mime_type: text(a[0], b)? },
+        1 => ExtDataControlSourceV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ExtDataControlSourceV1.send_send(me: ExtDataControlSourceV1, mime_type: str, fd: i32) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 2] = [put_text(mut b, mime_type), fd.to_i64().to_u64()]
+    let _ = Shim.post(me.raw, 0, args, b.view_of())
+}
+
+pub fn ExtDataControlSourceV1.send_cancelled(me: ExtDataControlSourceV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExtDataControlOfferV1 { pub raw: u64 }
+
+pub enum ExtDataControlOfferV1Request {
+    Receive { mime_type: str, fd: i32 }
+    Destroy
+}
+
+pub fn ExtDataControlOfferV1.decode(op: u32, a: [u64], b: [u8]) -> ExtDataControlOfferV1Request fails { std.Malformed } {
+    match op {
+        0 => ExtDataControlOfferV1Request.Receive { mime_type: text(a[0], b)?, fd: a[1].to_i32() },
+        1 => ExtDataControlOfferV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ExtDataControlOfferV1.send_offer(me: ExtDataControlOfferV1, mime_type: str) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_text(mut b, mime_type)]
+    let _ = Shim.post(me.raw, 0, args, b.view_of())
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExtIdleNotifierV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ExtIdleNotifierV1Request {
+    Destroy
+    GetIdleNotification { id: ExtIdleNotificationV1, timeout: u32, seat: WlSeat }
+    GetInputIdleNotification { id: ExtIdleNotificationV1, timeout: u32, seat: WlSeat }
+}
+
+pub fn ExtIdleNotifierV1.decode(op: u32, a: [u64], b: [u8]) -> ExtIdleNotifierV1Request fails { std.Malformed } {
+    match op {
+        0 => ExtIdleNotifierV1Request.Destroy,
+        1 => ExtIdleNotifierV1Request.GetIdleNotification { id: ExtIdleNotificationV1 { raw: a[0] }, timeout: a[1].to_u32(), seat: WlSeat { raw: a[2] } },
+        2 => ExtIdleNotifierV1Request.GetInputIdleNotification { id: ExtIdleNotificationV1 { raw: a[0] }, timeout: a[1].to_u32(), seat: WlSeat { raw: a[2] } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExtIdleNotificationV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ExtIdleNotificationV1Request {
+    Destroy
+}
+
+pub fn ExtIdleNotificationV1.decode(op: u32, a: [u64], b: [u8]) -> ExtIdleNotificationV1Request fails { std.Malformed } {
+    match op {
+        0 => ExtIdleNotificationV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ExtIdleNotificationV1.send_idled(me: ExtIdleNotificationV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ExtIdleNotificationV1.send_resumed(me: ExtIdleNotificationV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExtSessionLockManagerV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ExtSessionLockManagerV1Request {
+    Destroy
+    Lock { id: ExtSessionLockV1 }
+}
+
+pub fn ExtSessionLockManagerV1.decode(op: u32, a: [u64], b: [u8]) -> ExtSessionLockManagerV1Request fails { std.Malformed } {
+    match op {
+        0 => ExtSessionLockManagerV1Request.Destroy,
+        1 => ExtSessionLockManagerV1Request.Lock { id: ExtSessionLockV1 { raw: a[0] } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExtSessionLockV1 { pub raw: u64 }
+pub const EXT_SESSION_LOCK_V1_ERROR_INVALID_DESTROY: u32 = 0
+pub const EXT_SESSION_LOCK_V1_ERROR_INVALID_UNLOCK: u32 = 1
+pub const EXT_SESSION_LOCK_V1_ERROR_ROLE: u32 = 2
+pub const EXT_SESSION_LOCK_V1_ERROR_DUPLICATE_OUTPUT: u32 = 3
+pub const EXT_SESSION_LOCK_V1_ERROR_ALREADY_CONSTRUCTED: u32 = 4
+
+@derive(Copy)
+pub enum ExtSessionLockV1Request {
+    Destroy
+    GetLockSurface { id: ExtSessionLockSurfaceV1, surface: WlSurface, output: WlOutput }
+    UnlockAndDestroy
+}
+
+pub fn ExtSessionLockV1.decode(op: u32, a: [u64], b: [u8]) -> ExtSessionLockV1Request fails { std.Malformed } {
+    match op {
+        0 => ExtSessionLockV1Request.Destroy,
+        1 => ExtSessionLockV1Request.GetLockSurface { id: ExtSessionLockSurfaceV1 { raw: a[0] }, surface: WlSurface { raw: a[1] }, output: WlOutput { raw: a[2] } },
+        2 => ExtSessionLockV1Request.UnlockAndDestroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ExtSessionLockV1.send_locked(me: ExtSessionLockV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ExtSessionLockV1.send_finished(me: ExtSessionLockV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ExtSessionLockSurfaceV1 { pub raw: u64 }
+pub const EXT_SESSION_LOCK_SURFACE_V1_ERROR_COMMIT_BEFORE_FIRST_ACK: u32 = 0
+pub const EXT_SESSION_LOCK_SURFACE_V1_ERROR_NULL_BUFFER: u32 = 1
+pub const EXT_SESSION_LOCK_SURFACE_V1_ERROR_DIMENSIONS_MISMATCH: u32 = 2
+pub const EXT_SESSION_LOCK_SURFACE_V1_ERROR_INVALID_SERIAL: u32 = 3
+
+@derive(Copy)
+pub enum ExtSessionLockSurfaceV1Request {
+    Destroy
+    AckConfigure { serial: u32 }
+}
+
+pub fn ExtSessionLockSurfaceV1.decode(op: u32, a: [u64], b: [u8]) -> ExtSessionLockSurfaceV1Request fails { std.Malformed } {
+    match op {
+        0 => ExtSessionLockSurfaceV1Request.Destroy,
+        1 => ExtSessionLockSurfaceV1Request.AckConfigure { serial: a[0].to_u32() },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ExtSessionLockSurfaceV1.send_configure(me: ExtSessionLockSurfaceV1, serial: u32, width: u32, height: u32) needs { Shim } {
+    let args: [u64; 3] = [serial.to_u64(), width.to_u64(), height.to_u64()]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct WpFractionalScaleManagerV1 { pub raw: u64 }
+pub const WP_FRACTIONAL_SCALE_MANAGER_V1_ERROR_FRACTIONAL_SCALE_EXISTS: u32 = 0
+
+@derive(Copy)
+pub enum WpFractionalScaleManagerV1Request {
+    Destroy
+    GetFractionalScale { id: WpFractionalScaleV1, surface: WlSurface }
+}
+
+pub fn WpFractionalScaleManagerV1.decode(op: u32, a: [u64], b: [u8]) -> WpFractionalScaleManagerV1Request fails { std.Malformed } {
+    match op {
+        0 => WpFractionalScaleManagerV1Request.Destroy,
+        1 => WpFractionalScaleManagerV1Request.GetFractionalScale { id: WpFractionalScaleV1 { raw: a[0] }, surface: WlSurface { raw: a[1] } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct WpFractionalScaleV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum WpFractionalScaleV1Request {
+    Destroy
+}
+
+pub fn WpFractionalScaleV1.decode(op: u32, a: [u64], b: [u8]) -> WpFractionalScaleV1Request fails { std.Malformed } {
+    match op {
+        0 => WpFractionalScaleV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn WpFractionalScaleV1.send_preferred_scale(me: WpFractionalScaleV1, scale: u32) needs { Shim } {
+    let args: [u64; 1] = [scale.to_u64()]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpIdleInhibitManagerV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ZwpIdleInhibitManagerV1Request {
+    Destroy
+    CreateInhibitor { id: ZwpIdleInhibitorV1, surface: WlSurface }
+}
+
+pub fn ZwpIdleInhibitManagerV1.decode(op: u32, a: [u64], b: [u8]) -> ZwpIdleInhibitManagerV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwpIdleInhibitManagerV1Request.Destroy,
+        1 => ZwpIdleInhibitManagerV1Request.CreateInhibitor { id: ZwpIdleInhibitorV1 { raw: a[0] }, surface: WlSurface { raw: a[1] } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpIdleInhibitorV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ZwpIdleInhibitorV1Request {
+    Destroy
+}
+
+pub fn ZwpIdleInhibitorV1.decode(op: u32, a: [u64], b: [u8]) -> ZwpIdleInhibitorV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwpIdleInhibitorV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpKeyboardShortcutsInhibitManagerV1 { pub raw: u64 }
+pub const ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1_ERROR_ALREADY_INHIBITED: u32 = 0
+
+@derive(Copy)
+pub enum ZwpKeyboardShortcutsInhibitManagerV1Request {
+    Destroy
+    InhibitShortcuts { id: ZwpKeyboardShortcutsInhibitorV1, surface: WlSurface, seat: WlSeat }
+}
+
+pub fn ZwpKeyboardShortcutsInhibitManagerV1.decode(op: u32, a: [u64], b: [u8]) -> ZwpKeyboardShortcutsInhibitManagerV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwpKeyboardShortcutsInhibitManagerV1Request.Destroy,
+        1 => ZwpKeyboardShortcutsInhibitManagerV1Request.InhibitShortcuts { id: ZwpKeyboardShortcutsInhibitorV1 { raw: a[0] }, surface: WlSurface { raw: a[1] }, seat: WlSeat { raw: a[2] } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpKeyboardShortcutsInhibitorV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ZwpKeyboardShortcutsInhibitorV1Request {
+    Destroy
+}
+
+pub fn ZwpKeyboardShortcutsInhibitorV1.decode(op: u32, a: [u64], b: [u8]) -> ZwpKeyboardShortcutsInhibitorV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwpKeyboardShortcutsInhibitorV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwpKeyboardShortcutsInhibitorV1.send_active(me: ZwpKeyboardShortcutsInhibitorV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ZwpKeyboardShortcutsInhibitorV1.send_inactive(me: ZwpKeyboardShortcutsInhibitorV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpLinuxDmabufV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ZwpLinuxDmabufV1Request {
+    Destroy
+    CreateParams { params_id: ZwpLinuxBufferParamsV1 }
+    GetDefaultFeedback { id: ZwpLinuxDmabufFeedbackV1 }
+    GetSurfaceFeedback { id: ZwpLinuxDmabufFeedbackV1, surface: WlSurface }
+}
+
+pub fn ZwpLinuxDmabufV1.decode(op: u32, a: [u64], b: [u8]) -> ZwpLinuxDmabufV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwpLinuxDmabufV1Request.Destroy,
+        1 => ZwpLinuxDmabufV1Request.CreateParams { params_id: ZwpLinuxBufferParamsV1 { raw: a[0] } },
+        2 => ZwpLinuxDmabufV1Request.GetDefaultFeedback { id: ZwpLinuxDmabufFeedbackV1 { raw: a[0] } },
+        3 => ZwpLinuxDmabufV1Request.GetSurfaceFeedback { id: ZwpLinuxDmabufFeedbackV1 { raw: a[0] }, surface: WlSurface { raw: a[1] } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwpLinuxDmabufV1.send_format(me: ZwpLinuxDmabufV1, format: u32) needs { Shim } {
+    let args: [u64; 1] = [format.to_u64()]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ZwpLinuxDmabufV1.send_modifier(me: ZwpLinuxDmabufV1, format: u32, modifier_hi: u32, modifier_lo: u32) needs { Shim } {
+    let args: [u64; 3] = [format.to_u64(), modifier_hi.to_u64(), modifier_lo.to_u64()]
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpLinuxBufferParamsV1 { pub raw: u64 }
+pub const ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED: u32 = 0
+pub const ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_IDX: u32 = 1
+pub const ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_SET: u32 = 2
+pub const ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INCOMPLETE: u32 = 3
+pub const ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_FORMAT: u32 = 4
+pub const ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_DIMENSIONS: u32 = 5
+pub const ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_OUT_OF_BOUNDS: u32 = 6
+pub const ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_WL_BUFFER: u32 = 7
+pub const ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_DEV_T_SIZE: u32 = 8
+pub const ZWP_LINUX_BUFFER_PARAMS_V1_FLAGS_Y_INVERT: u32 = 1
+pub const ZWP_LINUX_BUFFER_PARAMS_V1_FLAGS_INTERLACED: u32 = 2
+pub const ZWP_LINUX_BUFFER_PARAMS_V1_FLAGS_BOTTOM_FIRST: u32 = 4
+
+pub enum ZwpLinuxBufferParamsV1Request {
+    Destroy
+    Add { fd: i32, plane_idx: u32, offset: u32, stride: u32, modifier_hi: u32, modifier_lo: u32 }
+    Create { width: i32, height: i32, format: u32, flags: u32 }
+    CreateImmed { buffer_id: WlBuffer, width: i32, height: i32, format: u32, flags: u32 }
+    SetSamplingDevice { device: Vec<u8> }
+}
+
+pub fn ZwpLinuxBufferParamsV1.decode(op: u32, a: [u64], b: [u8]) -> ZwpLinuxBufferParamsV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwpLinuxBufferParamsV1Request.Destroy,
+        1 => ZwpLinuxBufferParamsV1Request.Add { fd: a[0].to_i32(), plane_idx: a[1].to_u32(), offset: a[2].to_u32(), stride: a[3].to_u32(), modifier_hi: a[4].to_u32(), modifier_lo: a[5].to_u32() },
+        2 => ZwpLinuxBufferParamsV1Request.Create { width: a[0].to_i32(), height: a[1].to_i32(), format: a[2].to_u32(), flags: a[3].to_u32() },
+        3 => ZwpLinuxBufferParamsV1Request.CreateImmed { buffer_id: WlBuffer { raw: a[0] }, width: a[1].to_i32(), height: a[2].to_i32(), format: a[3].to_u32(), flags: a[4].to_u32() },
+        4 => ZwpLinuxBufferParamsV1Request.SetSamplingDevice { device: blob(a[0], b) },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwpLinuxBufferParamsV1.send_created(me: ZwpLinuxBufferParamsV1, buffer: WlBuffer) needs { Shim } {
+    let args: [u64; 1] = [buffer.raw]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ZwpLinuxBufferParamsV1.send_failed(me: ZwpLinuxBufferParamsV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpLinuxDmabufFeedbackV1 { pub raw: u64 }
+pub const ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT: u32 = 1
+pub const ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING: u32 = 2
+
+@derive(Copy)
+pub enum ZwpLinuxDmabufFeedbackV1Request {
+    Destroy
+}
+
+pub fn ZwpLinuxDmabufFeedbackV1.decode(op: u32, a: [u64], b: [u8]) -> ZwpLinuxDmabufFeedbackV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwpLinuxDmabufFeedbackV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwpLinuxDmabufFeedbackV1.send_done(me: ZwpLinuxDmabufFeedbackV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ZwpLinuxDmabufFeedbackV1.send_format_table(me: ZwpLinuxDmabufFeedbackV1, fd: i32, size: u32) needs { Shim } {
+    let args: [u64; 2] = [fd.to_i64().to_u64(), size.to_u64()]
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+pub fn ZwpLinuxDmabufFeedbackV1.send_main_device(me: ZwpLinuxDmabufFeedbackV1, device: [u8]) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_blob(mut b, device)]
+    let _ = Shim.post(me.raw, 2, args, b.view_of())
+}
+
+pub fn ZwpLinuxDmabufFeedbackV1.send_tranche_done(me: ZwpLinuxDmabufFeedbackV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 3, args, [])
+}
+
+pub fn ZwpLinuxDmabufFeedbackV1.send_tranche_target_device(me: ZwpLinuxDmabufFeedbackV1, device: [u8]) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_blob(mut b, device)]
+    let _ = Shim.post(me.raw, 4, args, b.view_of())
+}
+
+pub fn ZwpLinuxDmabufFeedbackV1.send_tranche_formats(me: ZwpLinuxDmabufFeedbackV1, indices: [u8]) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_blob(mut b, indices)]
+    let _ = Shim.post(me.raw, 5, args, b.view_of())
+}
+
+pub fn ZwpLinuxDmabufFeedbackV1.send_tranche_flags(me: ZwpLinuxDmabufFeedbackV1, flags: u32) needs { Shim } {
+    let args: [u64; 1] = [flags.to_u64()]
+    let _ = Shim.post(me.raw, 6, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpPointerConstraintsV1 { pub raw: u64 }
+pub const ZWP_POINTER_CONSTRAINTS_V1_ERROR_ALREADY_CONSTRAINED: u32 = 1
+pub const ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT: u32 = 1
+pub const ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT: u32 = 2
+
+@derive(Copy)
+pub enum ZwpPointerConstraintsV1Request {
+    Destroy
+    LockPointer { id: ZwpLockedPointerV1, surface: WlSurface, pointer: WlPointer, r#region: Option<WlRegion>, lifetime: u32 }
+    ConfinePointer { id: ZwpConfinedPointerV1, surface: WlSurface, pointer: WlPointer, r#region: Option<WlRegion>, lifetime: u32 }
+}
+
+pub fn ZwpPointerConstraintsV1.decode(op: u32, a: [u64], b: [u8]) -> ZwpPointerConstraintsV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwpPointerConstraintsV1Request.Destroy,
+        1 => ZwpPointerConstraintsV1Request.LockPointer { id: ZwpLockedPointerV1 { raw: a[0] }, surface: WlSurface { raw: a[1] }, pointer: WlPointer { raw: a[2] }, r#region: if a[3] == 0 { .None } else { .Some(WlRegion { raw: a[3] }) }, lifetime: a[4].to_u32() },
+        2 => ZwpPointerConstraintsV1Request.ConfinePointer { id: ZwpConfinedPointerV1 { raw: a[0] }, surface: WlSurface { raw: a[1] }, pointer: WlPointer { raw: a[2] }, r#region: if a[3] == 0 { .None } else { .Some(WlRegion { raw: a[3] }) }, lifetime: a[4].to_u32() },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpLockedPointerV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ZwpLockedPointerV1Request {
+    Destroy
+    SetCursorPositionHint { surface_x: i32, surface_y: i32 }
+    SetRegion { r#region: Option<WlRegion> }
+}
+
+pub fn ZwpLockedPointerV1.decode(op: u32, a: [u64], b: [u8]) -> ZwpLockedPointerV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwpLockedPointerV1Request.Destroy,
+        1 => ZwpLockedPointerV1Request.SetCursorPositionHint { surface_x: a[0].to_i32(), surface_y: a[1].to_i32() },
+        2 => ZwpLockedPointerV1Request.SetRegion { r#region: if a[0] == 0 { .None } else { .Some(WlRegion { raw: a[0] }) } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwpLockedPointerV1.send_locked(me: ZwpLockedPointerV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ZwpLockedPointerV1.send_unlocked(me: ZwpLockedPointerV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpConfinedPointerV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ZwpConfinedPointerV1Request {
+    Destroy
+    SetRegion { r#region: Option<WlRegion> }
+}
+
+pub fn ZwpConfinedPointerV1.decode(op: u32, a: [u64], b: [u8]) -> ZwpConfinedPointerV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwpConfinedPointerV1Request.Destroy,
+        1 => ZwpConfinedPointerV1Request.SetRegion { r#region: if a[0] == 0 { .None } else { .Some(WlRegion { raw: a[0] }) } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwpConfinedPointerV1.send_confined(me: ZwpConfinedPointerV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ZwpConfinedPointerV1.send_unconfined(me: ZwpConfinedPointerV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct WpPresentation { pub raw: u64 }
+pub const WP_PRESENTATION_ERROR_INVALID_TIMESTAMP: u32 = 0
+pub const WP_PRESENTATION_ERROR_INVALID_FLAG: u32 = 1
+
+@derive(Copy)
+pub enum WpPresentationRequest {
+    Destroy
+    Feedback { surface: WlSurface, callback: WpPresentationFeedback }
+}
+
+pub fn WpPresentation.decode(op: u32, a: [u64], b: [u8]) -> WpPresentationRequest fails { std.Malformed } {
+    match op {
+        0 => WpPresentationRequest.Destroy,
+        1 => WpPresentationRequest.Feedback { surface: WlSurface { raw: a[0] }, callback: WpPresentationFeedback { raw: a[1] } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn WpPresentation.send_clock_id(me: WpPresentation, clk_id: u32) needs { Shim } {
+    let args: [u64; 1] = [clk_id.to_u64()]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct WpPresentationFeedback { pub raw: u64 }
+pub const WP_PRESENTATION_FEEDBACK_KIND_VSYNC: u32 = 0x1
+pub const WP_PRESENTATION_FEEDBACK_KIND_HW_CLOCK: u32 = 0x2
+pub const WP_PRESENTATION_FEEDBACK_KIND_HW_COMPLETION: u32 = 0x4
+pub const WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY: u32 = 0x8
+pub const WP_PRESENTATION_FEEDBACK_KIND_FIXED_RATE: u32 = 0x10
+pub const WP_PRESENTATION_FEEDBACK_KIND_VARIABLE_RATE: u32 = 0x20
+
+pub fn WpPresentationFeedback.send_sync_output(me: WpPresentationFeedback, output: WlOutput) needs { Shim } {
+    let args: [u64; 1] = [output.raw]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn WpPresentationFeedback.send_presented(me: WpPresentationFeedback, tv_sec_hi: u32, tv_sec_lo: u32, tv_nsec: u32, refresh: u32, seq_hi: u32, seq_lo: u32, flags: u32) needs { Shim } {
+    let args: [u64; 7] = [tv_sec_hi.to_u64(), tv_sec_lo.to_u64(), tv_nsec.to_u64(), refresh.to_u64(), seq_hi.to_u64(), seq_lo.to_u64(), flags.to_u64()]
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+pub fn WpPresentationFeedback.send_discarded(me: WpPresentationFeedback) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 2, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpPrimarySelectionDeviceManagerV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ZwpPrimarySelectionDeviceManagerV1Request {
+    CreateSource { id: ZwpPrimarySelectionSourceV1 }
+    GetDevice { id: ZwpPrimarySelectionDeviceV1, seat: WlSeat }
+    Destroy
+}
+
+pub fn ZwpPrimarySelectionDeviceManagerV1.decode(op: u32, a: [u64], b: [u8]) -> ZwpPrimarySelectionDeviceManagerV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwpPrimarySelectionDeviceManagerV1Request.CreateSource { id: ZwpPrimarySelectionSourceV1 { raw: a[0] } },
+        1 => ZwpPrimarySelectionDeviceManagerV1Request.GetDevice { id: ZwpPrimarySelectionDeviceV1 { raw: a[0] }, seat: WlSeat { raw: a[1] } },
+        2 => ZwpPrimarySelectionDeviceManagerV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpPrimarySelectionDeviceV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ZwpPrimarySelectionDeviceV1Request {
+    SetSelection { source: Option<ZwpPrimarySelectionSourceV1>, serial: u32 }
+    Destroy
+}
+
+pub fn ZwpPrimarySelectionDeviceV1.decode(op: u32, a: [u64], b: [u8]) -> ZwpPrimarySelectionDeviceV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwpPrimarySelectionDeviceV1Request.SetSelection { source: if a[0] == 0 { .None } else { .Some(ZwpPrimarySelectionSourceV1 { raw: a[0] }) }, serial: a[1].to_u32() },
+        1 => ZwpPrimarySelectionDeviceV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwpPrimarySelectionDeviceV1.send_data_offer(me: ZwpPrimarySelectionDeviceV1, offer: ZwpPrimarySelectionOfferV1) needs { Shim } {
+    let args: [u64; 1] = [offer.raw]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ZwpPrimarySelectionDeviceV1.send_selection(me: ZwpPrimarySelectionDeviceV1, id: Option<ZwpPrimarySelectionOfferV1>) needs { Shim } {
+    let args: [u64; 1] = [if id is .Some(v) { v.raw } else { 0 }]
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpPrimarySelectionOfferV1 { pub raw: u64 }
+
+pub enum ZwpPrimarySelectionOfferV1Request {
+    Receive { mime_type: str, fd: i32 }
+    Destroy
+}
+
+pub fn ZwpPrimarySelectionOfferV1.decode(op: u32, a: [u64], b: [u8]) -> ZwpPrimarySelectionOfferV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwpPrimarySelectionOfferV1Request.Receive { mime_type: text(a[0], b)?, fd: a[1].to_i32() },
+        1 => ZwpPrimarySelectionOfferV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwpPrimarySelectionOfferV1.send_offer(me: ZwpPrimarySelectionOfferV1, mime_type: str) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_text(mut b, mime_type)]
+    let _ = Shim.post(me.raw, 0, args, b.view_of())
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpPrimarySelectionSourceV1 { pub raw: u64 }
+
+pub enum ZwpPrimarySelectionSourceV1Request {
+    Offer { mime_type: str }
+    Destroy
+}
+
+pub fn ZwpPrimarySelectionSourceV1.decode(op: u32, a: [u64], b: [u8]) -> ZwpPrimarySelectionSourceV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwpPrimarySelectionSourceV1Request.Offer { mime_type: text(a[0], b)? },
+        1 => ZwpPrimarySelectionSourceV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwpPrimarySelectionSourceV1.send_send(me: ZwpPrimarySelectionSourceV1, mime_type: str, fd: i32) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 2] = [put_text(mut b, mime_type), fd.to_i64().to_u64()]
+    let _ = Shim.post(me.raw, 0, args, b.view_of())
+}
+
+pub fn ZwpPrimarySelectionSourceV1.send_cancelled(me: ZwpPrimarySelectionSourceV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpRelativePointerManagerV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ZwpRelativePointerManagerV1Request {
+    Destroy
+    GetRelativePointer { id: ZwpRelativePointerV1, pointer: WlPointer }
+}
+
+pub fn ZwpRelativePointerManagerV1.decode(op: u32, a: [u64], b: [u8]) -> ZwpRelativePointerManagerV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwpRelativePointerManagerV1Request.Destroy,
+        1 => ZwpRelativePointerManagerV1Request.GetRelativePointer { id: ZwpRelativePointerV1 { raw: a[0] }, pointer: WlPointer { raw: a[1] } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpRelativePointerV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ZwpRelativePointerV1Request {
+    Destroy
+}
+
+pub fn ZwpRelativePointerV1.decode(op: u32, a: [u64], b: [u8]) -> ZwpRelativePointerV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwpRelativePointerV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwpRelativePointerV1.send_relative_motion(me: ZwpRelativePointerV1, utime_hi: u32, utime_lo: u32, dx: i32, dy: i32, dx_unaccel: i32, dy_unaccel: i32) needs { Shim } {
+    let args: [u64; 6] = [utime_hi.to_u64(), utime_lo.to_u64(), dx.to_i64().to_u64(), dy.to_i64().to_u64(), dx_unaccel.to_i64().to_u64(), dy_unaccel.to_i64().to_u64()]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct OrgKdeKwinServerDecorationManager { pub raw: u64 }
+pub const ORG_KDE_KWIN_SERVER_DECORATION_MANAGER_MODE_NONE: u32 = 0
+pub const ORG_KDE_KWIN_SERVER_DECORATION_MANAGER_MODE_CLIENT: u32 = 1
+pub const ORG_KDE_KWIN_SERVER_DECORATION_MANAGER_MODE_SERVER: u32 = 2
+
+@derive(Copy)
+pub enum OrgKdeKwinServerDecorationManagerRequest {
+    Create { id: OrgKdeKwinServerDecoration, surface: WlSurface }
+}
+
+pub fn OrgKdeKwinServerDecorationManager.decode(op: u32, a: [u64], b: [u8]) -> OrgKdeKwinServerDecorationManagerRequest fails { std.Malformed } {
+    match op {
+        0 => OrgKdeKwinServerDecorationManagerRequest.Create { id: OrgKdeKwinServerDecoration { raw: a[0] }, surface: WlSurface { raw: a[1] } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn OrgKdeKwinServerDecorationManager.send_default_mode(me: OrgKdeKwinServerDecorationManager, mode: u32) needs { Shim } {
+    let args: [u64; 1] = [mode.to_u64()]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct OrgKdeKwinServerDecoration { pub raw: u64 }
+pub const ORG_KDE_KWIN_SERVER_DECORATION_MODE_NONE: u32 = 0
+pub const ORG_KDE_KWIN_SERVER_DECORATION_MODE_CLIENT: u32 = 1
+pub const ORG_KDE_KWIN_SERVER_DECORATION_MODE_SERVER: u32 = 2
+
+@derive(Copy)
+pub enum OrgKdeKwinServerDecorationRequest {
+    Release
+    RequestMode { mode: u32 }
+}
+
+pub fn OrgKdeKwinServerDecoration.decode(op: u32, a: [u64], b: [u8]) -> OrgKdeKwinServerDecorationRequest fails { std.Malformed } {
+    match op {
+        0 => OrgKdeKwinServerDecorationRequest.Release,
+        1 => OrgKdeKwinServerDecorationRequest.RequestMode { mode: a[0].to_u32() },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn OrgKdeKwinServerDecoration.send_mode(me: OrgKdeKwinServerDecoration, mode: u32) needs { Shim } {
+    let args: [u64; 1] = [mode.to_u64()]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct WpSinglePixelBufferManagerV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum WpSinglePixelBufferManagerV1Request {
+    Destroy
+    CreateU32RgbaBuffer { id: WlBuffer, r: u32, g: u32, b: u32, a: u32 }
+}
+
+pub fn WpSinglePixelBufferManagerV1.decode(op: u32, a: [u64], b: [u8]) -> WpSinglePixelBufferManagerV1Request fails { std.Malformed } {
+    match op {
+        0 => WpSinglePixelBufferManagerV1Request.Destroy,
+        1 => WpSinglePixelBufferManagerV1Request.CreateU32RgbaBuffer { id: WlBuffer { raw: a[0] }, r: a[1].to_u32(), g: a[2].to_u32(), b: a[3].to_u32(), a: a[4].to_u32() },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpTabletManagerV2 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ZwpTabletManagerV2Request {
+    GetTabletSeat { tablet_seat: ZwpTabletSeatV2, seat: WlSeat }
+    Destroy
+}
+
+pub fn ZwpTabletManagerV2.decode(op: u32, a: [u64], b: [u8]) -> ZwpTabletManagerV2Request fails { std.Malformed } {
+    match op {
+        0 => ZwpTabletManagerV2Request.GetTabletSeat { tablet_seat: ZwpTabletSeatV2 { raw: a[0] }, seat: WlSeat { raw: a[1] } },
+        1 => ZwpTabletManagerV2Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpTabletSeatV2 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ZwpTabletSeatV2Request {
+    Destroy
+}
+
+pub fn ZwpTabletSeatV2.decode(op: u32, a: [u64], b: [u8]) -> ZwpTabletSeatV2Request fails { std.Malformed } {
+    match op {
+        0 => ZwpTabletSeatV2Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwpTabletSeatV2.send_tablet_added(me: ZwpTabletSeatV2, id: ZwpTabletV2) needs { Shim } {
+    let args: [u64; 1] = [id.raw]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ZwpTabletSeatV2.send_tool_added(me: ZwpTabletSeatV2, id: ZwpTabletToolV2) needs { Shim } {
+    let args: [u64; 1] = [id.raw]
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+pub fn ZwpTabletSeatV2.send_pad_added(me: ZwpTabletSeatV2, id: ZwpTabletPadV2) needs { Shim } {
+    let args: [u64; 1] = [id.raw]
+    let _ = Shim.post(me.raw, 2, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpTabletToolV2 { pub raw: u64 }
+pub const ZWP_TABLET_TOOL_V2_TYPE_PEN: u32 = 0x140
+pub const ZWP_TABLET_TOOL_V2_TYPE_ERASER: u32 = 0x141
+pub const ZWP_TABLET_TOOL_V2_TYPE_BRUSH: u32 = 0x142
+pub const ZWP_TABLET_TOOL_V2_TYPE_PENCIL: u32 = 0x143
+pub const ZWP_TABLET_TOOL_V2_TYPE_AIRBRUSH: u32 = 0x144
+pub const ZWP_TABLET_TOOL_V2_TYPE_FINGER: u32 = 0x145
+pub const ZWP_TABLET_TOOL_V2_TYPE_MOUSE: u32 = 0x146
+pub const ZWP_TABLET_TOOL_V2_TYPE_LENS: u32 = 0x147
+pub const ZWP_TABLET_TOOL_V2_CAPABILITY_TILT: u32 = 1
+pub const ZWP_TABLET_TOOL_V2_CAPABILITY_PRESSURE: u32 = 2
+pub const ZWP_TABLET_TOOL_V2_CAPABILITY_DISTANCE: u32 = 3
+pub const ZWP_TABLET_TOOL_V2_CAPABILITY_ROTATION: u32 = 4
+pub const ZWP_TABLET_TOOL_V2_CAPABILITY_SLIDER: u32 = 5
+pub const ZWP_TABLET_TOOL_V2_CAPABILITY_WHEEL: u32 = 6
+pub const ZWP_TABLET_TOOL_V2_BUTTON_STATE_RELEASED: u32 = 0
+pub const ZWP_TABLET_TOOL_V2_BUTTON_STATE_PRESSED: u32 = 1
+pub const ZWP_TABLET_TOOL_V2_ERROR_ROLE: u32 = 0
+
+@derive(Copy)
+pub enum ZwpTabletToolV2Request {
+    SetCursor { serial: u32, surface: Option<WlSurface>, hotspot_x: i32, hotspot_y: i32 }
+    Destroy
+}
+
+pub fn ZwpTabletToolV2.decode(op: u32, a: [u64], b: [u8]) -> ZwpTabletToolV2Request fails { std.Malformed } {
+    match op {
+        0 => ZwpTabletToolV2Request.SetCursor { serial: a[0].to_u32(), surface: if a[1] == 0 { .None } else { .Some(WlSurface { raw: a[1] }) }, hotspot_x: a[2].to_i32(), hotspot_y: a[3].to_i32() },
+        1 => ZwpTabletToolV2Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwpTabletToolV2.send_type(me: ZwpTabletToolV2, tool_type: u32) needs { Shim } {
+    let args: [u64; 1] = [tool_type.to_u64()]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ZwpTabletToolV2.send_hardware_serial(me: ZwpTabletToolV2, hardware_serial_hi: u32, hardware_serial_lo: u32) needs { Shim } {
+    let args: [u64; 2] = [hardware_serial_hi.to_u64(), hardware_serial_lo.to_u64()]
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+pub fn ZwpTabletToolV2.send_hardware_id_wacom(me: ZwpTabletToolV2, hardware_id_hi: u32, hardware_id_lo: u32) needs { Shim } {
+    let args: [u64; 2] = [hardware_id_hi.to_u64(), hardware_id_lo.to_u64()]
+    let _ = Shim.post(me.raw, 2, args, [])
+}
+
+pub fn ZwpTabletToolV2.send_capability(me: ZwpTabletToolV2, capability: u32) needs { Shim } {
+    let args: [u64; 1] = [capability.to_u64()]
+    let _ = Shim.post(me.raw, 3, args, [])
+}
+
+pub fn ZwpTabletToolV2.send_done(me: ZwpTabletToolV2) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 4, args, [])
+}
+
+pub fn ZwpTabletToolV2.send_removed(me: ZwpTabletToolV2) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 5, args, [])
+}
+
+pub fn ZwpTabletToolV2.send_proximity_in(me: ZwpTabletToolV2, serial: u32, tablet: ZwpTabletV2, surface: WlSurface) needs { Shim } {
+    let args: [u64; 3] = [serial.to_u64(), tablet.raw, surface.raw]
+    let _ = Shim.post(me.raw, 6, args, [])
+}
+
+pub fn ZwpTabletToolV2.send_proximity_out(me: ZwpTabletToolV2) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 7, args, [])
+}
+
+pub fn ZwpTabletToolV2.send_down(me: ZwpTabletToolV2, serial: u32) needs { Shim } {
+    let args: [u64; 1] = [serial.to_u64()]
+    let _ = Shim.post(me.raw, 8, args, [])
+}
+
+pub fn ZwpTabletToolV2.send_up(me: ZwpTabletToolV2) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 9, args, [])
+}
+
+pub fn ZwpTabletToolV2.send_motion(me: ZwpTabletToolV2, x: i32, y: i32) needs { Shim } {
+    let args: [u64; 2] = [x.to_i64().to_u64(), y.to_i64().to_u64()]
+    let _ = Shim.post(me.raw, 10, args, [])
+}
+
+pub fn ZwpTabletToolV2.send_pressure(me: ZwpTabletToolV2, pressure: u32) needs { Shim } {
+    let args: [u64; 1] = [pressure.to_u64()]
+    let _ = Shim.post(me.raw, 11, args, [])
+}
+
+pub fn ZwpTabletToolV2.send_distance(me: ZwpTabletToolV2, distance: u32) needs { Shim } {
+    let args: [u64; 1] = [distance.to_u64()]
+    let _ = Shim.post(me.raw, 12, args, [])
+}
+
+pub fn ZwpTabletToolV2.send_tilt(me: ZwpTabletToolV2, tilt_x: i32, tilt_y: i32) needs { Shim } {
+    let args: [u64; 2] = [tilt_x.to_i64().to_u64(), tilt_y.to_i64().to_u64()]
+    let _ = Shim.post(me.raw, 13, args, [])
+}
+
+pub fn ZwpTabletToolV2.send_rotation(me: ZwpTabletToolV2, degrees: i32) needs { Shim } {
+    let args: [u64; 1] = [degrees.to_i64().to_u64()]
+    let _ = Shim.post(me.raw, 14, args, [])
+}
+
+pub fn ZwpTabletToolV2.send_slider(me: ZwpTabletToolV2, position: i32) needs { Shim } {
+    let args: [u64; 1] = [position.to_i64().to_u64()]
+    let _ = Shim.post(me.raw, 15, args, [])
+}
+
+pub fn ZwpTabletToolV2.send_wheel(me: ZwpTabletToolV2, degrees: i32, clicks: i32) needs { Shim } {
+    let args: [u64; 2] = [degrees.to_i64().to_u64(), clicks.to_i64().to_u64()]
+    let _ = Shim.post(me.raw, 16, args, [])
+}
+
+pub fn ZwpTabletToolV2.send_button(me: ZwpTabletToolV2, serial: u32, button: u32, state: u32) needs { Shim } {
+    let args: [u64; 3] = [serial.to_u64(), button.to_u64(), state.to_u64()]
+    let _ = Shim.post(me.raw, 17, args, [])
+}
+
+pub fn ZwpTabletToolV2.send_frame(me: ZwpTabletToolV2, time: u32) needs { Shim } {
+    let args: [u64; 1] = [time.to_u64()]
+    let _ = Shim.post(me.raw, 18, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpTabletV2 { pub raw: u64 }
+pub const ZWP_TABLET_V2_BUSTYPE_USB: u32 = 3
+pub const ZWP_TABLET_V2_BUSTYPE_BLUETOOTH: u32 = 5
+pub const ZWP_TABLET_V2_BUSTYPE_VIRTUAL: u32 = 6
+pub const ZWP_TABLET_V2_BUSTYPE_SERIAL: u32 = 17
+pub const ZWP_TABLET_V2_BUSTYPE_I2C: u32 = 24
+
+@derive(Copy)
+pub enum ZwpTabletV2Request {
+    Destroy
+}
+
+pub fn ZwpTabletV2.decode(op: u32, a: [u64], b: [u8]) -> ZwpTabletV2Request fails { std.Malformed } {
+    match op {
+        0 => ZwpTabletV2Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwpTabletV2.send_name(me: ZwpTabletV2, name: str) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_text(mut b, name)]
+    let _ = Shim.post(me.raw, 0, args, b.view_of())
+}
+
+pub fn ZwpTabletV2.send_id(me: ZwpTabletV2, vid: u32, pid: u32) needs { Shim } {
+    let args: [u64; 2] = [vid.to_u64(), pid.to_u64()]
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+pub fn ZwpTabletV2.send_path(me: ZwpTabletV2, path: str) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_text(mut b, path)]
+    let _ = Shim.post(me.raw, 2, args, b.view_of())
+}
+
+pub fn ZwpTabletV2.send_done(me: ZwpTabletV2) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 3, args, [])
+}
+
+pub fn ZwpTabletV2.send_removed(me: ZwpTabletV2) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 4, args, [])
+}
+
+pub fn ZwpTabletV2.send_bustype(me: ZwpTabletV2, bustype: u32) needs { Shim } {
+    let args: [u64; 1] = [bustype.to_u64()]
+    let _ = Shim.post(me.raw, 5, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpTabletPadRingV2 { pub raw: u64 }
+pub const ZWP_TABLET_PAD_RING_V2_SOURCE_FINGER: u32 = 1
+
+pub enum ZwpTabletPadRingV2Request {
+    SetFeedback { description: str, serial: u32 }
+    Destroy
+}
+
+pub fn ZwpTabletPadRingV2.decode(op: u32, a: [u64], b: [u8]) -> ZwpTabletPadRingV2Request fails { std.Malformed } {
+    match op {
+        0 => ZwpTabletPadRingV2Request.SetFeedback { description: text(a[0], b)?, serial: a[1].to_u32() },
+        1 => ZwpTabletPadRingV2Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwpTabletPadRingV2.send_source(me: ZwpTabletPadRingV2, source: u32) needs { Shim } {
+    let args: [u64; 1] = [source.to_u64()]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ZwpTabletPadRingV2.send_angle(me: ZwpTabletPadRingV2, degrees: i32) needs { Shim } {
+    let args: [u64; 1] = [degrees.to_i64().to_u64()]
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+pub fn ZwpTabletPadRingV2.send_stop(me: ZwpTabletPadRingV2) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 2, args, [])
+}
+
+pub fn ZwpTabletPadRingV2.send_frame(me: ZwpTabletPadRingV2, time: u32) needs { Shim } {
+    let args: [u64; 1] = [time.to_u64()]
+    let _ = Shim.post(me.raw, 3, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpTabletPadStripV2 { pub raw: u64 }
+pub const ZWP_TABLET_PAD_STRIP_V2_SOURCE_FINGER: u32 = 1
+
+pub enum ZwpTabletPadStripV2Request {
+    SetFeedback { description: str, serial: u32 }
+    Destroy
+}
+
+pub fn ZwpTabletPadStripV2.decode(op: u32, a: [u64], b: [u8]) -> ZwpTabletPadStripV2Request fails { std.Malformed } {
+    match op {
+        0 => ZwpTabletPadStripV2Request.SetFeedback { description: text(a[0], b)?, serial: a[1].to_u32() },
+        1 => ZwpTabletPadStripV2Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwpTabletPadStripV2.send_source(me: ZwpTabletPadStripV2, source: u32) needs { Shim } {
+    let args: [u64; 1] = [source.to_u64()]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ZwpTabletPadStripV2.send_position(me: ZwpTabletPadStripV2, position: u32) needs { Shim } {
+    let args: [u64; 1] = [position.to_u64()]
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+pub fn ZwpTabletPadStripV2.send_stop(me: ZwpTabletPadStripV2) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 2, args, [])
+}
+
+pub fn ZwpTabletPadStripV2.send_frame(me: ZwpTabletPadStripV2, time: u32) needs { Shim } {
+    let args: [u64; 1] = [time.to_u64()]
+    let _ = Shim.post(me.raw, 3, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpTabletPadGroupV2 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ZwpTabletPadGroupV2Request {
+    Destroy
+}
+
+pub fn ZwpTabletPadGroupV2.decode(op: u32, a: [u64], b: [u8]) -> ZwpTabletPadGroupV2Request fails { std.Malformed } {
+    match op {
+        0 => ZwpTabletPadGroupV2Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwpTabletPadGroupV2.send_buttons(me: ZwpTabletPadGroupV2, buttons: [u8]) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_blob(mut b, buttons)]
+    let _ = Shim.post(me.raw, 0, args, b.view_of())
+}
+
+pub fn ZwpTabletPadGroupV2.send_ring(me: ZwpTabletPadGroupV2, ring: ZwpTabletPadRingV2) needs { Shim } {
+    let args: [u64; 1] = [ring.raw]
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+pub fn ZwpTabletPadGroupV2.send_strip(me: ZwpTabletPadGroupV2, strip: ZwpTabletPadStripV2) needs { Shim } {
+    let args: [u64; 1] = [strip.raw]
+    let _ = Shim.post(me.raw, 2, args, [])
+}
+
+pub fn ZwpTabletPadGroupV2.send_modes(me: ZwpTabletPadGroupV2, modes: u32) needs { Shim } {
+    let args: [u64; 1] = [modes.to_u64()]
+    let _ = Shim.post(me.raw, 3, args, [])
+}
+
+pub fn ZwpTabletPadGroupV2.send_done(me: ZwpTabletPadGroupV2) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 4, args, [])
+}
+
+pub fn ZwpTabletPadGroupV2.send_mode_switch(me: ZwpTabletPadGroupV2, time: u32, serial: u32, mode: u32) needs { Shim } {
+    let args: [u64; 3] = [time.to_u64(), serial.to_u64(), mode.to_u64()]
+    let _ = Shim.post(me.raw, 5, args, [])
+}
+
+pub fn ZwpTabletPadGroupV2.send_dial(me: ZwpTabletPadGroupV2, dial: ZwpTabletPadDialV2) needs { Shim } {
+    let args: [u64; 1] = [dial.raw]
+    let _ = Shim.post(me.raw, 6, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpTabletPadV2 { pub raw: u64 }
+pub const ZWP_TABLET_PAD_V2_BUTTON_STATE_RELEASED: u32 = 0
+pub const ZWP_TABLET_PAD_V2_BUTTON_STATE_PRESSED: u32 = 1
+
+pub enum ZwpTabletPadV2Request {
+    SetFeedback { button: u32, description: str, serial: u32 }
+    Destroy
+}
+
+pub fn ZwpTabletPadV2.decode(op: u32, a: [u64], b: [u8]) -> ZwpTabletPadV2Request fails { std.Malformed } {
+    match op {
+        0 => ZwpTabletPadV2Request.SetFeedback { button: a[0].to_u32(), description: text(a[1], b)?, serial: a[2].to_u32() },
+        1 => ZwpTabletPadV2Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwpTabletPadV2.send_group(me: ZwpTabletPadV2, pad_group: ZwpTabletPadGroupV2) needs { Shim } {
+    let args: [u64; 1] = [pad_group.raw]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ZwpTabletPadV2.send_path(me: ZwpTabletPadV2, path: str) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_text(mut b, path)]
+    let _ = Shim.post(me.raw, 1, args, b.view_of())
+}
+
+pub fn ZwpTabletPadV2.send_buttons(me: ZwpTabletPadV2, buttons: u32) needs { Shim } {
+    let args: [u64; 1] = [buttons.to_u64()]
+    let _ = Shim.post(me.raw, 2, args, [])
+}
+
+pub fn ZwpTabletPadV2.send_done(me: ZwpTabletPadV2) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 3, args, [])
+}
+
+pub fn ZwpTabletPadV2.send_button(me: ZwpTabletPadV2, time: u32, button: u32, state: u32) needs { Shim } {
+    let args: [u64; 3] = [time.to_u64(), button.to_u64(), state.to_u64()]
+    let _ = Shim.post(me.raw, 4, args, [])
+}
+
+pub fn ZwpTabletPadV2.send_enter(me: ZwpTabletPadV2, serial: u32, tablet: ZwpTabletV2, surface: WlSurface) needs { Shim } {
+    let args: [u64; 3] = [serial.to_u64(), tablet.raw, surface.raw]
+    let _ = Shim.post(me.raw, 5, args, [])
+}
+
+pub fn ZwpTabletPadV2.send_leave(me: ZwpTabletPadV2, serial: u32, surface: WlSurface) needs { Shim } {
+    let args: [u64; 2] = [serial.to_u64(), surface.raw]
+    let _ = Shim.post(me.raw, 6, args, [])
+}
+
+pub fn ZwpTabletPadV2.send_removed(me: ZwpTabletPadV2) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 7, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwpTabletPadDialV2 { pub raw: u64 }
+
+pub enum ZwpTabletPadDialV2Request {
+    SetFeedback { description: str, serial: u32 }
+    Destroy
+}
+
+pub fn ZwpTabletPadDialV2.decode(op: u32, a: [u64], b: [u8]) -> ZwpTabletPadDialV2Request fails { std.Malformed } {
+    match op {
+        0 => ZwpTabletPadDialV2Request.SetFeedback { description: text(a[0], b)?, serial: a[1].to_u32() },
+        1 => ZwpTabletPadDialV2Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwpTabletPadDialV2.send_delta(me: ZwpTabletPadDialV2, value120: i32) needs { Shim } {
+    let args: [u64; 1] = [value120.to_i64().to_u64()]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ZwpTabletPadDialV2.send_frame(me: ZwpTabletPadDialV2, time: u32) needs { Shim } {
+    let args: [u64; 1] = [time.to_u64()]
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct WpViewporter { pub raw: u64 }
+pub const WP_VIEWPORTER_ERROR_VIEWPORT_EXISTS: u32 = 0
+
+@derive(Copy)
+pub enum WpViewporterRequest {
+    Destroy
+    GetViewport { id: WpViewport, surface: WlSurface }
+}
+
+pub fn WpViewporter.decode(op: u32, a: [u64], b: [u8]) -> WpViewporterRequest fails { std.Malformed } {
+    match op {
+        0 => WpViewporterRequest.Destroy,
+        1 => WpViewporterRequest.GetViewport { id: WpViewport { raw: a[0] }, surface: WlSurface { raw: a[1] } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct WpViewport { pub raw: u64 }
+pub const WP_VIEWPORT_ERROR_BAD_VALUE: u32 = 0
+pub const WP_VIEWPORT_ERROR_BAD_SIZE: u32 = 1
+pub const WP_VIEWPORT_ERROR_OUT_OF_BUFFER: u32 = 2
+pub const WP_VIEWPORT_ERROR_NO_SURFACE: u32 = 3
+
+@derive(Copy)
+pub enum WpViewportRequest {
+    Destroy
+    SetSource { x: i32, y: i32, width: i32, height: i32 }
+    SetDestination { width: i32, height: i32 }
+}
+
+pub fn WpViewport.decode(op: u32, a: [u64], b: [u8]) -> WpViewportRequest fails { std.Malformed } {
+    match op {
+        0 => WpViewportRequest.Destroy,
+        1 => WpViewportRequest.SetSource { x: a[0].to_i32(), y: a[1].to_i32(), width: a[2].to_i32(), height: a[3].to_i32() },
+        2 => WpViewportRequest.SetDestination { width: a[0].to_i32(), height: a[1].to_i32() },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwlrDataControlManagerV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ZwlrDataControlManagerV1Request {
+    CreateDataSource { id: ZwlrDataControlSourceV1 }
+    GetDataDevice { id: ZwlrDataControlDeviceV1, seat: WlSeat }
+    Destroy
+}
+
+pub fn ZwlrDataControlManagerV1.decode(op: u32, a: [u64], b: [u8]) -> ZwlrDataControlManagerV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwlrDataControlManagerV1Request.CreateDataSource { id: ZwlrDataControlSourceV1 { raw: a[0] } },
+        1 => ZwlrDataControlManagerV1Request.GetDataDevice { id: ZwlrDataControlDeviceV1 { raw: a[0] }, seat: WlSeat { raw: a[1] } },
+        2 => ZwlrDataControlManagerV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwlrDataControlDeviceV1 { pub raw: u64 }
+pub const ZWLR_DATA_CONTROL_DEVICE_V1_ERROR_USED_SOURCE: u32 = 1
+
+@derive(Copy)
+pub enum ZwlrDataControlDeviceV1Request {
+    SetSelection { source: Option<ZwlrDataControlSourceV1> }
+    Destroy
+    SetPrimarySelection { source: Option<ZwlrDataControlSourceV1> }
+}
+
+pub fn ZwlrDataControlDeviceV1.decode(op: u32, a: [u64], b: [u8]) -> ZwlrDataControlDeviceV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwlrDataControlDeviceV1Request.SetSelection { source: if a[0] == 0 { .None } else { .Some(ZwlrDataControlSourceV1 { raw: a[0] }) } },
+        1 => ZwlrDataControlDeviceV1Request.Destroy,
+        2 => ZwlrDataControlDeviceV1Request.SetPrimarySelection { source: if a[0] == 0 { .None } else { .Some(ZwlrDataControlSourceV1 { raw: a[0] }) } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwlrDataControlDeviceV1.send_data_offer(me: ZwlrDataControlDeviceV1, id: ZwlrDataControlOfferV1) needs { Shim } {
+    let args: [u64; 1] = [id.raw]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ZwlrDataControlDeviceV1.send_selection(me: ZwlrDataControlDeviceV1, id: Option<ZwlrDataControlOfferV1>) needs { Shim } {
+    let args: [u64; 1] = [if id is .Some(v) { v.raw } else { 0 }]
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+pub fn ZwlrDataControlDeviceV1.send_finished(me: ZwlrDataControlDeviceV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 2, args, [])
+}
+
+pub fn ZwlrDataControlDeviceV1.send_primary_selection(me: ZwlrDataControlDeviceV1, id: Option<ZwlrDataControlOfferV1>) needs { Shim } {
+    let args: [u64; 1] = [if id is .Some(v) { v.raw } else { 0 }]
+    let _ = Shim.post(me.raw, 3, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwlrDataControlSourceV1 { pub raw: u64 }
+pub const ZWLR_DATA_CONTROL_SOURCE_V1_ERROR_INVALID_OFFER: u32 = 1
+
+pub enum ZwlrDataControlSourceV1Request {
+    Offer { mime_type: str }
+    Destroy
+}
+
+pub fn ZwlrDataControlSourceV1.decode(op: u32, a: [u64], b: [u8]) -> ZwlrDataControlSourceV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwlrDataControlSourceV1Request.Offer { mime_type: text(a[0], b)? },
+        1 => ZwlrDataControlSourceV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwlrDataControlSourceV1.send_send(me: ZwlrDataControlSourceV1, mime_type: str, fd: i32) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 2] = [put_text(mut b, mime_type), fd.to_i64().to_u64()]
+    let _ = Shim.post(me.raw, 0, args, b.view_of())
+}
+
+pub fn ZwlrDataControlSourceV1.send_cancelled(me: ZwlrDataControlSourceV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwlrDataControlOfferV1 { pub raw: u64 }
+
+pub enum ZwlrDataControlOfferV1Request {
+    Receive { mime_type: str, fd: i32 }
+    Destroy
+}
+
+pub fn ZwlrDataControlOfferV1.decode(op: u32, a: [u64], b: [u8]) -> ZwlrDataControlOfferV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwlrDataControlOfferV1Request.Receive { mime_type: text(a[0], b)?, fd: a[1].to_i32() },
+        1 => ZwlrDataControlOfferV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwlrDataControlOfferV1.send_offer(me: ZwlrDataControlOfferV1, mime_type: str) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_text(mut b, mime_type)]
+    let _ = Shim.post(me.raw, 0, args, b.view_of())
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwlrGammaControlManagerV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ZwlrGammaControlManagerV1Request {
+    GetGammaControl { id: ZwlrGammaControlV1, output: WlOutput }
+    Destroy
+}
+
+pub fn ZwlrGammaControlManagerV1.decode(op: u32, a: [u64], b: [u8]) -> ZwlrGammaControlManagerV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwlrGammaControlManagerV1Request.GetGammaControl { id: ZwlrGammaControlV1 { raw: a[0] }, output: WlOutput { raw: a[1] } },
+        1 => ZwlrGammaControlManagerV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwlrGammaControlV1 { pub raw: u64 }
+pub const ZWLR_GAMMA_CONTROL_V1_ERROR_INVALID_GAMMA: u32 = 1
+
+@derive(Copy)
+pub enum ZwlrGammaControlV1Request {
+    SetGamma { fd: i32 }
+    Destroy
+}
+
+pub fn ZwlrGammaControlV1.decode(op: u32, a: [u64], b: [u8]) -> ZwlrGammaControlV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwlrGammaControlV1Request.SetGamma { fd: a[0].to_i32() },
+        1 => ZwlrGammaControlV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwlrGammaControlV1.send_gamma_size(me: ZwlrGammaControlV1, size: u32) needs { Shim } {
+    let args: [u64; 1] = [size.to_u64()]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ZwlrGammaControlV1.send_failed(me: ZwlrGammaControlV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwlrLayerShellV1 { pub raw: u64 }
+pub const ZWLR_LAYER_SHELL_V1_ERROR_ROLE: u32 = 0
+pub const ZWLR_LAYER_SHELL_V1_ERROR_INVALID_LAYER: u32 = 1
+pub const ZWLR_LAYER_SHELL_V1_ERROR_ALREADY_CONSTRUCTED: u32 = 2
+pub const ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND: u32 = 0
+pub const ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM: u32 = 1
+pub const ZWLR_LAYER_SHELL_V1_LAYER_TOP: u32 = 2
+pub const ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY: u32 = 3
+
+pub enum ZwlrLayerShellV1Request {
+    GetLayerSurface { id: ZwlrLayerSurfaceV1, surface: WlSurface, output: Option<WlOutput>, r#layer: u32, r#namespace: str }
+    Destroy
+}
+
+pub fn ZwlrLayerShellV1.decode(op: u32, a: [u64], b: [u8]) -> ZwlrLayerShellV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwlrLayerShellV1Request.GetLayerSurface { id: ZwlrLayerSurfaceV1 { raw: a[0] }, surface: WlSurface { raw: a[1] }, output: if a[2] == 0 { .None } else { .Some(WlOutput { raw: a[2] }) }, r#layer: a[3].to_u32(), r#namespace: text(a[4], b)? },
+        1 => ZwlrLayerShellV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwlrLayerSurfaceV1 { pub raw: u64 }
+pub const ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE: u32 = 0
+pub const ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE: u32 = 1
+pub const ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND: u32 = 2
+pub const ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_SURFACE_STATE: u32 = 0
+pub const ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_SIZE: u32 = 1
+pub const ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_ANCHOR: u32 = 2
+pub const ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_KEYBOARD_INTERACTIVITY: u32 = 3
+pub const ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_EXCLUSIVE_EDGE: u32 = 4
+pub const ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP: u32 = 1
+pub const ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM: u32 = 2
+pub const ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT: u32 = 4
+pub const ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT: u32 = 8
+
+@derive(Copy)
+pub enum ZwlrLayerSurfaceV1Request {
+    SetSize { width: u32, height: u32 }
+    SetAnchor { anchor: u32 }
+    SetExclusiveZone { zone: i32 }
+    SetMargin { top: i32, right: i32, bottom: i32, left: i32 }
+    SetKeyboardInteractivity { keyboard_interactivity: u32 }
+    GetPopup { popup: XdgPopup }
+    AckConfigure { serial: u32 }
+    Destroy
+    SetLayer { r#layer: u32 }
+    SetExclusiveEdge { edge: u32 }
+}
+
+pub fn ZwlrLayerSurfaceV1.decode(op: u32, a: [u64], b: [u8]) -> ZwlrLayerSurfaceV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwlrLayerSurfaceV1Request.SetSize { width: a[0].to_u32(), height: a[1].to_u32() },
+        1 => ZwlrLayerSurfaceV1Request.SetAnchor { anchor: a[0].to_u32() },
+        2 => ZwlrLayerSurfaceV1Request.SetExclusiveZone { zone: a[0].to_i32() },
+        3 => ZwlrLayerSurfaceV1Request.SetMargin { top: a[0].to_i32(), right: a[1].to_i32(), bottom: a[2].to_i32(), left: a[3].to_i32() },
+        4 => ZwlrLayerSurfaceV1Request.SetKeyboardInteractivity { keyboard_interactivity: a[0].to_u32() },
+        5 => ZwlrLayerSurfaceV1Request.GetPopup { popup: XdgPopup { raw: a[0] } },
+        6 => ZwlrLayerSurfaceV1Request.AckConfigure { serial: a[0].to_u32() },
+        7 => ZwlrLayerSurfaceV1Request.Destroy,
+        8 => ZwlrLayerSurfaceV1Request.SetLayer { r#layer: a[0].to_u32() },
+        9 => ZwlrLayerSurfaceV1Request.SetExclusiveEdge { edge: a[0].to_u32() },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwlrLayerSurfaceV1.send_configure(me: ZwlrLayerSurfaceV1, serial: u32, width: u32, height: u32) needs { Shim } {
+    let args: [u64; 3] = [serial.to_u64(), width.to_u64(), height.to_u64()]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ZwlrLayerSurfaceV1.send_closed(me: ZwlrLayerSurfaceV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwlrOutputManagerV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ZwlrOutputManagerV1Request {
+    CreateConfiguration { id: ZwlrOutputConfigurationV1, serial: u32 }
+    Stop
+}
+
+pub fn ZwlrOutputManagerV1.decode(op: u32, a: [u64], b: [u8]) -> ZwlrOutputManagerV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwlrOutputManagerV1Request.CreateConfiguration { id: ZwlrOutputConfigurationV1 { raw: a[0] }, serial: a[1].to_u32() },
+        1 => ZwlrOutputManagerV1Request.Stop,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwlrOutputManagerV1.send_head(me: ZwlrOutputManagerV1, head: ZwlrOutputHeadV1) needs { Shim } {
+    let args: [u64; 1] = [head.raw]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ZwlrOutputManagerV1.send_done(me: ZwlrOutputManagerV1, serial: u32) needs { Shim } {
+    let args: [u64; 1] = [serial.to_u64()]
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+pub fn ZwlrOutputManagerV1.send_finished(me: ZwlrOutputManagerV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 2, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwlrOutputHeadV1 { pub raw: u64 }
+pub const ZWLR_OUTPUT_HEAD_V1_ADAPTIVE_SYNC_STATE_DISABLED: u32 = 0
+pub const ZWLR_OUTPUT_HEAD_V1_ADAPTIVE_SYNC_STATE_ENABLED: u32 = 1
+
+@derive(Copy)
+pub enum ZwlrOutputHeadV1Request {
+    Release
+}
+
+pub fn ZwlrOutputHeadV1.decode(op: u32, a: [u64], b: [u8]) -> ZwlrOutputHeadV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwlrOutputHeadV1Request.Release,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwlrOutputHeadV1.send_name(me: ZwlrOutputHeadV1, name: str) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_text(mut b, name)]
+    let _ = Shim.post(me.raw, 0, args, b.view_of())
+}
+
+pub fn ZwlrOutputHeadV1.send_description(me: ZwlrOutputHeadV1, description: str) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_text(mut b, description)]
+    let _ = Shim.post(me.raw, 1, args, b.view_of())
+}
+
+pub fn ZwlrOutputHeadV1.send_physical_size(me: ZwlrOutputHeadV1, width: i32, height: i32) needs { Shim } {
+    let args: [u64; 2] = [width.to_i64().to_u64(), height.to_i64().to_u64()]
+    let _ = Shim.post(me.raw, 2, args, [])
+}
+
+pub fn ZwlrOutputHeadV1.send_mode(me: ZwlrOutputHeadV1, mode: ZwlrOutputModeV1) needs { Shim } {
+    let args: [u64; 1] = [mode.raw]
+    let _ = Shim.post(me.raw, 3, args, [])
+}
+
+pub fn ZwlrOutputHeadV1.send_enabled(me: ZwlrOutputHeadV1, enabled: i32) needs { Shim } {
+    let args: [u64; 1] = [enabled.to_i64().to_u64()]
+    let _ = Shim.post(me.raw, 4, args, [])
+}
+
+pub fn ZwlrOutputHeadV1.send_current_mode(me: ZwlrOutputHeadV1, mode: ZwlrOutputModeV1) needs { Shim } {
+    let args: [u64; 1] = [mode.raw]
+    let _ = Shim.post(me.raw, 5, args, [])
+}
+
+pub fn ZwlrOutputHeadV1.send_position(me: ZwlrOutputHeadV1, x: i32, y: i32) needs { Shim } {
+    let args: [u64; 2] = [x.to_i64().to_u64(), y.to_i64().to_u64()]
+    let _ = Shim.post(me.raw, 6, args, [])
+}
+
+pub fn ZwlrOutputHeadV1.send_transform(me: ZwlrOutputHeadV1, transform: i32) needs { Shim } {
+    let args: [u64; 1] = [transform.to_i64().to_u64()]
+    let _ = Shim.post(me.raw, 7, args, [])
+}
+
+pub fn ZwlrOutputHeadV1.send_scale(me: ZwlrOutputHeadV1, scale: i32) needs { Shim } {
+    let args: [u64; 1] = [scale.to_i64().to_u64()]
+    let _ = Shim.post(me.raw, 8, args, [])
+}
+
+pub fn ZwlrOutputHeadV1.send_finished(me: ZwlrOutputHeadV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 9, args, [])
+}
+
+pub fn ZwlrOutputHeadV1.send_make(me: ZwlrOutputHeadV1, make: str) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_text(mut b, make)]
+    let _ = Shim.post(me.raw, 10, args, b.view_of())
+}
+
+pub fn ZwlrOutputHeadV1.send_model(me: ZwlrOutputHeadV1, model: str) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_text(mut b, model)]
+    let _ = Shim.post(me.raw, 11, args, b.view_of())
+}
+
+pub fn ZwlrOutputHeadV1.send_serial_number(me: ZwlrOutputHeadV1, serial_number: str) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_text(mut b, serial_number)]
+    let _ = Shim.post(me.raw, 12, args, b.view_of())
+}
+
+pub fn ZwlrOutputHeadV1.send_adaptive_sync(me: ZwlrOutputHeadV1, state: u32) needs { Shim } {
+    let args: [u64; 1] = [state.to_u64()]
+    let _ = Shim.post(me.raw, 13, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwlrOutputModeV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ZwlrOutputModeV1Request {
+    Release
+}
+
+pub fn ZwlrOutputModeV1.decode(op: u32, a: [u64], b: [u8]) -> ZwlrOutputModeV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwlrOutputModeV1Request.Release,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwlrOutputModeV1.send_size(me: ZwlrOutputModeV1, width: i32, height: i32) needs { Shim } {
+    let args: [u64; 2] = [width.to_i64().to_u64(), height.to_i64().to_u64()]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ZwlrOutputModeV1.send_refresh(me: ZwlrOutputModeV1, refresh: i32) needs { Shim } {
+    let args: [u64; 1] = [refresh.to_i64().to_u64()]
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+pub fn ZwlrOutputModeV1.send_preferred(me: ZwlrOutputModeV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 2, args, [])
+}
+
+pub fn ZwlrOutputModeV1.send_finished(me: ZwlrOutputModeV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 3, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwlrOutputConfigurationV1 { pub raw: u64 }
+pub const ZWLR_OUTPUT_CONFIGURATION_V1_ERROR_ALREADY_CONFIGURED_HEAD: u32 = 1
+pub const ZWLR_OUTPUT_CONFIGURATION_V1_ERROR_UNCONFIGURED_HEAD: u32 = 2
+pub const ZWLR_OUTPUT_CONFIGURATION_V1_ERROR_ALREADY_USED: u32 = 3
+
+@derive(Copy)
+pub enum ZwlrOutputConfigurationV1Request {
+    EnableHead { id: ZwlrOutputConfigurationHeadV1, head: ZwlrOutputHeadV1 }
+    DisableHead { head: ZwlrOutputHeadV1 }
+    Apply
+    Test
+    Destroy
+}
+
+pub fn ZwlrOutputConfigurationV1.decode(op: u32, a: [u64], b: [u8]) -> ZwlrOutputConfigurationV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwlrOutputConfigurationV1Request.EnableHead { id: ZwlrOutputConfigurationHeadV1 { raw: a[0] }, head: ZwlrOutputHeadV1 { raw: a[1] } },
+        1 => ZwlrOutputConfigurationV1Request.DisableHead { head: ZwlrOutputHeadV1 { raw: a[0] } },
+        2 => ZwlrOutputConfigurationV1Request.Apply,
+        3 => ZwlrOutputConfigurationV1Request.Test,
+        4 => ZwlrOutputConfigurationV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwlrOutputConfigurationV1.send_succeeded(me: ZwlrOutputConfigurationV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ZwlrOutputConfigurationV1.send_failed(me: ZwlrOutputConfigurationV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+pub fn ZwlrOutputConfigurationV1.send_cancelled(me: ZwlrOutputConfigurationV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 2, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwlrOutputConfigurationHeadV1 { pub raw: u64 }
+pub const ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_ALREADY_SET: u32 = 1
+pub const ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_INVALID_MODE: u32 = 2
+pub const ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_INVALID_CUSTOM_MODE: u32 = 3
+pub const ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_INVALID_TRANSFORM: u32 = 4
+pub const ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_INVALID_SCALE: u32 = 5
+pub const ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_INVALID_ADAPTIVE_SYNC_STATE: u32 = 6
+
+@derive(Copy)
+pub enum ZwlrOutputConfigurationHeadV1Request {
+    SetMode { mode: ZwlrOutputModeV1 }
+    SetCustomMode { width: i32, height: i32, refresh: i32 }
+    SetPosition { x: i32, y: i32 }
+    SetTransform { transform: i32 }
+    SetScale { scale: i32 }
+    SetAdaptiveSync { state: u32 }
+}
+
+pub fn ZwlrOutputConfigurationHeadV1.decode(op: u32, a: [u64], b: [u8]) -> ZwlrOutputConfigurationHeadV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwlrOutputConfigurationHeadV1Request.SetMode { mode: ZwlrOutputModeV1 { raw: a[0] } },
+        1 => ZwlrOutputConfigurationHeadV1Request.SetCustomMode { width: a[0].to_i32(), height: a[1].to_i32(), refresh: a[2].to_i32() },
+        2 => ZwlrOutputConfigurationHeadV1Request.SetPosition { x: a[0].to_i32(), y: a[1].to_i32() },
+        3 => ZwlrOutputConfigurationHeadV1Request.SetTransform { transform: a[0].to_i32() },
+        4 => ZwlrOutputConfigurationHeadV1Request.SetScale { scale: a[0].to_i32() },
+        5 => ZwlrOutputConfigurationHeadV1Request.SetAdaptiveSync { state: a[0].to_u32() },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwlrOutputPowerManagerV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ZwlrOutputPowerManagerV1Request {
+    GetOutputPower { id: ZwlrOutputPowerV1, output: WlOutput }
+    Destroy
+}
+
+pub fn ZwlrOutputPowerManagerV1.decode(op: u32, a: [u64], b: [u8]) -> ZwlrOutputPowerManagerV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwlrOutputPowerManagerV1Request.GetOutputPower { id: ZwlrOutputPowerV1 { raw: a[0] }, output: WlOutput { raw: a[1] } },
+        1 => ZwlrOutputPowerManagerV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwlrOutputPowerV1 { pub raw: u64 }
+pub const ZWLR_OUTPUT_POWER_V1_MODE_OFF: u32 = 0
+pub const ZWLR_OUTPUT_POWER_V1_MODE_ON: u32 = 1
+pub const ZWLR_OUTPUT_POWER_V1_ERROR_INVALID_MODE: u32 = 1
+
+@derive(Copy)
+pub enum ZwlrOutputPowerV1Request {
+    SetMode { mode: u32 }
+    Destroy
+}
+
+pub fn ZwlrOutputPowerV1.decode(op: u32, a: [u64], b: [u8]) -> ZwlrOutputPowerV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwlrOutputPowerV1Request.SetMode { mode: a[0].to_u32() },
+        1 => ZwlrOutputPowerV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwlrOutputPowerV1.send_mode(me: ZwlrOutputPowerV1, mode: u32) needs { Shim } {
+    let args: [u64; 1] = [mode.to_u64()]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ZwlrOutputPowerV1.send_failed(me: ZwlrOutputPowerV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwlrScreencopyManagerV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ZwlrScreencopyManagerV1Request {
+    CaptureOutput { frame: ZwlrScreencopyFrameV1, overlay_cursor: i32, output: WlOutput }
+    CaptureOutputRegion { frame: ZwlrScreencopyFrameV1, overlay_cursor: i32, output: WlOutput, x: i32, y: i32, width: i32, height: i32 }
+    Destroy
+}
+
+pub fn ZwlrScreencopyManagerV1.decode(op: u32, a: [u64], b: [u8]) -> ZwlrScreencopyManagerV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwlrScreencopyManagerV1Request.CaptureOutput { frame: ZwlrScreencopyFrameV1 { raw: a[0] }, overlay_cursor: a[1].to_i32(), output: WlOutput { raw: a[2] } },
+        1 => ZwlrScreencopyManagerV1Request.CaptureOutputRegion { frame: ZwlrScreencopyFrameV1 { raw: a[0] }, overlay_cursor: a[1].to_i32(), output: WlOutput { raw: a[2] }, x: a[3].to_i32(), y: a[4].to_i32(), width: a[5].to_i32(), height: a[6].to_i32() },
+        2 => ZwlrScreencopyManagerV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZwlrScreencopyFrameV1 { pub raw: u64 }
+pub const ZWLR_SCREENCOPY_FRAME_V1_ERROR_ALREADY_USED: u32 = 0
+pub const ZWLR_SCREENCOPY_FRAME_V1_ERROR_INVALID_BUFFER: u32 = 1
+pub const ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT: u32 = 1
+
+@derive(Copy)
+pub enum ZwlrScreencopyFrameV1Request {
+    Copy { buffer: WlBuffer }
+    Destroy
+    CopyWithDamage { buffer: WlBuffer }
+}
+
+pub fn ZwlrScreencopyFrameV1.decode(op: u32, a: [u64], b: [u8]) -> ZwlrScreencopyFrameV1Request fails { std.Malformed } {
+    match op {
+        0 => ZwlrScreencopyFrameV1Request.Copy { buffer: WlBuffer { raw: a[0] } },
+        1 => ZwlrScreencopyFrameV1Request.Destroy,
+        2 => ZwlrScreencopyFrameV1Request.CopyWithDamage { buffer: WlBuffer { raw: a[0] } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZwlrScreencopyFrameV1.send_buffer(me: ZwlrScreencopyFrameV1, format: u32, width: u32, height: u32, stride: u32) needs { Shim } {
+    let args: [u64; 4] = [format.to_u64(), width.to_u64(), height.to_u64(), stride.to_u64()]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ZwlrScreencopyFrameV1.send_flags(me: ZwlrScreencopyFrameV1, flags: u32) needs { Shim } {
+    let args: [u64; 1] = [flags.to_u64()]
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+pub fn ZwlrScreencopyFrameV1.send_ready(me: ZwlrScreencopyFrameV1, tv_sec_hi: u32, tv_sec_lo: u32, tv_nsec: u32) needs { Shim } {
+    let args: [u64; 3] = [tv_sec_hi.to_u64(), tv_sec_lo.to_u64(), tv_nsec.to_u64()]
+    let _ = Shim.post(me.raw, 2, args, [])
+}
+
+pub fn ZwlrScreencopyFrameV1.send_failed(me: ZwlrScreencopyFrameV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 3, args, [])
+}
+
+pub fn ZwlrScreencopyFrameV1.send_damage(me: ZwlrScreencopyFrameV1, x: u32, y: u32, width: u32, height: u32) needs { Shim } {
+    let args: [u64; 4] = [x.to_u64(), y.to_u64(), width.to_u64(), height.to_u64()]
+    let _ = Shim.post(me.raw, 4, args, [])
+}
+
+pub fn ZwlrScreencopyFrameV1.send_linux_dmabuf(me: ZwlrScreencopyFrameV1, format: u32, width: u32, height: u32) needs { Shim } {
+    let args: [u64; 3] = [format.to_u64(), width.to_u64(), height.to_u64()]
+    let _ = Shim.post(me.raw, 5, args, [])
+}
+
+pub fn ZwlrScreencopyFrameV1.send_buffer_done(me: ZwlrScreencopyFrameV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 6, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct XdgActivationV1 { pub raw: u64 }
+
+pub enum XdgActivationV1Request {
+    Destroy
+    GetActivationToken { id: XdgActivationTokenV1 }
+    Activate { token: str, surface: WlSurface }
+}
+
+pub fn XdgActivationV1.decode(op: u32, a: [u64], b: [u8]) -> XdgActivationV1Request fails { std.Malformed } {
+    match op {
+        0 => XdgActivationV1Request.Destroy,
+        1 => XdgActivationV1Request.GetActivationToken { id: XdgActivationTokenV1 { raw: a[0] } },
+        2 => XdgActivationV1Request.Activate { token: text(a[0], b)?, surface: WlSurface { raw: a[1] } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct XdgActivationTokenV1 { pub raw: u64 }
+pub const XDG_ACTIVATION_TOKEN_V1_ERROR_ALREADY_USED: u32 = 0
+
+pub enum XdgActivationTokenV1Request {
+    SetSerial { serial: u32, seat: WlSeat }
+    SetAppId { app_id: str }
+    SetSurface { surface: WlSurface }
+    Commit
+    Destroy
+}
+
+pub fn XdgActivationTokenV1.decode(op: u32, a: [u64], b: [u8]) -> XdgActivationTokenV1Request fails { std.Malformed } {
+    match op {
+        0 => XdgActivationTokenV1Request.SetSerial { serial: a[0].to_u32(), seat: WlSeat { raw: a[1] } },
+        1 => XdgActivationTokenV1Request.SetAppId { app_id: text(a[0], b)? },
+        2 => XdgActivationTokenV1Request.SetSurface { surface: WlSurface { raw: a[0] } },
+        3 => XdgActivationTokenV1Request.Commit,
+        4 => XdgActivationTokenV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn XdgActivationTokenV1.send_done(me: XdgActivationTokenV1, token: str) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_text(mut b, token)]
+    let _ = Shim.post(me.raw, 0, args, b.view_of())
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZxdgDecorationManagerV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ZxdgDecorationManagerV1Request {
+    Destroy
+    GetToplevelDecoration { id: ZxdgToplevelDecorationV1, toplevel: XdgToplevel }
+}
+
+pub fn ZxdgDecorationManagerV1.decode(op: u32, a: [u64], b: [u8]) -> ZxdgDecorationManagerV1Request fails { std.Malformed } {
+    match op {
+        0 => ZxdgDecorationManagerV1Request.Destroy,
+        1 => ZxdgDecorationManagerV1Request.GetToplevelDecoration { id: ZxdgToplevelDecorationV1 { raw: a[0] }, toplevel: XdgToplevel { raw: a[1] } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZxdgToplevelDecorationV1 { pub raw: u64 }
+pub const ZXDG_TOPLEVEL_DECORATION_V1_ERROR_UNCONFIGURED_BUFFER: u32 = 0
+pub const ZXDG_TOPLEVEL_DECORATION_V1_ERROR_ALREADY_CONSTRUCTED: u32 = 1
+pub const ZXDG_TOPLEVEL_DECORATION_V1_ERROR_ORPHANED: u32 = 2
+pub const ZXDG_TOPLEVEL_DECORATION_V1_ERROR_INVALID_MODE: u32 = 3
+pub const ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE: u32 = 1
+pub const ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE: u32 = 2
+
+@derive(Copy)
+pub enum ZxdgToplevelDecorationV1Request {
+    Destroy
+    SetMode { mode: u32 }
+    UnsetMode
+}
+
+pub fn ZxdgToplevelDecorationV1.decode(op: u32, a: [u64], b: [u8]) -> ZxdgToplevelDecorationV1Request fails { std.Malformed } {
+    match op {
+        0 => ZxdgToplevelDecorationV1Request.Destroy,
+        1 => ZxdgToplevelDecorationV1Request.SetMode { mode: a[0].to_u32() },
+        2 => ZxdgToplevelDecorationV1Request.UnsetMode,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZxdgToplevelDecorationV1.send_configure(me: ZxdgToplevelDecorationV1, mode: u32) needs { Shim } {
+    let args: [u64; 1] = [mode.to_u64()]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZxdgOutputManagerV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ZxdgOutputManagerV1Request {
+    Destroy
+    GetXdgOutput { id: ZxdgOutputV1, output: WlOutput }
+}
+
+pub fn ZxdgOutputManagerV1.decode(op: u32, a: [u64], b: [u8]) -> ZxdgOutputManagerV1Request fails { std.Malformed } {
+    match op {
+        0 => ZxdgOutputManagerV1Request.Destroy,
+        1 => ZxdgOutputManagerV1Request.GetXdgOutput { id: ZxdgOutputV1 { raw: a[0] }, output: WlOutput { raw: a[1] } },
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ZxdgOutputV1 { pub raw: u64 }
+
+@derive(Copy)
+pub enum ZxdgOutputV1Request {
+    Destroy
+}
+
+pub fn ZxdgOutputV1.decode(op: u32, a: [u64], b: [u8]) -> ZxdgOutputV1Request fails { std.Malformed } {
+    match op {
+        0 => ZxdgOutputV1Request.Destroy,
+        _ => { fail std.Malformed { at: op.to_u64() } }
+    }
+}
+
+pub fn ZxdgOutputV1.send_logical_position(me: ZxdgOutputV1, x: i32, y: i32) needs { Shim } {
+    let args: [u64; 2] = [x.to_i64().to_u64(), y.to_i64().to_u64()]
+    let _ = Shim.post(me.raw, 0, args, [])
+}
+
+pub fn ZxdgOutputV1.send_logical_size(me: ZxdgOutputV1, width: i32, height: i32) needs { Shim } {
+    let args: [u64; 2] = [width.to_i64().to_u64(), height.to_i64().to_u64()]
+    let _ = Shim.post(me.raw, 1, args, [])
+}
+
+pub fn ZxdgOutputV1.send_done(me: ZxdgOutputV1) needs { Shim } {
+    let args: [u64; 0] = []
+    let _ = Shim.post(me.raw, 2, args, [])
+}
+
+pub fn ZxdgOutputV1.send_name(me: ZxdgOutputV1, name: str) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_text(mut b, name)]
+    let _ = Shim.post(me.raw, 3, args, b.view_of())
+}
+
+pub fn ZxdgOutputV1.send_description(me: ZxdgOutputV1, description: str) needs { Shim } {
+    let b = std.bytes.Bytes.new()
+    let args: [u64; 1] = [put_text(mut b, description)]
+    let _ = Shim.post(me.raw, 4, args, b.view_of())
 }

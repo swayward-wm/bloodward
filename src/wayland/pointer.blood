@@ -1,0 +1,7 @@
+namespace bloodward.wayland.pointer
+
+/// Nothing draws a cursor yet, so `set_cursor` is accepted and ignored.
+pub fn request(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlPointer, move req: bloodward.wl.WlPointerRequest) needs { bloodward.wl.Shim } {
+    if req is .Release { bloodward.wl.Shim.destroy(me.raw) }
+}
+pub fn gone(mut s: bloodward.wayland.State, raw: u64) needs { bloodward.wl.Shim } {}

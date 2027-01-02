@@ -115,6 +115,8 @@
             freetype
           ]);
 
+        # xf86drm.h includes <drm.h> from libdrm's nested UAPI include directory.
+        NIX_CFLAGS_COMPILE = "-isystem ${pkgs.libdrm.dev}/include/libdrm";
         NIX_CFLAGS_LINK = "-Wl,-rpath,${pkgs.lib.makeLibraryPath (runtimeDeps pkgs)}";
         BLOOD_LIBLLVM = "${pkgs.llvmPackages.libllvm.lib}/lib/libLLVM.so";
 

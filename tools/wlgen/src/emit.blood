@@ -24,7 +24,7 @@ pub fn upper(s: str) -> str {
 /// Argument names that are Blood keywords.
 pub fn ident(s: str) -> str {
     match s {
-        "region" | "test" | "recur" | "type" | "view" | "move" | "mut" | "enum" | "struct" | "service" | "layer" => "r#$s",
+        "region" | "test" | "recur" | "type" | "view" | "move" | "mut" | "enum" | "struct" | "service" | "layer" | "namespace" => "r#$s",
         _ => s.clone(),
     }
 }
@@ -137,11 +137,16 @@ priv fn emit_close_fds(mut o: std.bytes.Bytes, all: Vec<Iface>) {
     o.push_str("/// Closes the fds of a request nobody will decode.\npub fn close_fds(iface: u32, op: u32, a: [u64]) needs { std.os.Libc } {\n    match (iface, op) {\n")
     for i in 0..all.len() {
         for k in 0..all[i].requests.len() {
+            let opened = false
             for n in 0..all[i].requests[k].args.len() {
-                if all[i].requests[k].args[n].kind == 'h' {
-                    o.push_str("        ($i, $k) => std.os.close_quiet(std.os.from_raw(a[$n].to_i32())),\n")
+                if all[i].requests[k].args[n].kind != 'h' { continue }
+                if !opened {
+                    o.push_str("        ($i, $k) => {\n")
+                    opened = true
                 }
+                o.push_str("            std.os.close_quiet(std.os.from_raw(a[$n].to_i32()))\n")
             }
+            if opened { o.push_str("        },\n") }
         }
     }
     o.push_str("        _ => {}\n    }\n}\n\n")

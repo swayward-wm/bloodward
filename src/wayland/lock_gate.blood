@@ -1,0 +1,36 @@
+namespace bloodward.wayland
+
+@derive(Copy, Eq, Show)
+pub enum LockPhase { Open, Arming, Locked, Abandoned }
+
+/// Output keys are server output numbers, not client wl_output resource IDs.
+pub struct LockGate {
+    /// Only session_lock changes the phase, generation and surface map.
+    pub phase: LockPhase
+    pub lock_gen: u64
+    pub surfaces: Map<u64, bloodward.wl.WlSurface>
+    /// Only flip completion records coverage; render/DRM may clear it.
+    pub presented_lock_gen: Map<u64, Option<u64>>
+}
+
+pub fn LockGate.new() -> LockGate {
+    LockGate {
+        phase: .Open, lock_gen: 0 // First accepted lock increments to 1.
+        surfaces: Map.new<u64, bloodward.wl.WlSurface>()
+        presented_lock_gen: Map.new<u64, Option<u64>>()
+    }
+}
+
+pub fn LockGate.allows_normal(g: LockGate) -> bool { g.phase == .Open }
+
+pub fn LockGate.accepts_focus(g: LockGate, surface: bloodward.wl.WlSurface) -> bool {
+    if g.allows_normal() { return true }
+    for lock_surface in g.surfaces.values_view() {
+        if lock_surface == surface { return true }
+    }
+    false
+}
+
+pub fn LockGate.is_covered(g: LockGate, out: u64) -> bool {
+    g.presented_lock_gen.lookup(out) == .Some(.Some(g.lock_gen))
+}

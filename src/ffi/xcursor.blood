@@ -1,0 +1,20 @@
+namespace bloodward.ffi
+
+// XcursorImage from X11/Xcursor/Xcursor.h. Premultiplied ARGB32 pixels
+// borrow from the image and become invalid on destroy.
+@repr(C) @derive(Copy)
+pub struct XcursorImage {
+    pub version: u32
+    pub size: u32
+    pub width: u32
+    pub height: u32
+    pub xhot: u32
+    pub yhot: u32
+    pub delay: u32
+    pub pixels: std.ffi.Ptr<u32>
+}
+
+pub extern service Xcursor {
+    fn load_image(shape: std.ffi.CStr, theme: Option<std.ffi.CStr>, size: i32) -> Option<std.ffi.Ptr<XcursorImage>> = "XcursorLibraryLoadImage"
+    fn destroy_image(image: std.ffi.Ptr<XcursorImage>) = "XcursorImageDestroy"
+}

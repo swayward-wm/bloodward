@@ -8,3 +8,12 @@ test "signature carries since, nullability and order" {
     assert pascal("a_b") == "AB"
     assert emit(all).contains("Shim.msg(0, 0, c\"r\", c\"2n?s\", [0, -1])")
 }
+
+test "one cleanup arm owns both descriptors of a request" {
+    let src = "<protocol name='p'><interface name='fd_owner' version='1'><request name='pair'><arg name='first' type='fd'/><arg name='flags' type='uint'/><arg name='second' type='fd'/></request></interface></protocol>"
+    let all: Vec<Iface> = []
+    parse(std.bytes.of_str(src), mut all)?
+    let generated = emit(all)
+    let arm = "(0, 0) => {\n            std.os.close_quiet(std.os.from_raw(a[0].to_i32()))\n            std.os.close_quiet(std.os.from_raw(a[2].to_i32()))\n        },"
+    assert generated.contains(arm)
+}

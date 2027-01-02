@@ -1,0 +1,122 @@
+namespace bloodward.ffi
+
+@repr(transparent) @derive(Copy, Eq, Hash) pub struct InputHandle { priv raw: u64 }
+@repr(transparent) @derive(Copy, Eq, Hash) pub struct InputEvent { priv raw: u64 }
+@repr(transparent) @derive(Copy, Eq, Hash) pub struct InputDevice { priv raw: u64 }
+@repr(transparent) @derive(Copy, Eq, Hash) pub struct InputKeyboard { priv raw: u64 }
+@repr(transparent) @derive(Copy, Eq, Hash) pub struct InputPointer { priv raw: u64 }
+@repr(transparent) @derive(Copy, Eq, Hash) pub struct InputTouch { priv raw: u64 }
+
+// Event and capability values from libinput.h. Keep tags open: newer libinput
+// versions can deliver other kinds of events, which the backend may ignore.
+pub const INPUT_DEVICE_ADDED: u32 = 1
+pub const INPUT_DEVICE_REMOVED: u32 = 2
+pub const INPUT_KEYBOARD_KEY: u32 = 300
+pub const INPUT_POINTER_MOTION: u32 = 400
+pub const INPUT_POINTER_MOTION_ABSOLUTE: u32 = 401
+pub const INPUT_POINTER_BUTTON: u32 = 402
+pub const INPUT_POINTER_SCROLL_WHEEL: u32 = 404
+pub const INPUT_POINTER_SCROLL_FINGER: u32 = 405
+pub const INPUT_POINTER_SCROLL_CONTINUOUS: u32 = 406
+pub const INPUT_TOUCH_DOWN: u32 = 500
+pub const INPUT_TOUCH_UP: u32 = 501
+pub const INPUT_TOUCH_MOTION: u32 = 502
+pub const INPUT_TOUCH_CANCEL: u32 = 503
+pub const INPUT_TOUCH_FRAME: u32 = 504
+pub const INPUT_CAP_KEYBOARD: u32 = 0
+pub const INPUT_CAP_POINTER: u32 = 1
+pub const INPUT_CAP_TOUCH: u32 = 2
+pub const INPUT_KEY_PRESSED: u32 = 1
+pub const INPUT_BUTTON_PRESSED: u32 = 1
+pub const INPUT_AXIS_VERTICAL: u32 = 0
+pub const INPUT_AXIS_HORIZONTAL: u32 = 1
+
+pub extern service Libinput {
+    fn create(udev: UdevContext, devices: u64) -> Option<InputHandle> = "bw_input_create"
+    fn unref(input: InputHandle) -> Option<InputHandle> = "libinput_unref"
+    fn assign_seat(input: InputHandle, name: std.ffi.CStr) -> i32 = "libinput_udev_assign_seat"
+    fn fd(input: InputHandle) -> i32 = "libinput_get_fd"
+    fn dispatch(input: InputHandle) -> i32 = "libinput_dispatch"
+    fn suspend(input: InputHandle) = "libinput_suspend"
+    fn resume(input: InputHandle) -> i32 = "libinput_resume"
+    fn event(input: InputHandle) -> Option<InputEvent> = "libinput_get_event"
+    fn destroy_event(event: InputEvent) = "libinput_event_destroy"
+    fn kind(event: InputEvent) -> u32 = "libinput_event_get_type"
+    fn device(event: InputEvent) -> InputDevice = "libinput_event_get_device"
+    fn ref_device(dev: InputDevice) -> InputDevice = "libinput_device_ref"
+    fn unref_device(dev: InputDevice) -> Option<InputDevice> = "libinput_device_unref"
+    fn device_name(dev: InputDevice) -> std.ffi.CStr = "libinput_device_get_name"
+    fn sysname(dev: InputDevice) -> std.ffi.CStr = "libinput_device_get_sysname"
+    fn vendor(dev: InputDevice) -> u32 = "libinput_device_get_id_vendor"
+    fn product(dev: InputDevice) -> u32 = "libinput_device_get_id_product"
+    fn has_capability(dev: InputDevice, cap: u32) -> i32 = "libinput_device_has_capability"
+    fn tap_fingers(dev: InputDevice) -> i32 = "libinput_device_config_tap_get_finger_count"
+    fn set_tap(dev: InputDevice, state: u32) -> u32 = "libinput_device_config_tap_set_enabled"
+    fn set_natural_scroll(dev: InputDevice, on: i32) -> u32 = "libinput_device_config_scroll_set_natural_scroll_enabled"
+    fn set_accel_speed(dev: InputDevice, speed: f64) -> u32 = "libinput_device_config_accel_set_speed"
+    fn set_accel_profile(dev: InputDevice, profile: u32) -> u32 = "libinput_device_config_accel_set_profile"
+    fn set_left_handed(dev: InputDevice, on: i32) -> u32 = "libinput_device_config_left_handed_set"
+    fn set_middle_emulation(dev: InputDevice, state: u32) -> u32 = "libinput_device_config_middle_emulation_set_enabled"
+    fn set_click_method(dev: InputDevice, method: u32) -> u32 = "libinput_device_config_click_set_method"
+    fn set_send_events(dev: InputDevice, mode: u32) -> u32 = "libinput_device_config_send_events_set_mode"
+
+    // These typed views borrow from the event and are invalid after destroy_event.
+    fn keyboard(event: InputEvent) -> Option<InputKeyboard> = "libinput_event_get_keyboard_event"
+    fn key_time(event: InputKeyboard) -> u64 = "libinput_event_keyboard_get_time_usec"
+    fn key(event: InputKeyboard) -> u32 = "libinput_event_keyboard_get_key"
+    fn key_state(event: InputKeyboard) -> u32 = "libinput_event_keyboard_get_key_state"
+    fn seat_key_count(event: InputKeyboard) -> u32 = "libinput_event_keyboard_get_seat_key_count"
+    fn pointer(event: InputEvent) -> Option<InputPointer> = "libinput_event_get_pointer_event"
+    fn pointer_time(event: InputPointer) -> u64 = "libinput_event_pointer_get_time_usec"
+    fn dx(event: InputPointer) -> f64 = "libinput_event_pointer_get_dx"
+    fn dy(event: InputPointer) -> f64 = "libinput_event_pointer_get_dy"
+    fn dx_unaccelerated(event: InputPointer) -> f64 = "libinput_event_pointer_get_dx_unaccelerated"
+    fn dy_unaccelerated(event: InputPointer) -> f64 = "libinput_event_pointer_get_dy_unaccelerated"
+    fn abs_x(event: InputPointer, width: u32) -> f64 = "libinput_event_pointer_get_absolute_x_transformed"
+    fn abs_y(event: InputPointer, height: u32) -> f64 = "libinput_event_pointer_get_absolute_y_transformed"
+    fn button(event: InputPointer) -> u32 = "libinput_event_pointer_get_button"
+    fn button_state(event: InputPointer) -> u32 = "libinput_event_pointer_get_button_state"
+    fn seat_button_count(event: InputPointer) -> u32 = "libinput_event_pointer_get_seat_button_count"
+    fn has_axis(event: InputPointer, axis: u32) -> i32 = "libinput_event_pointer_has_axis"
+    fn scroll(event: InputPointer, axis: u32) -> f64 = "libinput_event_pointer_get_scroll_value"
+    fn scroll_v120(event: InputPointer, axis: u32) -> f64 = "libinput_event_pointer_get_scroll_value_v120"
+    fn touch(event: InputEvent) -> Option<InputTouch> = "libinput_event_get_touch_event"
+    fn touch_time(event: InputTouch) -> u64 = "libinput_event_touch_get_time_usec"
+    fn touch_slot(event: InputTouch) -> i32 = "libinput_event_touch_get_seat_slot"
+    fn touch_x(event: InputTouch, width: u32) -> f64 = "libinput_event_touch_get_x_transformed"
+    fn touch_y(event: InputTouch, height: u32) -> f64 = "libinput_event_touch_get_y_transformed"
+}
+
+/// libinput's restricted-open callbacks are synchronous; they cannot defer fd
+/// acquisition to the event queue. Only the fd-to-seat-device mapping lives here.
+struct InputDevices { seat: SeatHandle, ids: Map<i32, i32> }
+
+/// Keep the cookie and seat alive through Libinput.unref. Do not borrow the box
+/// across calls into libinput (assign, suspend, resume and unref can call back).
+pub fn input_devices_new(seat: SeatHandle) -> u64 {
+    std.hot.box_new<InputDevices>(InputDevices { seat, ids: Map.new<i32, i32>() })
+}
+pub fn input_devices_drop(cookie: u64) { std.hot.box_drop<InputDevices>(cookie) }
+
+@c_fn("bw_on_input_open")
+pub fn on_input_open(path: std.ffi.CStr, flags: i32, cookie: u64) -> i32 needs { Libseat } {
+    // libseat chooses the open flags, as in wlroots/backend/libinput/backend.c.
+    std.hot.with_box_mut<InputDevices, i32>(cookie) { mut devices =>
+        let fd = -1i32
+        try {
+            let id = Libseat.open_device(devices.seat, path, mut fd)?
+            devices.ids.insert(fd, id)
+            fd
+        } catch { std.os.Errno { code } => -code }
+    }
+}
+
+@c_fn("bw_on_input_close")
+pub fn on_input_close(fd: i32, cookie: u64) needs { Libseat, std.os.Libc } {
+    std.hot.with_box_mut<InputDevices, ()>(cookie) { mut devices =>
+        if devices.ids.remove(fd) is .Some(id) {
+            let _ = Libseat.close_device(devices.seat, id)
+            std.os.close_quiet(std.os.from_raw(fd))
+        }
+    }
+}

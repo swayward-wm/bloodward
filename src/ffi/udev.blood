@@ -1,0 +1,36 @@
+namespace bloodward.ffi
+
+@repr(transparent) @derive(Copy) pub struct UdevContext { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct UdevDevice { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct UdevEnumerate { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct UdevEntry { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct UdevMonitor { priv raw: u64 }
+
+pub extern service Udev {
+    fn create() -> Option<UdevContext> = "udev_new"
+    fn unref(ctx: UdevContext) -> Option<UdevContext> = "udev_unref"
+    fn enumerate(ctx: UdevContext) -> Option<UdevEnumerate> = "udev_enumerate_new"
+    fn unref_enumerate(e: UdevEnumerate) -> Option<UdevEnumerate> = "udev_enumerate_unref"
+    fn match_subsystem(e: UdevEnumerate, subsystem: std.ffi.CStr) -> i32 = "udev_enumerate_add_match_subsystem"
+    fn scan(e: UdevEnumerate) -> i32 = "udev_enumerate_scan_devices"
+    // Entry handles and names borrow from the enumerator.
+    fn first(e: UdevEnumerate) -> Option<UdevEntry> = "udev_enumerate_get_list_entry"
+    fn next(e: UdevEntry) -> Option<UdevEntry> = "udev_list_entry_get_next"
+    fn entry_name(e: UdevEntry) -> Option<std.ffi.CStr> = "udev_list_entry_get_name"
+    fn device(ctx: UdevContext, path: std.ffi.CStr) -> Option<UdevDevice> = "udev_device_new_from_syspath"
+    fn unref_device(dev: UdevDevice) -> Option<UdevDevice> = "udev_device_unref"
+    fn devnode(dev: UdevDevice) -> Option<std.ffi.CStr> = "udev_device_get_devnode"
+    fn sysname(dev: UdevDevice) -> Option<std.ffi.CStr> = "udev_device_get_sysname"
+    fn property(dev: UdevDevice, name: std.ffi.CStr) -> Option<std.ffi.CStr> = "udev_device_get_property_value"
+    fn sysattr(dev: UdevDevice, name: std.ffi.CStr) -> Option<std.ffi.CStr> = "udev_device_get_sysattr_value"
+    /// Borrowed parent: do not unref it.
+    fn parent(dev: UdevDevice) -> Option<UdevDevice> = "udev_device_get_parent"
+    fn action(dev: UdevDevice) -> Option<std.ffi.CStr> = "udev_device_get_action"
+    fn monitor(ctx: UdevContext, name: std.ffi.CStr) -> Option<UdevMonitor> = "udev_monitor_new_from_netlink"
+    fn unref_monitor(m: UdevMonitor) -> Option<UdevMonitor> = "udev_monitor_unref"
+    fn monitor_filter(m: UdevMonitor, subsystem: std.ffi.CStr, devtype: Option<std.ffi.CStr>) -> i32 = "udev_monitor_filter_add_match_subsystem_devtype"
+    fn monitor_enable(m: UdevMonitor) -> i32 = "udev_monitor_enable_receiving"
+    fn monitor_fd(m: UdevMonitor) -> i32 = "udev_monitor_get_fd"
+    /// References returned by receive must be unref'd.
+    fn receive(m: UdevMonitor) -> Option<UdevDevice> = "udev_monitor_receive_device"
+}
