@@ -4,7 +4,7 @@
 
 > **Status: Early Beta.** Bloodward runs daily-driver bare-metal Wayland + Xwayland sessions (DRM/KMS, GLES2, libinput, fractional scaling, Waybar, kanshi, swaylock, Chrome, Ghostty) and passes 99.9% of the Sway IPC oracle and i3's 242-file X11 suite — but it is young and still gaining real-world hardware mileage.
 
-<!-- TODO: capture live browser + Ghostty/fastfetch screenshot to docs/screenshot.png -->
+![Bloodward running a live bare-metal Wayland session on NixOS (Chrome, Ghostty, Waybar, 4K at 1.5x scale)](docs/screenshot.png)
 
 ## What & Why
 
