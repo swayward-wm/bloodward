@@ -15,14 +15,15 @@ fn open() -> Rig needs { bloodward.wl.Shim, std.os.Libc, std.sys.Env, std.sys.St
     let q = bloodward.ffi.queue_new()
     assert bloodward.wl.Shim.open(q) >= 0
     bloodward.wl.register()
-    let s = bloodward.wayland.State.new(false)
     bloodward.wayland.compositor.advertise()
-    bloodward.wayland.output.advertise(mut s, .{ number: 1, name: "A", description: "a", width: 10, height: 10, refresh_mhz: 1, scale: 2 })
     let n = bloodward.wl.Shim.socket()
     assert n > 0 // needs a writable XDG_RUNTIME_DIR
     let fd = std.os.into_raw(std.os.unix_connect("${std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""}/wayland-$n")?)
     std.os.fcntl_nonblocking(fd, true)?
+    let s = bloodward.wayland.State.new(false)
+    bloodward.wayland.output.advertise(mut s, .{ number: 1, name: "A", description: "a", width: 10, height: 10, refresh_mhz: 1, scale: 2 })
     let r = Rig { q, s: move s, fd }
+    errdefer close(move r)
     for e in r.ask(1, 1, [REGISTRY]) {
         let bytes: Vec<u8> = []
         for w in e.args[2..e.args.len() - 1] { bytes.push_u32_le(w) }
@@ -34,6 +35,7 @@ fn close(move r: Rig) needs { bloodward.wl.Shim, std.os.Libc } {
     std.os.close_quiet(std.os.from_raw(r.fd))
     bloodward.wl.Shim.close()
     std.hot.box_drop<bloodward.ffi.Batch>(r.q)
+    r.s.close()
 }
 
 /// Sends one request, then returns every event that is waiting.

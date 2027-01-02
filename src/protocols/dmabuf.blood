@@ -218,6 +218,7 @@ test "dmabuf checks plane indices, gaps, repeated planes, and fd extents" {
 test "dmabuf owns add descriptors through error and destructor paths" {
     provide { std.os.Libc, bloodward.wayland.xkb.Xkb, bloodward.wl.Shim } {
         let s = bloodward.wayland.State.new(false)
+        defer { provide { std.os.Libc } { s.close() } }
         let batch = bloodward.ffi.Batch.new()
         let iface = bloodward.wl.ZWP_LINUX_BUFFER_PARAMS_V1
         for index in [0u64, 4] {

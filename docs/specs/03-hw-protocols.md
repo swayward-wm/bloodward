@@ -365,7 +365,8 @@ To pass Sway's criteria engine and unlock the 242-file i3 X11 test suite, `src/x
 - **ICCCM close & focus:** Send `WM_DELETE_WINDOW` if supported in `WM_PROTOCOLS`, else `xcb_kill_client`. Update `_NET_ACTIVE_WINDOW` and `xcb_set_input_focus` on focus change.
   // ref: owl/src/xwayland.c:owl_xwayland_window_close
   // ref: owl/src/xwayland.c:owl_xwayland_window_focus
-- **Clipboard bridge:** Minimal `CLIPBOARD` and `PRIMARY` selection proxy between `wl_data_device`/`wp_primary_selection` and X11 `SelectionRequest`/`SelectionNotify` (capped at `<= 450 LOC`).
+- **Clipboard bridge:** XFixes tracks `CLIPBOARD` and `PRIMARY`; the proxy offers byte-oriented MIME targets through `wl_data_device`, primary selection and both data-control protocols. Each board can have one incoming conversion; the WM serves one outgoing request at a time. Transfers (including INCR) are limited to 1 MiB and five seconds. A lock rejects requests, hides imported offers and cancels transfers, including when the X socket is stalled. This does not interpose on transfers between two clients of the same X server. `MULTIPLE` and legacy text transcoding are out of scope.
+- **Window polish:** Use XRes for the reported PID if `_NET_WM_PID` is absent. Publish one root DPI (`96 ×` the largest enabled output scale, rounded), without changing the logical X geometry. Fit floating map, client resize requests and interactive resize to the ICCCM size hints; the tiling layout still controls tiled clients. Honor Motif CSD on floating windows using the same frame policy as Wayland clients.
 
 ---
 

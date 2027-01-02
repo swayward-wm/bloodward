@@ -221,7 +221,9 @@ priv fn spawn(display: u32, mode: Mode, fds: [i32]) -> std.os.Fd needs { Platfor
     defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
     let mask = std.sys.SigSet { words: [0; 16] }
     spawn_ok(std.sys.ProcSys.attrs_sigmask(mut attrs, mut mask))?
-    spawn_ok(std.sys.ProcSys.attrs_flags(mut attrs, 8))? // POSIX_SPAWN_SETSIGMASK
+    mask.words[0] = 1u64 << (std.os.SIGPIPE - 1).to_u64()
+    spawn_ok(std.sys.ProcSys.attrs_sigdefault(mut attrs, mut mask))?
+    spawn_ok(std.sys.ProcSys.attrs_flags(mut attrs, 8 | 4))? // POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF
     let fd = -1
     provide { std.mem.Arena } {
         let args: Vec<str> = ["Xwayland", ":$display", "-rootless", "-wm", "4", "-listenfd", "5", "-listenfd", "6", "-displayfd", "7", "-nolisten", "tcp"]
@@ -447,7 +449,7 @@ pub fn Server.close(move s: Server) needs { Platform, bloodward.ffi.Xcb, bloodwa
 
 /// The window manager may have more to read, or a full socket to wait for, whatever the poller says.
 pub fn Server.deadline(s: Server, x: xwm.State) -> Option<u64> {
-    match s.state { .Starting { process, .. } => .Some(process.until), .Recovering { until, .. } => .Some(until), .Ready { process, .. } => if process.lost.is_some() { process.lost } else if x.stuck != process.stuck.is_some() || x.behind && !x.stuck { .Some(0) } else { process.stuck }, _ => .None }
+    match s.state { .Starting { process, .. } => .Some(process.until), .Recovering { until, .. } => .Some(until), .Ready { process, .. } => if process.lost.is_some() { process.lost } else if x.stuck != process.stuck.is_some() || x.behind && !x.stuck { .Some(0) } else { if process.stuck.is_some() { process.stuck } else { xwm.selection_deadline(x) } }, _ => .None }
 }
 
 priv fn retry(mut failures: u32, move d: Display, now: u64) -> XwlState needs { Platform, std.os.Libc, std.sys.Stdio } {
@@ -481,7 +483,7 @@ priv fn launch(mut failures: u32, mut w: bloodward.wayland.State, move d: Displa
     .Starting { display: move d, process: move started }
 }
 
-priv fn drop_client(mut w: bloodward.wayland.State) needs { bloodward.wl.Shim } {
+priv fn drop_client(mut w: bloodward.wayland.State) needs { bloodward.wl.Shim, std.os.Libc } {
     bloodward.wl.Shim.xwayland_drop()
     w.xwl_shell.activate(0)
     xwm.reset(mut w)

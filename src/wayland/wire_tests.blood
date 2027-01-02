@@ -18,16 +18,18 @@ fn open(again: bool = false) -> Rig needs { bloodward.wl.Shim, std.os.Libc, std.
     let q = bloodward.ffi.queue_new()
     assert bloodward.wl.Shim.open(q) >= 0
     if !again { bloodward.wl.register() }
-    let s = bloodward.wayland.State.new(false)
     bloodward.wayland.compositor.advertise()
     bloodward.wayland.subcompositor.advertise()
     bloodward.wayland.data_device.advertise()
     bloodward.protocols.xdg_shell.advertise()
     let _ = bloodward.wl.Shim.global(bloodward.wl.WL_SEAT, 9, 0) // without a keymap
-    bloodward.wayland.output.advertise(mut s, .{ number: 1, name: "A", description: "a", width: 10, height: 10, refresh_mhz: 1, scale: 2 })
     let n = bloodward.wl.Shim.socket()
     assert n > 0 // needs a writable XDG_RUNTIME_DIR
-    let r = Rig { q, s: move s, socket: n, fd: dial(n)? }
+    let fd = dial(n)?
+    let s = bloodward.wayland.State.new(false)
+    bloodward.wayland.output.advertise(mut s, .{ number: 1, name: "A", description: "a", width: 10, height: 10, refresh_mhz: 1, scale: 2 })
+    let r = Rig { q, s: move s, socket: n, fd }
+    errdefer close(move r)
     r.greet()?
     move r
 }
@@ -61,6 +63,7 @@ fn close(move r: Rig) needs { bloodward.wl.Shim, std.os.Libc } {
     std.os.close_quiet(std.os.from_raw(r.fd))
     bloodward.wl.Shim.close()
     std.hot.box_drop<bloodward.ffi.Batch>(r.q)
+    r.s.close()
 }
 
 /// Sends one request, then returns every event that is waiting.
@@ -289,6 +292,7 @@ test "wire: a finger does not outlive its surface or its client" {
 test "touch forgets the frame it owes a wl_touch that is gone" {
     provide { bloodward.wl.Shim } {
         let s = bloodward.wayland.State.new(false)
+        defer { provide { std.os.Libc } { s.close() } }
         s.touch.unframed = [7u64, 8].to_vec()
         bloodward.wayland.touch.gone(mut s, 7)
         assert s.touch.unframed == [8u64]
@@ -376,6 +380,7 @@ test "wire: lock_focus holds for everything that used a focus from before the lo
     provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.os.Libc, std.sys.Host } {
         for (phase, free) in [(bloodward.wayland.LockPhase.Open, true), (.Arming, false), (.Locked, false), (.Abandoned, false)] {
             let r = open(!free)?
+            defer close(move r)
             let (comp, seat, manager) = (r.bind("wl_compositor", 6), r.bind("wl_seat", 9), r.bind("wl_data_device_manager", 3))
             r.s.seat.keymap = bloodward.wayland.xkb.default_keymap()
             let .Some(keymap) = r.s.seat.keymap else { assert false; return }
@@ -423,7 +428,6 @@ test "wire: lock_focus holds for everything that used a focus from before the lo
             let press = r.press_then(h, phase)
             let begun = r.ask(device, 0, [dragged, surface, 0, press])
             assert r.s.data.drag.is_some() == free && begun.any({ e => e.object == dragged && e.op == 2 }) != free
-            close(move r)
             std.os.close_quiet(std.os.from_raw(keymap.fd))
         }
     }
@@ -433,6 +437,7 @@ test "wire: the clipboard is shut under a lock, even for the client whose lock s
     provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.os.Libc, std.sys.Host } {
         let r = open()?
         let (comp, seat, manager) = (r.bind("wl_compositor", 6), r.bind("wl_seat", 9), r.bind("wl_data_device_manager", 3))
+        defer close(move r)
         let (device, first, second) = (r.make(manager, 1, [seat]), r.make(manager, 0), r.make(manager, 0))
         let _ = r.ask(first, 0, words_of("text/plain"))
         let _ = r.make(comp, 0)
@@ -463,7 +468,24 @@ test "wire: the clipboard is shut under a lock, even for the client whose lock s
         let _ = bloodward.wayland.seat.focus(mut r.s, .Some(h))
         let back = r.hear()
         assert offer != 0 && names(back).ends_with(".0 $device.5") && offer_in(back, device) != 0 // `first` is still there
-        close(move r)
+    }
+}
+
+test "wire: replacing an X11 selection retires its offers with no keyboard focus" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = open()?
+        defer close(move r)
+        let (comp, seat, manager) = (r.bind("wl_compositor", 6), r.bind("wl_seat", 9), r.bind("wl_data_device_manager", 3))
+        let device = r.make(manager, 1, [seat])
+        let _ = r.make(comp, 0)
+        let surface = r.surface()
+        assert bloodward.wayland.seat.focus(mut r.s, .Some(surface)) == .Moved
+        bloodward.wayland.data_device.import_x11(mut r.s, ["text/plain"])
+        assert offer_in(r.hear(), device) != 0 && r.s.data.offers.len() == 1
+        let _ = bloodward.wayland.seat.focus(mut r.s, .None)
+        assert r.s.data.offers.len() == 1
+        bloodward.wayland.data_device.import_x11(mut r.s, [])
+        assert r.s.data.offers.is_empty()
     }
 }
 

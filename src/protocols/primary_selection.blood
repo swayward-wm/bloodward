@@ -4,9 +4,9 @@ namespace bloodward.protocols.primary_selection
 // `wayland.data_device`, but without drags.
 
 /// Where the data is. A clipboard manager's source is filed in `sources` while it is the selection.
-@derive(Copy, Eq) pub enum Origin { Client(bloodward.wl.ZwpPrimarySelectionSourceV1), Control(bloodward.wl.ExtDataControlSourceV1) }
-fn Origin.raw(o: Origin) -> u64 { match o { .Client(c) => c.raw, .Control(c) => c.raw } }
-fn Origin.send(o: Origin, mime: str, fd: i32) needs { bloodward.wl.Shim } { match o { .Client(c) => c.send_send(mime, fd), .Control(c) => c.send_send(mime, fd) } } // libwayland sends a duplicate
+@derive(Copy, Eq) pub enum Origin { Client(bloodward.wl.ZwpPrimarySelectionSourceV1), Control(bloodward.wl.ExtDataControlSourceV1), X11 }
+fn Origin.raw(o: Origin) -> u64 { match o { .Client(c) => c.raw, .Control(c) => c.raw, .X11 => 0 } }
+fn Origin.send(o: Origin, mime: str, fd: i32) needs { bloodward.wl.Shim } { match o { .Client(c) => c.send_send(mime, fd), .Control(c) => c.send_send(mime, fd), .X11 => () } } // libwayland sends a duplicate
 /// A source may be the selection or not yet have been. A spent one is inert.
 @derive(Copy, Eq) enum Use { Live, Spent }
 struct Source { mimes: Vec<str> = [], use: Use = .Live }
@@ -45,15 +45,18 @@ pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64],
             .Destroy => bloodward.wl.Shim.destroy(e.target),
         },
         _ => match bloodward.wl.ZwpPrimarySelectionOfferV1.decode(e.op, a, b)? {
-            .Receive { mime_type, fd } => receive(s, e.target, mime_type, fd),
+            .Receive { mime_type, fd } => receive(mut s, e.target, mime_type, fd),
             .Destroy => bloodward.wl.Shim.destroy(e.target),
         },
     }
 }
 
 /// While the session is locked nobody reads the selection, not even the lock screen.
-fn receive(s: bloodward.wayland.State, offer: u64, mime: str, fd: i32) needs { bloodward.wl.Shim, std.os.Libc } {
-    if s.primary_selection.offers.contains(offer) && s.lock_gate.allows_normal() && s.primary_selection.selection is .Some(now) { now.source.send(mime, fd) }
+fn receive(mut s: bloodward.wayland.State, offer: u64, mime: str, fd: i32) needs { bloodward.wl.Shim, std.os.Libc } {
+    if s.primary_selection.offers.contains(offer) && s.lock_gate.allows_normal() && s.primary_selection.selection is .Some(now) {
+        if now.source == .X11 { bloodward.xwayland.xwm.paste(mut s, .Primary, mime, fd); return }
+        now.source.send(mime, fd)
+    }
     std.os.close_quiet(std.os.from_raw(fd))
 }
 
@@ -75,6 +78,7 @@ priv fn install(mut s: bloodward.wayland.State, source: Option<Origin>, serial: 
         match held.source {
             .Client(c) => { let _ = s.primary_selection.sources.modify(c.raw) { it => it.use = .Spent }; c.send_cancelled() },
             .Control(c) => { let _ = s.primary_selection.sources.remove(c.raw); bloodward.protocols.data_control.cancel(mut s.data_control, c) },
+            .X11 => (),
         }
     }
     tell(mut s)
@@ -115,6 +119,14 @@ pub fn manage(mut s: bloodward.wayland.State, source: Option<bloodward.wl.ExtDat
     install(mut s, if source is .Some(c) { .Some(.Control(c)) } else { .None }, bloodward.wl.Shim.serial())
 }
 pub fn manager_gone(mut s: bloodward.wayland.State, source: bloodward.wl.ExtDataControlSourceV1) needs { bloodward.wl.Shim } { lose(mut s, source.raw) }
+pub fn import_x11(mut s: bloodward.wayland.State, mimes: Vec<str>) needs { bloodward.wl.Shim } {
+    let replacing = s.primary_selection.selection is .Some(it) && it.source == .X11
+    if mimes.is_empty() && !replacing { return }
+    s.primary_selection.sources.insert(0, Source { mimes: mimes.clone() })
+    let next: Option<Origin> = if mimes.is_empty() { .None } else { .Some(.X11) }
+    install(mut s, next, bloodward.wl.Shim.serial())
+    if replacing && next == .Some(.X11) { tell(mut s) }
+}
 pub fn held(p: State) -> Option<(Origin, Vec<str>)> {
     let .Some(now) = p.selection else { return .None }
     if p.sources.get_view(now.source.raw()) is .Some(src) { .Some((now.source, src.mimes.clone())) } else { .None }

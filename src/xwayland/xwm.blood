@@ -8,15 +8,18 @@ namespace bloodward.xwayland.xwm
 @derive(Copy, Eq) enum Atom {
     WmProtocols, WmDeleteWindow, WmTakeFocus, WmState, WmClass, WmName, WmWindowRole, WmHints, WmNormalHints, WmTransientFor, WmS0
     Utf8String, MotifWmHints, WlSurfaceId, WlSurfaceSerial
+    Clipboard, Targets, Incr, Text, SelectionProperty, ResourceManager, Timestamp
     NetSupported, NetSupportingWmCheck, NetActiveWindow, NetCloseWindow, NetClientList, NetClientListStacking, NetWmName, NetWmPid, NetWmState, NetWmWindowType
     Fullscreen, Modal, DemandsAttention, Focused, MaximizedVert, MaximizedHorz
-    Type(bloodward.tree.WindowType)
+    Type(bloodward.tree.WindowType), XResPid
 }
-const ATOMS: [(Atom, std.ffi.CStr); 44] = [
+const ATOMS: [(Atom, std.ffi.CStr); 51] = [
     (.WmProtocols, c"WM_PROTOCOLS"), (.WmDeleteWindow, c"WM_DELETE_WINDOW"), (.WmTakeFocus, c"WM_TAKE_FOCUS"), (.WmState, c"WM_STATE")
     (.WmClass, c"WM_CLASS"), (.WmName, c"WM_NAME"), (.WmWindowRole, c"WM_WINDOW_ROLE"), (.WmHints, c"WM_HINTS"), (.WmNormalHints, c"WM_NORMAL_HINTS")
     (.WmTransientFor, c"WM_TRANSIENT_FOR"), (.WmS0, c"WM_S0"), (.Utf8String, c"UTF8_STRING"), (.MotifWmHints, c"_MOTIF_WM_HINTS")
     (.WlSurfaceId, c"WL_SURFACE_ID"), (.WlSurfaceSerial, c"WL_SURFACE_SERIAL"), (.NetSupported, c"_NET_SUPPORTED")
+    (.Clipboard, c"CLIPBOARD"), (.Targets, c"TARGETS"), (.Incr, c"INCR"), (.Text, c"TEXT")
+    (.SelectionProperty, c"_BLOODWARD_SELECTION"), (.ResourceManager, c"RESOURCE_MANAGER"), (.Timestamp, c"TIMESTAMP")
     // From here on, all are features that `_NET_SUPPORTED` names.
     (.NetSupportingWmCheck, c"_NET_SUPPORTING_WM_CHECK"), (.NetActiveWindow, c"_NET_ACTIVE_WINDOW"), (.NetCloseWindow, c"_NET_CLOSE_WINDOW")
     (.NetClientList, c"_NET_CLIENT_LIST"), (.NetClientListStacking, c"_NET_CLIENT_LIST_STACKING"), (.NetWmName, c"_NET_WM_NAME"), (.NetWmPid, c"_NET_WM_PID")
@@ -29,7 +32,7 @@ const ATOMS: [(Atom, std.ffi.CStr); 44] = [
     (.Type(.Notification), c"_NET_WM_WINDOW_TYPE_NOTIFICATION"), (.Type(.Desktop), c"_NET_WM_WINDOW_TYPE_DESKTOP"), (.Type(.Combo), c"_NET_WM_WINDOW_TYPE_COMBO")
     (.Type(.Dnd), c"_NET_WM_WINDOW_TYPE_DND")
 ]
-const FIRST_FEATURE: u64 = 16
+const FIRST_FEATURE: u64 = 23
 /// What `Window.learn` understands.
 const PROPERTIES: [Atom; 12] = [.WmClass, .WmName, .NetWmName, .WmWindowRole, .WmTransientFor, .WmProtocols, .WmHints, .WmNormalHints, .MotifWmHints, .NetWmState, .NetWmWindowType, .NetWmPid]
 // Atoms that every X11 server has.
@@ -38,7 +41,7 @@ const XA_WINDOW: u32 = 33
 
 // ---- the connection
 
-@derive(Copy) pub struct Wm { pub conn: bloodward.ffi.XcbConnection, root: u32, owner: u32, ids: [u32; 44] }
+@derive(Copy) pub struct Wm { pub conn: bloodward.ffi.XcbConnection, root: u32, owner: u32, ids: [u32; 51], selection_event: u8, res: bool }
 fn Wm.id(wm: Wm, a: Atom) -> u32 { for i in 0..ATOMS.len() { if ATOMS[i].0 == a { return wm.ids[i] } }; 0 }
 fn Wm.atom(wm: Wm, id: u32) -> Option<Atom> { for i in 0..ATOMS.len() { if wm.ids[i] == id { return .Some(ATOMS[i].0) } }; .None }
 
@@ -75,21 +78,24 @@ pub fn connect(move fd: std.os.Fd, mode: bloodward.xwayland.Mode) -> Wm needs { 
     if root == 0 { fail bloodward.xwayland.StartError.WmSetup }
     checked(c, bloodward.ffi.Xcb.change_window_attributes_checked(c, root, CW_EVENT_MASK, [1 << 20 | 1 << 19]))? // SubstructureRedirect, SubstructureNotify
     checked(c, bloodward.ffi.Xcb.redirect_subwindows_checked(c, root, 1))? // manually: we paint them
-    let ids = [0u32; 44]
+    let ids = [0u32; 51]
     let asked: Vec<bloodward.ffi.XcbCookie> = []
     for (_, name) in ATOMS { asked.push(bloodward.ffi.Xcb.intern_atom(c, 0, name.len().to_u16(), name)) }
     for i in 0..asked.len() { if bloodward.ffi.Xcb.intern_atom_reply(c, asked[i], .None) is .Some(reply) { ids[i] = bloodward.ffi.Xcb.reply_atom(reply) } } // `reply_atom` frees it
     if ids.any({ id => id == 0 }) { fail bloodward.xwayland.StartError.WmSetup }
     // In lazy mode the WM must not count as an active client, or -terminate never fires.
-    if mode == .Lazy && bloodward.ffi.Xcb.xfixes_present(c) != 0 {
+    let (xfixes, selection_event) = extension(c, c"XFIXES")
+    if xfixes {
         let cookie = bloodward.ffi.Xcb.xfixes_query_version(c, 6, 0)
         let .Some(reply) = bloodward.ffi.Xcb.xfixes_query_version_reply(c, move cookie, .None) else { fail bloodward.xwayland.StartError.WmSetup }
-        if bloodward.ffi.Xcb.xfixes_reply_major(reply) >= 6 {
+        let major = bloodward.ffi.Xcb.xfixes_reply_major(reply) // consumes the reply in every mode
+        if mode == .Lazy && major >= 6 {
             checked(c, bloodward.ffi.Xcb.xfixes_set_client_disconnect_mode_checked(c, bloodward.ffi.XCB_XFIXES_CLIENT_DISCONNECT_FLAGS_TERMINATE))?
         }
     }
-    let wm = Wm { conn: c, root, owner: bloodward.ffi.Xcb.generate_id(c), ids }
+    let wm = Wm { conn: c, root, owner: bloodward.ffi.Xcb.generate_id(c), ids, selection_event, res: prime_xres(c) }
     checked(c, bloodward.ffi.Xcb.create_window_checked(c, 0, wm.owner, root, 0, 0, 1, 1, 0, 2, 0, 0, []))? // InputOnly
+    if selection_event != 0 { for board in [bloodward.protocols.data_control.Board.Clipboard, .Primary] { let _ = bloodward.ffi.Xcb.xfixes_select(c, wm.owner, wm.selection_atom(board), 7) } }
     let name = std.bytes.of_str("bloodward")
     let _ = bloodward.ffi.Xcb.change_property(c, 0, wm.owner, wm.id(.NetWmName), wm.id(.Utf8String), 8, name.len().to_u32(), name)
     for window in [root, wm.owner] { wm.put(window, .NetSupportingWmCheck, XA_WINDOW, [wm.owner]) }
@@ -122,7 +128,8 @@ struct Window {
     facts: bloodward.tree.X11Window
     wm_name: Option<str> = .None
     net_name: Option<str> = .None
-    pid: i32 = 0
+    client_pid: i32 = 0
+    res_pid: i32 = 0
     protocols: Vec<Atom> = []
     /// `_NET_WM_STATE`: what the client asked for before it mapped, and then what we last said.
     states: Vec<Atom> = []
@@ -132,7 +139,7 @@ struct Window {
     frame: bloodward.protocols.xdg_shell.Frame = .{}
     urgent: bool = false
     /// The smallest and the largest size. 0 is no limit.
-    limits: ((i32, i32), (i32, i32)) = no_limits()
+    hints: SizeHints = .{}
 }
 fn no_limits() -> ((i32, i32), (i32, i32)) { ((0, 0), (0, 0)) }
 
@@ -146,6 +153,9 @@ fn no_limits() -> ((i32, i32), (i32, i32)) { ((0, 0), (0, 0)) }
 
 pub struct State {
     link: Option<Wm> = .None
+    bridge: Bridge = .{}
+    dpi: i32 = 0
+    dpi_reply: Option<u32> = .None
     windows: Map<u32, Window> = Map.new<u32, Window>()
     questions: Vec<Question> = []
     asked: u64 = 0
@@ -179,16 +189,22 @@ pub fn window_of(view: u64) -> Option<u32> { if view >> 63 == 1 { .Some((view & 
 
 pub fn start(mut s: bloodward.wayland.State, wm: Wm) { s.xwm.link = .Some(wm) }
 /// Xwayland is gone, and all of its windows with it.
-pub fn reset(mut s: bloodward.wayland.State) {
+pub fn reset(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim, std.os.Libc } {
+    for b in [bloodward.protocols.data_control.Board.Clipboard, .Primary] { import_selection(mut s, b, []) }
     for window in s.xwm.windows.keys() { hide(mut s, window) }
-    s.xwm = .{}
+    State.close(std.mem.replace(mut s.xwm, .{}))
+}
+
+/// At shutdown the owner of the X connection disconnects separately.
+pub fn State.close(move x: State) needs { std.os.Libc } {
+    close_bridge(move x.bridge)
 }
 
 /// The surface of a managed window on screen.
 pub fn surface_of(x: State, view: u64) -> Option<u64> {
     if window_of(view) is .Some(window) && x.windows.get_view(window) is .Some(w) && w.stage is .Shown { surface } && w.ownership == .Managed { .Some(surface) } else { .None }
 }
-pub fn size_limits(x: State, view: u64) -> ((i32, i32), (i32, i32)) { if window_of(view) is .Some(window) && x.windows.get_view(window) is .Some(w) { w.limits } else { no_limits() } }
+pub fn size_limits(x: State, view: u64) -> ((i32, i32), (i32, i32)) { if window_of(view) is .Some(window) && x.windows.get_view(window) is .Some(w) { (w.hints.min, w.hints.max) } else { no_limits() } }
 
 /// An unmanaged window on screen: its surface, and its place in the layout.
 @derive(Copy) pub struct Menu { pub surface: u64, pub box: bloodward.tree.Rect }
@@ -206,7 +222,9 @@ pub fn takes_keys(x: State, surface: u64) -> bool {
 /// ref: wlroots/xwayland/xwm.c:wlr_xwayland_surface_override_redirect_wants_focus
 fn Window.wants_keys(w: Window) -> bool { !w.facts.types.any({ t => t is .Combo | .Dnd | .DropdownMenu | .Menu | .Notification | .PopupMenu | .Splash | .Desktop | .Tooltip | .Utility }) }
 
-fn State.pid_of(x: State, window: u32) -> i32 { if x.windows.get_view(window) is .Some(w) { w.pid } else { 0 } }
+// Retain the XWM focus policy: XRes fills in reported identity, not permission to claim focus.
+fn State.pid_of(x: State, window: u32) -> i32 { if x.windows.get_view(window) is .Some(w) { w.client_pid } else { 0 } }
+fn Window.pid(w: Window) -> i32 { if w.client_pid > 0 { w.client_pid } else { w.res_pid } }
 fn Window.title(w: Window) -> str { w.net_name.clone() ?? w.wm_name.clone() ?? "" }
 /// The window that this one is a dialog of, unless that would make a circle.
 /// ref: wlroots/xwayland/xwm.c:read_surface_parent
@@ -268,9 +286,12 @@ priv fn show(mut s: bloodward.wayland.State, window: u32, surface: u64) {
         s.xwm.sort_menus(window)
         return
     }
+    let kind = w.kind(s.xwm.parent_of(window))
+    let (width, height) = if kind is .Normal { (w.box.width, w.box.height) } else { w.hints.constrain(w.box.width, w.box.height) }
+    let frame = w.frame
     let change: bloodward.protocols.xdg_shell.Change = .Map {
-        from: .X11 { pid: w.pid, width: w.box.width, height: w.box.height, facts }, title: w.title(), app_id: "", kind: w.kind(s.xwm.parent_of(window))
-        fullscreen: w.states.contains(.Fullscreen), output: .None, frame: w.frame
+        from: .X11 { pid: w.pid(), width, height, facts }, title: w.title(), app_id: "", kind
+        fullscreen: w.states.contains(.Fullscreen), output: .None, frame
     }
     s.xwm.clients.push(window)
     let _ = s.xwm.windows.modify(window) { w => w.asked = w.states.clone() }
@@ -284,7 +305,7 @@ priv fn hide(mut s: bloodward.wayland.State, window: u32) {
 /// ref: sway/sway/desktop/xwayland.c:wants_floating
 fn Window.kind(w: Window, parent: Option<u32>) -> bloodward.protocols.xdg_shell.Kind {
     if parent is .Some(k) { return .Dialog { parent: view_of(k) } }
-    let ((min_w, min_h), (max_w, max_h)) = w.limits
+    let ((min_w, min_h), (max_w, max_h)) = (w.hints.min, w.hints.max)
     let fixed = min_w > 0 && min_h > 0 && (max_w == min_w || max_h == min_h)
     if fixed || w.states.contains(.Modal) || w.facts.types.any({ t => t is .Dialog | .Utility | .Toolbar | .Splash }) { .Fixed } else { .Normal }
 }
@@ -315,15 +336,18 @@ priv fn State.resume(mut x: State, wm: Wm) -> bool needs { bloodward.ffi.Xcb, st
 
 /// Takes what Xwayland sent, and answers whether there was anything. Limits the work in a turn so an
 /// event flood cannot starve other clients. Most events need an answer, so while the socket is full they wait.
-pub fn pump(mut s: bloodward.wayland.State) -> bool needs { bloodward.ffi.Xcb, std.Unsafe, std.os.Libc } {
+pub fn pump(mut s: bloodward.wayland.State) -> bool needs { bloodward.ffi.Xcb, bloodward.wl.Shim, std.Unsafe, std.os.Libc, std.sys.ProcSys } {
     let .Some(wm) = s.xwm.link else { return false }
     for i in 0..256u64 {
         if !s.xwm.resume(wm) { return i > 0 }
-        let heard = answer(mut s, wm)
+        let heard_window = answer(mut s, wm)
+        let heard_dpi = answer_dpi(mut s.xwm, wm)
+        let heard = selection_replies(mut s, wm) || heard_window || heard_dpi
         // Waiting for a reply has just read the socket. Reading it again could leave a reply behind that no poll reports.
-        let next = if s.xwm.questions.is_empty() { bloodward.ffi.Xcb.poll_for_event(wm.conn) } else { bloodward.ffi.Xcb.poll_for_queued_event(wm.conn) }
+        let next = if s.xwm.questions.is_empty() && s.xwm.dpi_reply.is_none() && !s.xwm.bridge.awaiting_reply() { bloodward.ffi.Xcb.poll_for_event(wm.conn) } else { bloodward.ffi.Xcb.poll_for_queued_event(wm.conn) }
         if next is .Some(p) {
-            event(mut s, wm, std.ffi.Ptr.from_raw<bloodward.ffi.XcbEvent>(p.raw()).read())
+            let e = std.ffi.Ptr.from_raw<bloodward.ffi.XcbEvent>(p.raw()).read()
+            if !selection_event(mut s, wm, e) { event(mut s, wm, e) }
             bloodward.ffi.Xcb.free(p)
         } else if !heard { s.xwm.behind = false; return i > 0 }
     }
@@ -332,7 +356,7 @@ pub fn pump(mut s: bloodward.wayland.State) -> bool needs { bloodward.ffi.Xcb, s
 }
 
 priv fn ask(mut s: bloodward.wayland.State, wm: Wm, window: u32, atom: Atom) needs { bloodward.ffi.Xcb } {
-    let cookie = bloodward.ffi.Xcb.get_property(wm.conn, 0, window, wm.id(atom), 0, 0, 2048)
+    let cookie = if atom == .XResPid { bloodward.ffi.Xcb.res_client_ids(wm.conn, 1, [window, 2]) } else { bloodward.ffi.Xcb.get_property(wm.conn, 0, window, wm.id(atom), 0, 0, 2048) }
     s.xwm.questions.push(.{ sequence: cookie.sequence, window, atom })
     s.xwm.asked += 1
 }
@@ -347,6 +371,11 @@ priv fn answer(mut s: bloodward.wayland.State, wm: Wm) -> bool needs { bloodward
     if reply == 0 { return true }
     let p = std.ffi.Ptr.from_raw<u8>(reply)
     defer bloodward.ffi.Xcb.free(p)
+    if q.atom == .XResPid {
+        let pid = xres_pid(p)
+        let _ = s.xwm.windows.modify(q.window) { w => w.res_pid = pid }
+        return true
+    }
     let bytes: Vec<u8> = []
     if bloodward.ffi.Xcb.get_property_value(p) is .Some(value) { for i in 0..bloodward.ffi.Xcb.get_property_value_length(p).to_u64() { bytes.push(value.read_at(i)) } }
     learned(mut s, wm, q, bytes)
@@ -361,7 +390,9 @@ priv fn learned(mut s: bloodward.wayland.State, wm: Wm, q: Question, bytes: Vec<
     let (title, csd, urgent) = (w.title(), w.frame.csd, w.urgent)
     match q.atom {
         .WmName | .NetWmName => report(mut s, q.window, .Title(title)),
-        .WmClass | .WmWindowRole | .NetWmWindowType => report(mut s, q.window, .X11(facts)),
+        .WmClass | .WmWindowRole => report(mut s, q.window, .X11(facts)),
+        .NetWmWindowType => report(mut s, q.window, .X11(facts)),
+        .NetWmPid => { let pid = w.pid(); report(mut s, q.window, .Pid(pid)) },
         .WmTransientFor => { report(mut s, q.window, .Parent(facts.transient_for.map({ move k => view_of(k) }))); report(mut s, q.window, .X11(facts)) },
         .WmHints => report(mut s, q.window, .Urgent(urgent)),
         .MotifWmHints => report(mut s, q.window, .Csd(csd)),
@@ -373,7 +404,7 @@ priv fn learned(mut s: bloodward.wayland.State, wm: Wm, q: Question, bytes: Vec<
 priv fn text(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes[0..bytes.find_index({ b => b == 0 }) ?? bytes.len()]) }
 priv fn optional(bytes: [u8]) -> Option<str> { if bytes.is_empty() { .None } else { .Some(text(bytes)) } }
 
-priv fn size_at(n: Vec<u32>, at: u64) -> (i32, i32) { if at + 1 < n.len() { (std.num.max(n[at].cast_signed(), 0), std.num.max(n[at + 1].cast_signed(), 0)) } else { (0, 0) } }
+fn size_at(n: Vec<u32>, at: u64) -> (i32, i32) { if at + 1 < n.len() { (std.num.max(n[at].cast_signed(), 0), std.num.max(n[at + 1].cast_signed(), 0)) } else { (0, 0) } }
 /// Takes in one property. `atoms` is its value if that is a list of atoms. No bytes means that it is not set.
 /// ref: wlroots/xwayland/xwm.c:read_surface_property
 fn Window.learn(mut w: Window, atom: Atom, bytes: [u8], atoms: Vec<Atom>) {
@@ -393,15 +424,13 @@ fn Window.learn(mut w: Window, atom: Atom, bytes: [u8], atoms: Vec<Atom>) {
         .WmProtocols => w.protocols = atoms.clone(),
         .NetWmState => w.states = atoms.clone(),
         .NetWmWindowType => { w.facts.types.clear(); for a in atoms { if a is .Type(t) { w.facts.types.push(t) } } },
-        .NetWmPid => w.pid = std.num.max(first.cast_signed(), 0),
+        .NetWmPid => w.client_pid = std.num.max(first.cast_signed(), 0),
         .WmHints => {
             w.focus = if first & 1 != 0 && n.len() > 1 && n[1] == 0 { .Taken } else { .Given }
             w.urgent = first & 256 != 0
         },
-        // Without a smallest size, the base size counts.
-        .WmNormalHints => w.limits = (if first & 16 != 0 { size_at(n, 5) } else if first & 256 != 0 { size_at(n, 15) } else { (0, 0) }, if first & 32 != 0 { size_at(n, 7) } else { (0, 0) }),
-        // A client that wants no border or no title draws its own frame.
-        .MotifWmHints => if n.is_empty() || n.len() > 4 && first & 2 != 0 { w.frame.csd = !n.is_empty() && n[2] & 1 == 0 && n[2] & 10 != 10 },
+        .WmNormalHints => w.hints = SizeHints.decode(n),
+        .MotifWmHints => w.frame.csd = undecorated(n, w.frame.csd),
         _ => (),
     }
 }
@@ -475,6 +504,7 @@ fn left(mut x: State, window: u32) {
 priv fn begin(mut s: bloodward.wayland.State, wm: Wm, window: u32) needs { bloodward.ffi.Xcb } {
     if !(s.xwm.windows.get_view(window) is .Some(w) && w.stage == .Withdrawn) { return }
     for atom in PROPERTIES { ask(mut s, wm, window, atom) }
+    if wm.res { ask(mut s, wm, window, .XResPid) }
     set_stage(mut s, window, .Mapping { until: s.xwm.asked })
 }
 /// A window may change its mind about who manages it. On screen it then starts over.
@@ -497,7 +527,10 @@ priv fn configure_request(mut s: bloodward.wayland.State, window: u32, want: blo
     let (width, height) = (if mask & 4 != 0 { want.width } else { now.width }, if mask & 8 != 0 { want.height } else { now.height })
     if surface_of(s.xwm, view_of(window)) is .Some(_) {
         place(mut s.xwm, window, now)
-        if mask & 12 != 0 { report(mut s, window, .Wants { width, height }) }
+        if mask & 12 != 0 {
+            let (width, height) = constrain_size(s.xwm, view_of(window), width, height)
+            report(mut s, window, .Wants { width, height })
+        }
         return
     }
     place(mut s.xwm, window, .{ x: if mask & 1 != 0 { want.x } else { now.x }, y: if mask & 2 != 0 { want.y } else { now.y }, width, height })
@@ -624,9 +657,11 @@ fn stacking(session: bloodward.command.Session, barrier: bloodward.tree.Barrier)
 }
 /// Brings X11 up to date with the scene and the focus. Call last in a batch: this sends all of it.
 /// While the socket is full it sends nothing, and the turn that finds room again does it all.
-pub fn settle(mut s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier) needs { bloodward.ffi.Xcb, std.Unsafe, std.os.Libc } {
+pub fn settle(mut s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, now_ns: u64) needs { bloodward.ffi.Xcb, bloodward.wl.Shim, std.Unsafe, std.os.Libc, std.sys.ProcSys } {
     let .Some(wm) = s.xwm.link else { return }
-    if !s.xwm.resume(wm) { return }
+    if !s.xwm.resume(wm) { quiesce(mut s); return }
+    selection_tick(mut s, wm, now_ns)
+    dpi(mut s.xwm, wm, session)
     let stack = stacking(session, barrier)
     if s.xwm.stack != stack {
         // The first goes below everything, so unmanaged windows stay on top.

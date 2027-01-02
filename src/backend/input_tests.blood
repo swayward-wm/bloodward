@@ -17,7 +17,7 @@ linear struct Desk { s: bloodward.wayland.State, session: bloodward.command.Sess
 /// `surface` becomes the only window of a 1920x1080 output. Every surface gets a large buffer.
 priv fn desk(move s: bloodward.wayland.State, surface: bloodward.wl.WlSurface) -> Desk needs { Deliver } fails { std.sys.IoError, std.Malformed, bloodward.tree.TreeError } {
     let outputs: Vec<bloodward.wayland.output.Output> = [bloodward.backend.drm.create_headless(1)]
-    let session = bloodward.command.Session.open(.None, mut outputs)?
+    let session = bloodward.command.Session.open(.None, mut outputs) catch { e => { s.close(); fail e } }
     s.shell.surfaces = [.{ raw: WINDOW, wl: surface.raw, base: 2, state: .Mapped(.Idle) }]
     s.shm.buffers.insert(4, .{ pool: 0, offset: 0, layout: .{ width: 4000, height: 4000, stride: 16000, format: .Xrgb8888 }, object: .Alive })
     for raw in s.surfaces.objects.keys_view().to_vec() {
@@ -53,6 +53,7 @@ priv fn Desk.close(move d: Desk) needs { bloodward.wayland.xkb.Xkb, XkbState, st
     for b in router.boards { b.close() }
     if s.seat.keymap is .Some(k) { std.os.close_quiet(std.os.from_raw(k.fd)) }
     bloodward.tree.Barrier.close(move barrier, mut session.tree)
+    s.close()
 }
 priv fn Desk.feed(mut d: Desk, signal: Signal) -> Outcome needs { Deliver, std.Unsafe } { d.router.route(mut d.s, mut d.session, d.barrier, d.from, .{ ms: 9, ns: d.ns }, signal) }
 /// One of everything that a client can hear of.
@@ -271,13 +272,13 @@ test "lock_input delivers keys, pointer and touch to the lock client only" {
         r.s.seat.keymap = bloodward.wayland.xkb.default_keymap()
         bloodward.wayland.seat.set_capabilities(mut r.s, 7)
         let (ids, window, window_handle) = sit(mut r)
-        let guest = r.join()?
+        let guest = r.join() catch { e => { bloodward.wayland.wire_tests.close(move r); fail e } }
         let (lock_ids, lock, lock_handle) = sit(mut r)
         r.trade(mut guest)
         // From here the rig speaks for the window's client, and the guest is the one that locks.
         let clients = r.s.surfaces.objects.values_view().map { o => o.client }
         assert clients.len() == 2 && clients[0] != clients[1]
-        let d = desk(std.mem.replace(mut r.s, bloodward.wayland.State.new(false)), window_handle)?
+        let d = desk(std.mem.replace(mut r.s, bloodward.wayland.State.new(false)), window_handle) catch { e => { guest.close(); bloodward.wayland.wire_tests.close(move r); fail e } }
         d.router.follow(mut d.s, d.session, d.barrier)
         let _ = d.strike([KEY_A]) // both clients now have the router's keymap
         let _ = r.hear()
@@ -415,7 +416,7 @@ test "input keys reach the focus unless a binding takes them, and keymaps follow
         bloodward.wayland.seat.set_capabilities(mut r.s, 3)
         let k = r.make(seat, 1)
         let _ = r.make(comp, 0); let window = r.surface()
-        let d = desk(std.mem.replace(mut r.s, bloodward.wayland.State.new(false)), window)?
+        let d = desk(std.mem.replace(mut r.s, bloodward.wayland.State.new(false)), window) catch { e => { bloodward.wayland.wire_tests.close(move r); fail e } }
         assert !d.session.run("bindsym Mod4+b nop").contains("false")
         d.router.follow(mut d.s, d.session, d.barrier)
         let _ = r.hear()
@@ -458,7 +459,7 @@ test "input keyboards of different groups do not let go of each other's keys" {
         bloodward.wayland.seat.set_capabilities(mut r.s, 3)
         let k = r.make(seat, 1)
         let _ = r.make(comp, 0); let window = r.surface()
-        let d = desk(std.mem.replace(mut r.s, bloodward.wayland.State.new(false)), window)?
+        let d = desk(std.mem.replace(mut r.s, bloodward.wayland.State.new(false)), window) catch { e => { bloodward.wayland.wire_tests.close(move r); fail e } }
         d.router.follow(mut d.s, d.session, d.barrier)
         let other = Source { id: "2:2:kbd", kinds: [.Keyboard], board: d.router.board_for(Keys { layout: .Some("de") }) }
         assert d.router.boards.len() == 2

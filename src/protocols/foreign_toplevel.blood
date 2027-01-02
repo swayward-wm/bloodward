@@ -247,6 +247,7 @@ test "foreign toplevel states fit the version" {
 test "foreign toplevel requests reach open windows only" {
     provide { bloodward.wl.Shim } {
         let s = bloodward.wayland.State.new(false)
+        defer { provide { std.os.Libc } { s.close() } }
         s.toplevels.managers = [Manager { raw: 1, client: 9 }]
         s.toplevels.windows = [Window { view: 5, facts: Facts {}, handles: [Handle { raw: 2, client: 9 }, Handle { raw: 3, client: 9 }] }]
         on_handle(mut s, 9, .{ raw: 2 }, .SetRectangle { surface: .{ raw: 4 }, x: 0, y: 0, width: -1, height: 1 })
@@ -270,6 +271,7 @@ test "foreign toplevel requests reach open windows only" {
 test "a foreign toplevel names its parent by any handle of the same client" {
     provide { bloodward.wl.Shim } {
         let s = bloodward.wayland.State.new(false)
+        defer { provide { std.os.Libc } { s.close() } }
         // Manager 1 made the child's handle and stopped. Manager 2 of the same client made the parent's.
         s.toplevels.managers = [Manager { raw: 1, client: 9 }, Manager { raw: 2, client: 9 }, Manager { raw: 3, client: 8 }]
         let child = Handle { raw: 4, client: 9 }
@@ -286,6 +288,7 @@ test "a foreign toplevel names its parent by any handle of the same client" {
 test "foreign toplevel text that is set but empty reaches old and new clients" {
     provide { bloodward.wl.Shim } {
         let s = bloodward.wayland.State.new(false)
+        defer { provide { std.os.Libc } { s.close() } }
         s.shell.surfaces.push(.{ raw: 5, wl: 6, base: 7, role: 8, state: .Mapped(.Idle) })
         sync(mut s, { _ => .{} }, { _ => [] })
         let unset = s.toplevels.windows[0].facts.clone()
@@ -300,6 +303,7 @@ test "foreign toplevel text that is set but empty reaches old and new clients" {
 }
 test "foreign toplevel outputs are told apart by number" {
     let s = bloodward.wayland.State.new(false)
+    defer { provide { std.os.Libc } { s.close() } }
     for (raw, number) in [(1u64, 7u64), (2, 8), (3, 7)] { s.outputs.bound.insert(raw, number) }
     let sevens = bound_to(s, 7)
     assert sevens.len() == 2 && sevens.contains(.{ raw: 1 }) && sevens.contains(.{ raw: 3 }) && bound_to(s, 9).is_empty()

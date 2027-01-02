@@ -24,9 +24,9 @@ struct Source {
 
 /// Where the data is. A clipboard manager's source can only be the selection; while it is, it is
 /// filed in `State.sources` among the clients' own.
-@derive(Copy, Eq) pub enum Origin { Client(bloodward.wl.WlDataSource), Control(bloodward.wl.ExtDataControlSourceV1) }
-fn Origin.raw(o: Origin) -> u64 { match o { .Client(c) => c.raw, .Control(c) => c.raw } }
-fn Origin.send(o: Origin, mime: str, fd: i32) needs { bloodward.wl.Shim } { match o { .Client(c) => c.send_send(mime, fd), .Control(c) => c.send_send(mime, fd) } } // libwayland sends a duplicate
+@derive(Copy, Eq) pub enum Origin { Client(bloodward.wl.WlDataSource), Control(bloodward.wl.ExtDataControlSourceV1), X11 }
+fn Origin.raw(o: Origin) -> u64 { match o { .Client(c) => c.raw, .Control(c) => c.raw, .X11 => 0 } }
+fn Origin.send(o: Origin, mime: str, fd: i32) needs { bloodward.wl.Shim } { match o { .Client(c) => c.send_send(mime, fd), .Control(c) => c.send_send(mime, fd), .X11 => () } } // libwayland sends a duplicate
 
 /// The actions that a drag target wants.
 @derive(Copy) struct Wish { actions: u32 = 0, preferred: u32 = 0 }
@@ -112,7 +112,7 @@ pub fn on_source(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.W
 /// Uses a source up. Whatever it was for ends, and so do its offers.
 /// ref: wlroots/types/data_device/wlr_data_source.c:wlr_data_source_destroy
 priv fn spend(mut s: bloodward.wayland.State, source: Origin) needs { bloodward.wl.Shim } {
-    s.data.set_use(source.raw(), .Spent)
+    if source != .X11 { s.data.set_use(source.raw(), .Spent) }
     if s.data.drag is .Some(d) && d.source is .Some(src) && source == .Client(src) { end_drag(mut s) }
     s.data.offers.retain { _, o => o.source != source }
     if s.data.selection is .Some(held) && held.source == source {
@@ -127,6 +127,7 @@ priv fn cancel(mut s: bloodward.wayland.State, source: Origin) needs { bloodward
     match source {
         .Client(c) => c.send_cancelled(),
         .Control(c) => { let _ = s.data.sources.remove(c.raw); bloodward.protocols.data_control.cancel(mut s.data_control, c) },
+        .X11 => (),
     }
 }
 
@@ -179,6 +180,14 @@ pub fn manage(mut s: bloodward.wayland.State, source: Option<bloodward.wl.ExtDat
     install(mut s, if source is .Some(c) { .Some(.Control(c)) } else { .None }, bloodward.wl.Shim.serial())
 }
 pub fn manager_gone(mut s: bloodward.wayland.State, source: bloodward.wl.ExtDataControlSourceV1) needs { bloodward.wl.Shim } { spend(mut s, .Control(source)); let _ = s.data.sources.remove(source.raw) }
+pub fn import_x11(mut s: bloodward.wayland.State, mimes: Vec<str>) needs { bloodward.wl.Shim } {
+    let replacing = s.data.selection is .Some(it) && it.source == .X11
+    if mimes.is_empty() && !replacing { return }
+    s.data.sources.insert(0, Source { mimes: mimes.clone(), use: .Selection })
+    let next: Option<Origin> = if mimes.is_empty() { .None } else { .Some(.X11) }
+    install(mut s, next, bloodward.wl.Shim.serial())
+    if replacing && next == .Some(.X11) { tell_selection(mut s) }
+}
 /// What the selection holds, and the types it comes in.
 pub fn held(d: State) -> Option<(Origin, Vec<str>)> {
     let .Some(now) = d.selection else { return .None }
@@ -365,7 +374,10 @@ priv fn Offer.can_finish(o: Offer) -> bool { o.kind is .Dropped(_) && o.accepted
 pub fn on_offer(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlDataOffer, move req: bloodward.wl.WlDataOfferRequest) needs { bloodward.wl.Shim, std.os.Libc } {
     let known = s.data.offers.get_cloned(me.raw)
     if req is .Receive { mime_type, fd } {
-        if known is .Some(offer) && s.lock_gate.allows_normal() { offer.source.send(mime_type, fd) }
+        if known is .Some(offer) && s.lock_gate.allows_normal() {
+            if offer.source == .X11 { bloodward.xwayland.xwm.paste(mut s, .Clipboard, mime_type, fd); return }
+            offer.source.send(mime_type, fd)
+        }
         std.os.close_quiet(std.os.from_raw(fd))
         return
     }

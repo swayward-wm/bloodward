@@ -252,6 +252,7 @@ test "lock_focus refuses every surface but a lock surface until the session open
         let (normal, lock) = (bloodward.wl.WlSurface { raw: 1 }, bloodward.wl.WlSurface { raw: 2 })
         for phase in [bloodward.wayland.LockPhase.Arming, .Locked, .Abandoned] {
             let s = locked_seat(phase)
+            defer { provide { std.os.Libc } { s.close() } }
             assert focus(mut s, .Some(normal)) == .Refused && s.seat.focus is .None
             assert focus(mut s, .Some(lock)) == .Moved
             assert focus(mut s, .Some(normal)) == .Refused
@@ -265,6 +266,7 @@ test "lock_focus refuses every surface but a lock surface until the session open
             assert bloodward.wayland.touch.down(mut s, 0, 0, lock, 1.0, 1.0)
         }
         let s = locked_seat(.Open)
+        defer { provide { std.os.Libc } { s.close() } }
         assert focus(mut s, .Some(normal)) == .Moved && focus(mut s, .Some(normal)) == .Unchanged
         assert focus(mut s, .Some(.{ raw: 99 })) == .Refused // no such surface
         assert s.seat.focus is .Some(f) && f.surface == normal
@@ -277,6 +279,7 @@ test "lock_focus silences input that was focused before the lock" {
         assert bloodward.wl.Shim.open(q) >= 0
         defer bloodward.wl.Shim.close()
         let s = locked_seat(.Open)
+        defer { provide { std.os.Libc } { s.close() } }
         let normal = bloodward.wl.WlSurface { raw: 1 }
         assert focus(mut s, .Some(normal)) == .Moved
         bloodward.wayland.pointer.enter(mut s, .Some(normal), 1.0, 1.0)

@@ -1,0 +1,445 @@
+namespace bloodward.xwayland.xwm
+
+// One active conversion and a bounded FIFO per board; one outgoing request. Only the WM thread issues
+// X requests. Private, short-lived requestor windows fence late SelectionNotify
+// and INCR events off from every later conversion (including across locks).
+// ref: wlroots/xwayland/selection/{incoming,outgoing}.c
+const CHUNK: u64 = 4096
+const LIMIT: u64 = 1_048_576
+const MAX_TYPES: u64 = 48
+const MAX_PENDING: u64 = 32
+const TIMEOUT: u64 = 5_000_000_000
+const PROPERTY_MASK: u32 = 1 << 22
+const XA_STRING: u32 = 31
+const XA_PRIMARY: u32 = 1
+const XA_INTEGER: u32 = 19
+
+// Use the same typed clipboard/primary discriminator as Wayland data control.
+fn board_index(b: bloodward.protocols.data_control.Board) -> u64 { if b == .Clipboard { 0 } else { 1 } }
+fn Wm.selection_atom(wm: Wm, b: bloodward.protocols.data_control.Board) -> u32 { if b == .Clipboard { wm.id(.Clipboard) } else { XA_PRIMARY } }
+fn Wm.board(wm: Wm, atom: u32) -> Option<bloodward.protocols.data_control.Board> { if atom == XA_PRIMARY { .Some(.Primary) } else if atom == wm.id(.Clipboard) { .Some(.Clipboard) } else { .None } }
+
+@derive(Copy, Eq) enum Native { Clipboard(bloodward.wayland.data_device.Origin), Primary(bloodward.protocols.primary_selection.Origin) }
+struct Target { atom: u32, mime: str }
+@derive(Copy) struct Name { atom: u32, sequence: u32 }
+struct Intern { sequence: u32, mime: str }
+@derive(Copy, Eq) enum ReadStage { Notify, Property(u32), Chunk, Write }
+enum Receiver { Targets, Paste(std.os.Fd), Cancelled }
+struct Paste { target: u32, fd: std.os.Fd }
+struct Read {
+    window: u32, target: u32, until: u64
+    receiver: Receiver
+    stage: ReadStage = .Notify
+    incremental: bool = false
+    bytes: Vec<u8> = []
+    offset: u64 = 0
+    total: u64 = 0
+}
+@derive(Copy) struct Request { time: u32, window: u32, selection: u32, target: u32, property: u32 }
+@derive(Copy) enum SendStage { Reading(i32), Deleted, Ready }
+struct Send { request: Request, src: Native, until: u64, stage: SendStage, bytes: Vec<u8> = [], offset: u64 = 0 }
+struct Lane {
+    local: Option<Native> = .None
+    preempted: bool = false
+    remote: u32 = 0
+    timestamp: u32 = 0
+    targets: Vec<Target> = []
+    intern: Vec<Intern> = []
+    names: Vec<Name> = []
+    discover: bool = false
+    read: Option<Read> = .None
+    pending: Vec<Paste> = []
+}
+struct Bridge {
+    lanes: Vec<Lane> = [Lane {}, Lane {}]
+    send: Option<Send> = .None
+    generation: u64 = 0
+    now: u64 = 0
+}
+fn Bridge.awaiting_reply(b: Bridge) -> bool {
+    b.lanes.any({ l => !l.names.is_empty() || !l.intern.is_empty() || (l.read is .Some(r) && r.stage is .Property(_)) })
+}
+pub fn selection_deadline(x: State) -> Option<u64> {
+    if x.bridge.send.is_some() || x.bridge.lanes.any({ l => l.read.is_some() || !l.pending.is_empty() }) { .Some(x.bridge.now + 10_000_000) } else { .None }
+}
+fn current(s: bloodward.wayland.State, b: bloodward.protocols.data_control.Board) -> Option<(Native, Vec<str>)> {
+    match b {
+        .Clipboard => if bloodward.wayland.data_device.held(s.data) is .Some((src, mimes)) && src != .X11 { .Some((.Clipboard(src), mimes)) } else { .None },
+        .Primary => if bloodward.protocols.primary_selection.held(s.primary_selection) is .Some((src, mimes)) && src != .X11 { .Some((.Primary(src), mimes)) } else { .None },
+    }
+}
+fn import_selection(mut s: bloodward.wayland.State, b: bloodward.protocols.data_control.Board, mimes: Vec<str>) needs { bloodward.wl.Shim } {
+    match b { .Clipboard => bloodward.wayland.data_device.import_x11(mut s, mimes), .Primary => bloodward.protocols.primary_selection.import_x11(mut s, mimes) }
+}
+fn drop_native(mut s: bloodward.wayland.State, b: bloodward.protocols.data_control.Board) needs { bloodward.wl.Shim } {
+    match b { .Clipboard => bloodward.wayland.data_device.manage(mut s, .None, []), .Primary => bloodward.protocols.primary_selection.manage(mut s, .None, []) }
+}
+fn close_selection_fd(fd: i32) needs { std.os.Libc } { if fd >= 0 { std.os.close_quiet(std.os.from_raw(fd)) } }
+fn close_bridge(move bridge: Bridge) needs { std.os.Libc } {
+    let Bridge { lanes, send, .. } = move bridge
+    lanes.drain_with { move lane =>
+        let Lane { read, pending, .. } = move lane
+        if move read is .Some(r) { close_read_fd(move r) }
+        drain_pending(move pending)
+    }
+    if send is .Some(t) && t.stage is .Reading(fd) { close_selection_fd(fd) }
+}
+
+/// Wayland hands us its destination fd. No X request is issued from the Wayland dispatcher.
+pub fn paste(mut s: bloodward.wayland.State, b: bloodward.protocols.data_control.Board, mime: str, fd: i32) needs { std.os.Libc } {
+    let i = board_index(b)
+    let l = s.xwm.bridge.lanes[i]
+    if eligible(s) && l.remote != 0 && l.pending.len() < MAX_PENDING {
+        if l.targets.find({ t => t.mime == mime }) is .Some(t) && (try std.os.Libc.fcntl(fd, 3, 0)) is .Ok(flags) && (try std.os.Libc.fcntl(fd, 4, flags | std.os.O_NONBLOCK)).is_ok() {
+            s.xwm.bridge.lanes[i].pending.push(Paste { target: t.atom, fd: std.os.from_raw(fd) })
+            return
+        }
+    }
+    close_selection_fd(fd)
+}
+
+fn Wm.notify(wm: Wm, q: Request, property: u32) needs { bloodward.ffi.Xcb } {
+    let _ = bloodward.ffi.Xcb.send_event(wm.conn, 0, q.window, 0, bytes_of([31, q.time, q.window, q.selection, q.target, property, 0, 0]))
+}
+fn Wm.property(wm: Wm, q: Request, ty: u32, format: u8, data: [u8]) needs { bloodward.ffi.Xcb } {
+    let _ = bloodward.ffi.Xcb.change_property(wm.conn, 0, q.window, q.property, ty, format, (data.len() / (format.to_u64() / 8)).to_u32(), data)
+}
+fn Wm.unwatch(wm: Wm, x: State, window: u32) needs { bloodward.ffi.Xcb } {
+    if !x.windows.contains(window) { let _ = bloodward.ffi.Xcb.change_window_attributes(wm.conn, window, CW_EVENT_MASK, [0]) }
+}
+fn stop_send(mut s: bloodward.wayland.State, wm: Wm) needs { bloodward.ffi.Xcb, std.os.Libc } {
+    if std.mem.take(mut s.xwm.bridge.send) is .Some(t) {
+        if t.stage is .Reading(fd) { close_selection_fd(fd); wm.notify(t.request, 0) }
+        else { wm.property(t.request, t.request.target, 8, []); wm.unwatch(s.xwm, t.request.window) }
+    }
+}
+fn close_receiver(move receiver: Receiver) needs { std.os.Libc } {
+    if move receiver is .Paste(fd) { std.os.close_quiet(move fd) }
+}
+fn close_read_fd(move r: Read) needs { std.os.Libc } {
+    let Read { receiver, .. } = move r
+    close_receiver(move receiver)
+}
+fn drain_pending(move queue: Vec<Paste>) needs { std.os.Libc } {
+    queue.drain_with { move q => let Paste { fd, .. } = move q; std.os.close_quiet(move fd) }
+}
+fn close_pending(mut l: Lane) needs { std.os.Libc } {
+    drain_pending(std.mem.replace(mut l.pending, []))
+}
+fn finish_read(wm: Wm, move r: Read) needs { bloodward.ffi.Xcb, std.os.Libc } {
+    if r.stage is .Property(seq) { bloodward.ffi.Xcb.discard_reply(wm.conn, seq) }
+    let _ = bloodward.ffi.Xcb.destroy_window(wm.conn, r.window)
+    close_receiver(move r.receiver)
+}
+fn restore_read(mut l: Lane, wm: Wm, move r: Read) needs { bloodward.ffi.Xcb, std.os.Libc } {
+    if move std.mem.replace(mut l.read, .Some(move r)) is .Some(old) { finish_read(wm, move old) }
+}
+fn cancel_reads(mut l: Lane, wm: Wm) needs { bloodward.ffi.Xcb, std.os.Libc } {
+    if move std.mem.replace(mut l.read, .None) is .Some(r) { finish_read(wm, move r) }
+    close_pending(mut l)
+    for n in std.mem.take(mut l.names) { bloodward.ffi.Xcb.discard_reply(wm.conn, n.sequence) }
+}
+fn begin_read(mut l: Lane, wm: Wm, b: bloodward.protocols.data_control.Board, target: u32, move receiver: Receiver, now: u64) needs { bloodward.ffi.Xcb, std.os.Libc } {
+    let window = bloodward.ffi.Xcb.generate_id(wm.conn)
+    let _ = bloodward.ffi.Xcb.create_window(wm.conn, 0, window, wm.root, 0, 0, 1, 1, 0, 2, 0, CW_EVENT_MASK, [PROPERTY_MASK])
+    let _ = bloodward.ffi.Xcb.convert_selection(wm.conn, window, wm.selection_atom(b), target, wm.id(.SelectionProperty), l.timestamp)
+    restore_read(mut l, wm, Read { window, target, until: now + TIMEOUT, receiver: move receiver })
+}
+fn begin_paste(mut l: Lane, wm: Wm, b: bloodward.protocols.data_control.Board, now: u64) needs { bloodward.ffi.Xcb, std.os.Libc } {
+    if l.read.is_some() || l.pending.is_empty() { return }
+    // The queue is small and bounded; keep FIFO order.
+    match move (try l.pending.remove(0)) {
+        .Ok(q) => {
+            let Paste { target, fd } = move q
+            begin_read(mut l, wm, b, target, .Paste(move fd), now)
+        },
+        .Err(_) => (),
+    }
+}
+fn fetch(mut r: Read, wm: Wm) needs { bloodward.ffi.Xcb } {
+    r.stage = .Property(bloodward.ffi.Xcb.get_property(wm.conn, 0, r.window, wm.id(.SelectionProperty), 0, 0, (LIMIT / 4).to_u32()).sequence)
+}
+fn acknowledge(wm: Wm, window: u32) needs { bloodward.ffi.Xcb } { let _ = bloodward.ffi.Xcb.delete_property(wm.conn, window, wm.id(.SelectionProperty)) }
+fn eligible(s: bloodward.wayland.State) -> bool { s.lock_gate.allows_normal() && s.xwm.bridge.generation == s.lock_gate.lock_gen }
+
+fn selection_event(mut s: bloodward.wayland.State, wm: Wm, e: bloodward.ffi.XcbEvent) -> bool needs { bloodward.ffi.Xcb, bloodward.wl.Shim, std.os.Libc, std.sys.ProcSys } {
+    let code = e.response_type & 127
+    if code == wm.selection_event && code != 0 && e.first == wm.owner && e.response_type == code {
+        if wm.board(e.words[0]) is .Some(b) && e.second != wm.owner {
+            let i = board_index(b)
+            let live = current(s, b).map({ move p => p.0 })
+            if live != s.xwm.bridge.lanes[i].local { return true } // Wayland replaced the source this turn
+            if live.is_some() && eligible(s) {
+                drop_native(mut s, b)
+                s.xwm.bridge.lanes[i].local = .None // later events in this batch must see the drop
+            }
+            s.xwm.bridge.lanes[i].preempted = live.is_some() && !eligible(s)
+            cancel_reads(mut s.xwm.bridge.lanes[i], wm)
+            stop_intern(mut s.xwm.bridge.lanes[i], wm)
+            s.xwm.bridge.lanes[i].remote = e.second
+            s.xwm.bridge.lanes[i].timestamp = e.words[1]
+            s.xwm.bridge.lanes[i].discover = e.second != 0
+            s.xwm.bridge.lanes[i].targets.clear()
+            if eligible(s) { import_selection(mut s, b, []) }
+        } else if wm.board(e.words[0]) is .Some(b) { s.xwm.bridge.lanes[board_index(b)].timestamp = e.words[2] }
+        return true
+    }
+    if code == 30 && e.second == wm.owner {
+        let q = Request { time: e.first, window: e.words[0], selection: e.words[1], target: e.words[2], property: if e.words[3] == 0 { e.words[2] } else { e.words[3] } }
+        if e.response_type != code { return true }
+        if !eligible(s) { wm.notify(q, 0); return true }
+        if wm.board(q.selection) is .Some(b) { send_request(mut s, wm, b, q) } else { wm.notify(q, 0) }
+        return true
+    }
+    if code == 29 { return e.second == wm.owner }
+    if code == 17 && s.xwm.bridge.send is .Some(t) && e.second == t.request.window && e.response_type == code {
+        if t.stage is .Reading(fd) { close_selection_fd(fd) }
+        s.xwm.bridge.send = .None
+    }
+    if code == 28 && s.xwm.bridge.send is .Some(t) && t.stage is .Deleted && e.first == t.request.window && e.second == t.request.property && e.words[1] & 255 == 1 && e.response_type == code {
+        if std.mem.take(mut s.xwm.bridge.send) is .Some(transfer) { transfer.stage = .Ready; s.xwm.bridge.send = .Some(transfer) }
+    }
+    if code != 31 && (code != 28 || e.response_type != code) { return false }
+    let window = if code == 31 { e.second } else { e.first }
+    for i in 0..2u64 {
+        if !(s.xwm.bridge.lanes[i].read is .Some(active) && active.window == window) { continue }
+        let .Some(r) = move std.mem.replace(mut s.xwm.bridge.lanes[i].read, .None) else { return false }
+        if code == 31 && r.stage == .Notify && e.words[1] == r.target {
+            if eligible(s) && e.words[2] == wm.id(.SelectionProperty) { fetch(mut r, wm) }
+            else { finish_read(wm, move r); return true }
+        } else if code == 28 && eligible(s) && r.stage == .Chunk && e.second == wm.id(.SelectionProperty) && e.words[1] & 255 == 0 { fetch(mut r, wm) }
+        restore_read(mut s.xwm.bridge.lanes[i], wm, move r)
+        return true
+    }
+    false
+}
+
+fn send_request(mut s: bloodward.wayland.State, wm: Wm, b: bloodward.protocols.data_control.Board, q: Request) needs { bloodward.ffi.Xcb, bloodward.wl.Shim, std.os.Libc, std.sys.ProcSys } {
+    let l = s.xwm.bridge.lanes[board_index(b)]
+    let .Some((src, _)) = current(s, b) else { wm.notify(q, 0); return }
+    if l.local != .Some(src) || l.remote != 0 || q.window == wm.owner || q.window == wm.root || s.xwm.bridge.lanes.any({ lane => lane.read is .Some(r) && r.window == q.window }) { wm.notify(q, 0); return }
+    if q.target == wm.id(.Targets) {
+        let ids: Vec<u32> = [wm.id(.Targets), wm.id(.Timestamp)]
+        for t in l.targets { if !ids.contains(t.atom) { ids.push(t.atom) } }
+        wm.property(q, XA_ATOM, 32, bytes_of(ids)); wm.notify(q, q.property)
+    } else if q.target == wm.id(.Timestamp) {
+        wm.property(q, XA_INTEGER, 32, bytes_of([l.timestamp])); wm.notify(q, q.property)
+    } else if s.xwm.bridge.send.is_none() && l.targets.find({ t => t.atom == q.target }) is .Some(t) {
+        open_send(mut s, wm, q, src, t.mime)
+    } else { wm.notify(q, 0) }
+}
+fn open_send(mut s: bloodward.wayland.State, wm: Wm, q: Request, src: Native, mime: str) needs { bloodward.ffi.Xcb, bloodward.wl.Shim, std.os.Libc, std.sys.ProcSys } {
+    let fds = std.sys.PipePair { read: -1, write: -1 }
+    if (try std.sys.ProcSys.pipe2(mut fds, std.os.O_CLOEXEC)).is_err() { wm.notify(q, 0); return }
+    defer close_selection_fd(fds.write)
+    if (try std.os.Libc.fcntl(fds.read, 4, std.os.O_NONBLOCK)).is_err() { close_selection_fd(fds.read); wm.notify(q, 0); return }
+    match src { .Clipboard(c) => c.send(mime, fds.write), .Primary(c) => c.send(mime, fds.write) }
+    s.xwm.bridge.send = .Some(Send { request: q, src, until: s.xwm.bridge.now + TIMEOUT, stage: .Reading(fds.read) })
+}
+fn tick_send(mut s: bloodward.wayland.State, wm: Wm, now: u64) needs { bloodward.ffi.Xcb, std.os.Libc } {
+    let .Some(t) = std.mem.take(mut s.xwm.bridge.send) else { return }
+    let q = t.request
+    let live = wm.board(q.selection) is .Some(b) && current(s, b) is .Some((src, _)) && src == t.src
+    if !eligible(s) || !live || now >= t.until { s.xwm.bridge.send = .Some(t); stop_send(mut s, wm); return }
+    match t.stage {
+        .Reading(fd) => {
+            let buf = [0u8; 4096]
+            match try std.os.Libc.read(fd, mut buf) {
+                .Ok(0) => {
+                    close_selection_fd(fd)
+                    if t.bytes.len() <= CHUNK { wm.property(q, q.target, 8, t.bytes); wm.notify(q, q.property); return }
+                    if !s.xwm.windows.contains(q.window) { let _ = bloodward.ffi.Xcb.change_window_attributes(wm.conn, q.window, CW_EVENT_MASK, [PROPERTY_MASK | 1 << 17]) }
+                    wm.property(q, wm.id(.Incr), 32, bytes_of([t.bytes.len().to_u32()]))
+                    wm.notify(q, q.property)
+                    t.stage = .Deleted
+                },
+                .Ok(n) => {
+                    if t.bytes.len() + n.to_u64() > LIMIT { close_selection_fd(fd); wm.notify(q, 0); return }
+                    for byte in buf[0..n.to_u64()] { t.bytes.push(byte) }
+                },
+                .Err(e) => if e.code != std.os.EAGAIN && e.code != std.os.EINTR { close_selection_fd(fd); wm.notify(q, 0); return },
+            }
+        },
+        .Deleted => (),
+        .Ready => {
+            let end = std.num.min(t.offset + CHUNK, t.bytes.len())
+            wm.property(q, q.target, 8, t.bytes[t.offset..end])
+            if end == t.offset { wm.unwatch(s.xwm, q.window); return }
+            t.offset = end
+            t.stage = .Deleted
+        },
+    }
+    s.xwm.bridge.send = .Some(t)
+}
+
+fn add_target(mut targets: Vec<Target>, atom: u32, mime: str) {
+    if targets.len() < MAX_TYPES && !targets.any({ t => t.atom == atom && t.mime == mime }) { targets.push(Target { atom, mime: mime.clone() }) }
+}
+fn stop_intern(mut l: Lane, wm: Wm) needs { bloodward.ffi.Xcb } {
+    for n in std.mem.take(mut l.intern) { bloodward.ffi.Xcb.discard_reply(wm.conn, n.sequence) }
+}
+fn claim(mut l: Lane, wm: Wm, b: bloodward.protocols.data_control.Board, src: Option<Native>, mimes: [str]) needs { bloodward.ffi.Xcb } {
+    l.targets.clear()
+    l.preempted = false
+    stop_intern(mut l, wm)
+    if src.is_some() || l.local.is_some() && l.remote == 0 { let _ = bloodward.ffi.Xcb.set_selection_owner(wm.conn, if src.is_some() { wm.owner } else { 0 }, wm.selection_atom(b), 0) }
+    l.local = src
+    if src.is_none() { return }
+    l.remote = 0
+    l.discover = false
+    for mime in mimes[0..std.num.min(mimes.len(), MAX_TYPES / 2)] {
+        if mime.len() == 0 || mime.len() > 255 { continue }
+        let seq = bloodward.ffi.Xcb.intern_bytes(wm.conn, 0, mime.len().to_u16(), std.bytes.of_str(mime)).sequence
+        l.intern.push(Intern { sequence: seq, mime: mime.clone() })
+    }
+    for mime in ["text/plain;charset=utf-8", "text/plain"] {
+        if mimes.any({ m => m == mime }) { for atom in [wm.id(.Utf8String), wm.id(.Text), XA_STRING] { add_target(mut l.targets, atom, mime) } }
+    }
+}
+// Close descriptors even if the X socket is stalled. X cleanup waits for writable.
+fn quiesce(mut s: bloodward.wayland.State) needs { std.os.Libc } {
+    if eligible(s) { return }
+    if std.mem.take(mut s.xwm.bridge.send) is .Some(t) {
+        if t.stage is .Reading(fd) { close_selection_fd(fd); t.stage = .Reading(-1) }
+        t.bytes.clear()
+        s.xwm.bridge.send = .Some(t)
+    }
+    for i in 0..2u64 {
+        if move std.mem.replace(mut s.xwm.bridge.lanes[i].read, .None) is .Some(r) {
+            close_receiver(std.mem.replace(mut r.receiver, .Cancelled))
+            r.bytes.clear()
+            match move std.mem.replace(mut s.xwm.bridge.lanes[i].read, .Some(move r)) {
+                .Some(old) => close_read_fd(move old),
+                .None => (),
+            }
+        }
+        close_pending(mut s.xwm.bridge.lanes[i])
+    }
+}
+fn selection_tick(mut s: bloodward.wayland.State, wm: Wm, now: u64) needs { bloodward.ffi.Xcb, bloodward.wl.Shim, std.os.Libc } {
+    s.xwm.bridge.now = now
+    let crossed = s.xwm.bridge.generation != s.lock_gate.lock_gen
+    s.xwm.bridge.generation = s.lock_gate.lock_gen
+    if crossed { stop_send(mut s, wm) }
+    tick_send(mut s, wm, now)
+    for b in [bloodward.protocols.data_control.Board.Clipboard, .Primary] {
+        let i = board_index(b)
+        if crossed || !eligible(s) {
+            cancel_reads(mut s.xwm.bridge.lanes[i], wm)
+            import_selection(mut s, b, [])
+            s.xwm.bridge.lanes[i].discover = s.xwm.bridge.lanes[i].remote != 0
+        }
+        if !eligible(s) { continue }
+        if s.xwm.bridge.lanes[i].discover && s.xwm.bridge.lanes[i].local.is_some() && current(s, b).map({ move it => it.0 }) == s.xwm.bridge.lanes[i].local { drop_native(mut s, b) }
+        let value = current(s, b)
+        let src: Option<Native> = if value is .Some((n, _)) { .Some(n) } else { .None }
+        let lane = s.xwm.bridge.lanes[i]
+        // A claim and release under lock leaves the native source live, but
+        // the X11 owner is now None. Restore the claim even for the same source.
+        if lane.local != src || src.is_some() && lane.preempted && lane.remote == 0 {
+            if src.is_some() { cancel_reads(mut s.xwm.bridge.lanes[i], wm) }
+            claim(mut s.xwm.bridge.lanes[i], wm, b, src, if value is .Some((_, mimes)) { mimes } else { Vec.new<str>() })
+        }
+        if s.xwm.bridge.lanes[i].discover {
+            s.xwm.bridge.lanes[i].discover = false
+            s.xwm.bridge.lanes[i].targets.clear()
+            begin_read(mut s.xwm.bridge.lanes[i], wm, b, wm.id(.Targets), .Targets, now)
+        } else { begin_paste(mut s.xwm.bridge.lanes[i], wm, b, now) }
+        if move std.mem.replace(mut s.xwm.bridge.lanes[i].read, .None) is .Some(r) {
+            if now >= r.until || r.receiver is .Cancelled { finish_read(wm, move r); continue }
+            if r.stage == .Write && r.receiver is .Paste(fd) {
+                match try std.os.Libc.write(fd.borrow().raw_fd(), r.bytes[r.offset..r.bytes.len()]) {
+                    .Ok(n) => r.offset += n.to_u64(),
+                    .Err(e) => if e.code != std.os.EAGAIN && e.code != std.os.EINTR { finish_read(wm, move r); continue },
+                }
+                if r.offset == r.bytes.len() {
+                    if r.incremental { acknowledge(wm, r.window); r.stage = .Chunk } else { finish_read(wm, move r); continue }
+                }
+            }
+            restore_read(mut s.xwm.bridge.lanes[i], wm, move r)
+        }
+    }
+}
+
+/// Pending is distinct from a reply with an X11 error (null pointer).
+fn selection_reply(wm: Wm, seq: u32) -> Option<Option<std.ffi.Ptr<u8>>> needs { bloodward.ffi.Xcb, std.Unsafe } {
+    let (reply, error) = (0u64, 0u64)
+    if bloodward.ffi.Xcb.poll_for_reply(wm.conn, seq, mut reply, mut error) == 0 { return .None }
+    if error != 0 { bloodward.ffi.Xcb.free(std.ffi.Ptr.from_raw<u8>(error)) }
+    .Some(if reply == 0 { .None } else { .Some(std.ffi.Ptr.from_raw<u8>(reply)) })
+}
+fn selection_replies(mut s: bloodward.wayland.State, wm: Wm) -> bool needs { bloodward.ffi.Xcb, bloodward.wl.Shim, std.Unsafe, std.os.Libc } {
+    let advanced = false
+    for b in [bloodward.protocols.data_control.Board.Clipboard, .Primary] {
+        let i = board_index(b)
+        if !s.xwm.bridge.lanes[i].intern.is_empty() && selection_reply(wm, s.xwm.bridge.lanes[i].intern[0].sequence) is .Some(reply) {
+            if reply is .Some(p) { add_target(mut s.xwm.bridge.lanes[i].targets, std.ffi.Ptr.from_raw<u32>(p.raw()).read_at(2), s.xwm.bridge.lanes[i].intern[0].mime); bloodward.ffi.Xcb.free(p) }
+            s.xwm.bridge.lanes[i].intern.drop_front(1)
+            advanced = true
+        }
+        if !eligible(s) { continue }
+        if !s.xwm.bridge.lanes[i].names.is_empty() && selection_reply(wm, s.xwm.bridge.lanes[i].names[0].sequence) is .Some(reply) {
+            if reply is .Some(p) {
+                let len = std.ffi.Ptr.from_raw<u16>(p.raw()).read_at(4).to_u64()
+                if len <= 255 {
+                    let bytes: Vec<u8> = []
+                    for at in 0..len { bytes.push(p.read_at(32 + at)) }
+                    let mime = std.text.from_utf8_lossy(bytes)
+                    if mime.contains("/") && !bytes.contains(0) { add_target(mut s.xwm.bridge.lanes[i].targets, s.xwm.bridge.lanes[i].names[0].atom, mime) }
+                }
+                bloodward.ffi.Xcb.free(p)
+            }
+            s.xwm.bridge.lanes[i].names.drop_front(1)
+            if s.xwm.bridge.lanes[i].names.is_empty() { offer_remote(mut s, b) }
+            advanced = true
+        }
+        if s.xwm.bridge.lanes[i].read is .Some(r) && r.stage is .Property(seq) && selection_reply(wm, seq) is .Some(reply) {
+            read_property(mut s, wm, b, reply)
+            advanced = true
+        }
+    }
+    advanced
+}
+fn offer_remote(mut s: bloodward.wayland.State, b: bloodward.protocols.data_control.Board) needs { bloodward.wl.Shim } {
+    if !eligible(s) || current(s, b).is_some() { return }
+    let mimes: Vec<str> = []
+    for t in s.xwm.bridge.lanes[board_index(b)].targets { if !mimes.contains(t.mime) { mimes.push(t.mime.clone()) } }
+    import_selection(mut s, b, mimes)
+}
+fn read_property(mut s: bloodward.wayland.State, wm: Wm, b: bloodward.protocols.data_control.Board, reply: Option<std.ffi.Ptr<u8>>) needs { bloodward.ffi.Xcb, bloodward.wl.Shim, std.Unsafe, std.os.Libc } {
+    let i = board_index(b)
+    let .Some(r) = move std.mem.replace(mut s.xwm.bridge.lanes[i].read, .None) else { return }
+    r.stage = .Notify // this sequence has already been consumed
+    let .Some(p) = reply else { finish_read(wm, move r); return }
+    defer bloodward.ffi.Xcb.free(p)
+    let header = std.ffi.Ptr.from_raw<u32>(p.raw())
+    let (ty, left, format) = (header.read_at(2), header.read_at(3), p.read_at(1))
+    let len = bloodward.ffi.Xcb.get_property_value_length(p).to_u64()
+    if left != 0 || len > LIMIT || r.receiver is .Cancelled { finish_read(wm, move r); return }
+    if r.receiver is .Targets {
+        finish_read(wm, move r)
+        if ty != XA_ATOM || format != 32 { return }
+        for at in 0..std.num.min(MAX_TYPES, len / 4) {
+            let atom = header.read_at(8 + at)
+            if atom == wm.id(.Utf8String) { add_target(mut s.xwm.bridge.lanes[i].targets, atom, "text/plain;charset=utf-8") }
+            else if atom == XA_STRING || atom == wm.id(.Text) { add_target(mut s.xwm.bridge.lanes[i].targets, atom, "text/plain") }
+            else if atom != 0 { s.xwm.bridge.lanes[i].names.push(Name { atom, sequence: bloodward.ffi.Xcb.atom_name(wm.conn, atom).sequence }) }
+        }
+        if s.xwm.bridge.lanes[i].names.is_empty() { offer_remote(mut s, b) }
+    } else if ty == wm.id(.Incr) && format == 32 && len == 4 && !r.incremental {
+        if header.read_at(8).to_u64() > LIMIT { finish_read(wm, move r); return }
+        r.incremental = true
+        r.stage = .Chunk
+        acknowledge(wm, r.window)
+        restore_read(mut s.xwm.bridge.lanes[i], wm, move r)
+    } else if ty == 0 || format != 8 || r.total + len > LIMIT || len == 0 {
+        finish_read(wm, move r)
+    } else {
+        r.bytes.clear()
+        for i in 0..len { r.bytes.push(p.read_at(32 + i)) }
+        r.offset = 0
+        r.total += len
+        r.stage = .Write
+        restore_read(mut s.xwm.bridge.lanes[i], wm, move r)
+    }
+}

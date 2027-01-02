@@ -52,7 +52,7 @@ test "primary_selection is shut under a lock even for the lock client, and back 
         for phase in [bloodward.wayland.LockPhase.Arming, .Locked, .Abandoned] {
             r.s.lock_gate.phase = phase
             assert bloodward.wayland.seat.heard(mut r.s) is .Some(_) && bloodward.wayland.seat.serves(r.s, client)
-            receive(r.s, old, "text/plain", bloodward.wayland.xkb.Xkb.memfd_create(c"receive", 1)?)
+            receive(mut r.s, old, "text/plain", bloodward.wayland.xkb.Xkb.memfd_create(c"receive", 1)?)
             assert r.hear().is_empty()
             let late = r.fresh()
             assert r.ask(manager, 1, [late, seat]).is_empty() // a new device
@@ -63,7 +63,8 @@ test "primary_selection is shut under a lock even for the lock client, and back 
         r.s.lock_gate.phase = .Open
         sync(mut r.s)
         assert r.hear().filter({ e => e.op == 1 && e.args[0] != 0 }).len() == 4 // all four devices
-        receive(r.s, r.s.primary_selection.offers.keys_view()[0], "text/plain", bloodward.wayland.xkb.Xkb.memfd_create(c"receive", 1)?)
+        let offer = r.s.primary_selection.offers.keys_view()[0]
+        receive(mut r.s, offer, "text/plain", bloodward.wayland.xkb.Xkb.memfd_create(c"receive", 1)?)
         assert bloodward.protocols.output_wire.names(r.hear()) == "$source.0"
     }
 }

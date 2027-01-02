@@ -19,7 +19,7 @@ const FRAME_NS: u64 = 16_000_000
 /// Handles queued events, and whatever handling and flushing them queues, until none are
 /// left. The poller must never wait with events queued: a flush that hits a dead socket
 /// destroys its client and removes the fd that would have woken us.
-priv fn drain(q: u64, mut s: wayland.State, mut session: command.Session, mut barrier: tree.Barrier, mut input: backend.input.Input, mut desk: backend.outputs.State, lit: Option<Vec<u64>>, move spare: ffi.Batch) -> ffi.Batch needs { ffi.Egl, ffi.Xcb, std.Unsafe, std.os.Libc, backend.input.Deliver, backend.input.Knobs, ffi.Libinput, wayland.Peer, std.sys.Clock } {
+priv fn drain(q: u64, mut s: wayland.State, mut session: command.Session, mut barrier: tree.Barrier, mut input: backend.input.Input, mut desk: backend.outputs.State, lit: Option<Vec<u64>>, move spare: ffi.Batch) -> ffi.Batch needs { wl.Shim, std.sys.ProcSys, ffi.Egl, ffi.Xcb, std.Unsafe, std.os.Libc, backend.input.Deliver, backend.input.Knobs, ffi.Libinput, wayland.Peer, std.sys.Clock } {
     let batch = ffi.queue_swap(q, move spare)
     while true {
         if batch.events.is_empty() {
@@ -38,7 +38,7 @@ priv fn drain(q: u64, mut s: wayland.State, mut session: command.Session, mut ba
 priv fn clock_ms() -> u32 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000 & 0xffff_ffff).to_u32() }
 
 /// Lays windows out after a batch of changes, and sends each the configure it needs.
-priv fn publish(mut s: wayland.State, mut session: command.Session, mut barrier: tree.Barrier, mut input: backend.input.Input, mut desk: backend.outputs.State, lit: Option<Vec<u64>>) needs { ffi.Xcb, std.Unsafe, std.os.Libc, backend.input.Deliver, backend.input.Knobs, ffi.Libinput, wayland.Peer, std.sys.Clock } {
+priv fn publish(mut s: wayland.State, mut session: command.Session, mut barrier: tree.Barrier, mut input: backend.input.Input, mut desk: backend.outputs.State, lit: Option<Vec<u64>>) needs { ffi.Xcb, wl.Shim, std.sys.ProcSys, std.Unsafe, std.os.Libc, backend.input.Deliver, backend.input.Knobs, ffi.Libinput, wayland.Peer, std.sys.Clock } {
     protocols.xdg_shell.reap(mut s)
     xwayland.xwm.sync(mut s)
     // A taskbar that asked before the lock has to ask again after it.
@@ -65,7 +65,7 @@ priv fn publish(mut s: wayland.State, mut session: command.Session, mut barrier:
     input.refresh(mut s, mut session, barrier, clock_ms())
     settle(mut s, session, barrier, lit)
     input.warp(mut s, mut session, barrier, clock_ms())
-    xwayland.xwm.settle(mut s, session, barrier)
+    xwayland.xwm.settle(mut s, session, barrier, std.sys.Clock.now())
 }
 priv fn flags_of(session: command.Session, view: u64) -> protocols.xdg_shell.ToplevelFlags {
     let (active, fullscreen) = session.view_state(view)
@@ -194,6 +194,7 @@ priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayl
     defer std.os.close_quiet(move children)
     let xwl = xwayland.Server.open(session.settings.xwayland, mut poller)
     defer xwl.close()
+    defer xwayland.xwm.reset(mut s)
     xwl.turn(mut s, ready, std.sys.Clock.now(), mut poller)
     session.start_config()
     let more = ipc_server.turn(mut session, mut poller, FD_IPC, ready)?
@@ -244,6 +245,7 @@ priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayl
 
 priv fn boot(listen: bool, config: Option<str>, request: backend.drm.BackendRequest) -> u8 needs { std.sys.Threads, xwayland.Platform, ffi.Xcb, wl.Shim, wayland.Peer, ffi.Pango, wayland.xkb.Xkb, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.ProcSys, ffi.Libseat, ffi.Libinput, backend.input.Knobs, backend.input.XkbState, ffi.Libdrm, ffi.Egl, ffi.EglExt, ffi.Gles2, ffi.Cairo, ffi.PangoCairo, ffi.Xcursor, ffi.Gbm, ffi.Udev, ffi.DisplayInfo, backend.drm.DumbBuffer, std.Unsafe } fails { std.sys.IoError, std.Malformed, tree.TreeError, backend.drm.DrmError, backend.input.InputError } {
     // Opened first, so closed last: a signal at any point while the socket exists ends in bw_close.
+    let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, 1) // A paste receiver may close its pipe before a write.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move signals)?
     let q = ffi.queue_new()
@@ -252,7 +254,7 @@ priv fn boot(listen: bool, config: Option<str>, request: backend.drm.BackendRequ
     if fd < 0 { return 1 }
     defer wl.Shim.close()
     let s = wayland.State.new(std.sys.Env.var("BLOODWARD_TRACE") is .Some(_))
-    defer s.shm.close()
+    defer s.close()
     let backend: backend.drm.OutputBackend = match request {
         .Headless => .Headless,
         .Drm => .Drm(provide { std.mem.Arena } { backend.drm.Drm.open(mut s.lock_gate)? }),
@@ -356,6 +358,7 @@ pub fn main() -> u8 {
 test "lock_cover headless output disable and re-enable in one turn" {
     provide { wl.Shim, ffi.Pango } {
         let s = wayland.State.new(false)
+        defer { provide { std.os.Libc } { s.close() } }
         let session = command.Session { tree: tree.Tree.new(), config_path: "", config_text: "", output_factory: .Headless(2) }
         let output = backend.drm.create_headless(1)
         // Existing clients already know this output. No registry traffic is needed.
@@ -376,6 +379,7 @@ test "lock_cover headless output disable and re-enable in one turn" {
 test "lock_cover a disabled output that is still scanned out holds back locked" {
     provide { wl.Shim, ffi.Pango, std.sys.Host } {
         let s = wayland.State.new(false)
+        defer { provide { std.os.Libc } { s.close() } }
         let session = command.Session { tree: tree.Tree.new(), config_path: "", config_text: "", output_factory: .Headless(3) }
         for n in 1..3u64 { session.attach_output(backend.drm.create_headless(n))? }
         assert session.apply_outputs().success
@@ -410,6 +414,7 @@ test "create_output publishes the configured headless mode and scale" {
         assert wl.Shim.open(q) >= 0
         defer wl.Shim.close()
         let s = wayland.State.new(false)
+        defer { provide { std.os.Libc } { s.close() } }
         let session = command.Session { tree: tree.Tree.new(), config_path: "", config_text: "", output_factory: .Headless(2) }
         let output = backend.drm.create_headless(1)
         session.attach_output(output.clone())?

@@ -204,6 +204,13 @@ priv fn resize_float(mut session: bloodward.command.Session, s: bloodward.waylan
     let height = float_limits(p.floating_min_height, p.floating_max_height, t.rect.height, 50.0, min_h, max_h)
     let (x, w) = stretch_float(f.box.x, f.box.width, edges.x, dx, extra_w, width)
     let (y, h) = stretch_float(f.box.y, f.box.height, edges.y, dy, extra_h, height)
+    if c.view_id is .Some(view) && bloodward.xwayland.xwm.window_of(view).is_some() {
+        let (cw, ch) = bloodward.xwayland.xwm.constrain_size(s.xwm, view, (w - extra_w).round().to_i32(), (h - extra_h).round().to_i32())
+        let (dw, dh) = (cw.to_f64() + extra_w - w, ch.to_f64() + extra_h - h)
+        if edges.x is .Some(d) && !d.is_forward() { x -= dw }
+        if edges.y is .Some(d) && !d.is_forward() { y -= dh }
+        w += dw; h += dh
+    }
     session.tree.containers_map.update(k) { mut c => c.pending.geom = .{ x, y, width: w, height: h } } catch { std.NotFound {} => return }
     session.tree.arrange_container(mut session.arranger, k)
 }
@@ -459,6 +466,7 @@ priv fn op_desk(count: u64, outputs: u64 = 1) -> OpDesk needs { Deliver } fails 
     for i in 1..outputs + 1 { screens.push(bloodward.backend.drm.create_headless(i)) }
     let session = bloodward.command.Session.open(.None, mut screens)?
     let s = bloodward.wayland.State.new(false)
+    errdefer s.close()
     let ws = session.tree.focused_workspace() ?? session.tree.workspaces_map.keys_view()[0]
     let windows: Vec<std.SlotMap.Key<bloodward.tree.Container>> = []
     s.shm.buffers.insert(100, .{ pool: 0, offset: 0, layout: .{ width: 4000, height: 4000, stride: 16000, format: .Xrgb8888 }, object: .Alive })
@@ -484,6 +492,7 @@ priv fn OpDesk.close(move d: OpDesk) needs { bloodward.wayland.xkb.Xkb, XkbState
     for b in router.boards { b.close() }
     if s.seat.keymap is .Some(k) { std.os.close_quiet(std.os.from_raw(k.fd)) }
     bloodward.tree.Barrier.close(move barrier, mut session.tree)
+    s.close()
 }
 priv fn OpDesk.settle(mut d: OpDesk) {
     d.session.tree.arrange_root(mut d.session.arranger)

@@ -75,6 +75,11 @@ pub fn State.new(trace: bool) -> State {
     }
 }
 
+pub fn State.close(move s: State) needs { std.os.Libc } {
+    s.shm.close()
+    s.xwm.close()
+}
+
 pub extern service Peer { fn credentials(client: u64, mut pid: i32, mut uid: u32, mut gid: u32) = "wl_client_get_credentials" }
 
 /// The process behind `client`, or 0 once `target`, an object of that client, is gone: the

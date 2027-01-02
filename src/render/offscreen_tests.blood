@@ -62,6 +62,7 @@ test "offscreen SHM reattach preserves undamaged texels and accumulates pending 
         defer { egl.unbind(); let _ = bloodward.ffi.Egl.destroy_surface(egl.display, win) }
         let painter = Painter.open()?
         let s = bloodward.wayland.State.new(false)
+        defer { provide { std.os.Libc } { s.close() } }
         let fd = bloodward.wayland.xkb.Xkb.memfd_create(c"render-damage-test", 3)?
         // Green across the initial buffer, then red / blue / red across the replacement.
         std.os.write_raw_all(fd, [0u8, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 255, 0])?
@@ -106,6 +107,7 @@ test "offscreen SHM reattach preserves undamaged texels and accumulates pending 
 test "mapped popup trees overlay windows at their xdg geometry offsets" {
     provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.sys.Host, std.os.Libc } {
         let s = bloodward.wayland.State.new(false)
+        defer { provide { std.os.Libc } { s.close() } }
         let output = bloodward.backend.drm.create_headless(1)
         let outputs: Vec<bloodward.wayland.output.Output> = [output.clone()]
         let session = bloodward.command.Session.open(.None, mut outputs)?
@@ -161,6 +163,7 @@ test "lock_render offscreen never samples normal content during lock or abandonm
         defer { egl.unbind(); let _ = bloodward.ffi.Egl.destroy_surface(egl.display, win) }
         let painter = Painter.open()?
         let s = bloodward.wayland.State.new(false)
+        defer { provide { std.os.Libc } { s.close() } }
         let fd = bloodward.wayland.xkb.Xkb.memfd_create(c"render-lock-test", 3)?
         std.os.write_raw_all(fd, [0u8, 255, 0, 0, 255, 0, 0, 255])?
         let pool = bloodward.wl.WlShmPool { raw: 3 }
@@ -225,6 +228,7 @@ test "lock_capture offscreen copies the asked part of the scene, with or without
         defer { egl.unbind(); let _ = bloodward.ffi.Egl.destroy_surface(egl.display, win) }
         let painter = Painter.open()?
         let s = bloodward.wayland.State.new(false)
+        defer { provide { std.os.Libc } { s.close() } }
         let fd = bloodward.wayland.xkb.Xkb.memfd_create(c"capture-test", 3)?
         let pool = bloodward.wl.WlShmPool { raw: 3 }
         std.os.write_raw_all(fd, [7u8; 20])?

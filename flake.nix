@@ -75,7 +75,7 @@
         udev
         seatd
         libdisplay-info
-        libxcb # Provides libxcb and libxcb-xfixes on the runtime rpath.
+        libxcb # Includes libxcb-xfixes and libxcb-res.
         xcbutilwm
         xcbutilerrors
         xcbutilrenderutil
@@ -101,6 +101,8 @@
             lld
             pkg-config
             wayland-scanner
+            wl-clipboard
+            swaylock
             python3
             foot
             gdb

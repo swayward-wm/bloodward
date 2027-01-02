@@ -5,7 +5,7 @@ struct Stage { r: bloodward.protocols.output_wire.Rig, session: bloodward.comman
 priv fn stage() -> Stage needs { bloodward.wl.Shim, std.os.Libc, std.sys.Host, bloodward.wayland.xkb.Xkb } fails { std.os.Errno, std.Malformed, std.sys.IoError, bloodward.tree.TreeError } {
     let r = bloodward.protocols.output_wire.open()?
     let outputs = r.s.outputs.list.clone()
-    let session = bloodward.command.Session.open(.None, mut outputs)?
+    let session = bloodward.command.Session.open(.None, mut outputs) catch { e => { bloodward.protocols.output_wire.close(move r); fail e } }
     session.output_factory = .Headless(2)
     .{ r: move r, session: move session, desk: .{} }
 }
@@ -83,6 +83,7 @@ priv fn Stage.switch(mut t: Stage, on: bool, mode: (i32, i32)) -> Vec<bloodward.
 test "lock_output a lock surface and an xdg-output outlive a disable, and hear the size again" {
     provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host, bloodward.wayland.xkb.Xkb } {
         let t = stage()?
+        errdefer bloodward.protocols.output_wire.close(move t.r)
         bloodward.protocols.xdg_output.advertise(mut t.r.s)
         let (places, _) = bloodward.protocols.output_wire.wire_bind(mut t.r, "zxdg_output_manager_v1", 3)
         bloodward.protocols.session_lock.advertise(mut t.r.s)

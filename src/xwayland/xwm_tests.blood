@@ -17,12 +17,12 @@ test "xwm properties say what a window is" {
     let hints = Vec.filled(18, 0u32)
     for (i, v) in [(0u64, 48u32), (5, 9), (6, 9), (7, 9), (8, 99), (15, 4), (16, 3)] { hints[i] = v }
     w.learn(.WmNormalHints, bytes_of(hints), [])
-    assert w.limits == ((9, 9), (9, 99)) && w.kind(.None) == .Fixed && w.kind(.Some(7)) == .Dialog { parent: view_of(7) }
+    assert (w.hints.min, w.hints.max) == ((9, 9), (9, 99)) && w.kind(.None) == .Fixed && w.kind(.Some(7)) == .Dialog { parent: view_of(7) }
     hints[0] = 256
     w.learn(.WmNormalHints, bytes_of(hints), [])
-    assert w.limits == ((4, 3), (0, 0)) && w.kind(.None) == .Normal
+    assert (w.hints.min, w.hints.max) == ((4, 3), (0, 0)) && w.kind(.None) == .Normal
     w.learn(.WmNormalHints, bytes_of([48]), [])
-    assert w.limits == no_limits()
+    assert (w.hints.min, w.hints.max) == no_limits()
     w.learn(.NetWmState, [], [.Modal])
     assert w.kind(.None) == .Fixed
     w.learn(.WmHints, bytes_of([257, 0]), [])
@@ -43,6 +43,7 @@ test "xwm properties say what a window is" {
 
 test "xwm a dialog belongs to a window that is there, and never to itself" {
     let x = State {}
+    defer { provide { std.os.Libc } { x.close() } }
     for (id, of) in [(1u32, 2u32), (2, 3), (3, 1), (4, 1), (5, 9), (6, 6)] {
         x.windows.insert(id, sample(.Managed))
         let _ = x.windows.modify(id) { w => w.facts.transient_for = .Some(of) }
@@ -55,6 +56,7 @@ test "xwm shows a window once its surface, its buffer and its properties are all
         // Either side may come first, and so may the answers.
         for order in [[0u8, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
             let s = bloodward.wayland.State.new(false)
+            defer { provide { std.os.Libc } { s.close() } }
             s.xwl_shell.activate(7)
             s.xwl_shell.modern = true
             s.xwl_shell.window_created(5)
@@ -82,6 +84,7 @@ test "xwm shows a window once its surface, its buffer and its properties are all
 
 test "xwm a window that X11 takes back leaves the tree, whoever manages it" {
     let s = bloodward.wayland.State.new(false)
+    defer { provide { std.os.Libc } { s.close() } }
     for (id, ownership) in [(5u32, Ownership.Managed), (6, .Unmanaged)] {
         s.xwm.windows.insert(id, sample(ownership))
         show(mut s, id, id.to_u64() + 65)
@@ -95,7 +98,7 @@ test "xwm a window that X11 takes back leaves the tree, whoever manages it" {
     assert menus(s).is_empty() && s.shell.updates.len() == 2
     own(mut s, 5, .Managed)
     show(mut s, 5, 70)
-    reset(mut s)
+    provide { bloodward.wl.Shim, std.os.Libc } { reset(mut s) }
     assert s.shell.updates.len() == 4 && s.shell.updates[3].change is .Unmap && s.xwm.windows.is_empty()
 }
 
@@ -116,7 +119,7 @@ priv fn greet(move fd: std.os.Fd) -> (std.os.Fd, bool) needs { std.os.Libc } {
     let told = asked && (try std.os.write_all(fd, bytes_of([1 | 11 << 16, 8 << 16, 1, 1 << 21, (1 << 21) - 1, 0, 0xffff_0000, 0, 0, 0]))).is_ok()
     (move fd, told)
 }
-priv fn wire() -> Wire needs { std.sys.Threads, bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.ffi.Xcb, std.os.Libc, std.Unsafe, std.sys.Unix, bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } fails { std.sys.IoError, std.Malformed, bloodward.tree.TreeError } {
+priv fn wire() -> Wire needs { std.sys.ProcSys, std.sys.Threads, bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.ffi.Xcb, std.os.Libc, std.Unsafe, std.sys.Unix, bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } fails { std.sys.IoError, std.Malformed, bloodward.tree.TreeError } {
     let (server, client) = std.sys.Unix.pair_nonblocking()?
     let greeter = match move std.sys.Thread.spawn(move server, greet) {
         .Ok(t) => move t,
@@ -127,11 +130,12 @@ priv fn wire() -> Wire needs { std.sys.Threads, bloodward.wl.Shim, bloodward.way
     let (server, told) = std.sys.Thread.join(move greeter)
     errdefer std.os.close_quiet(move server)
     if !told { fail std.sys.IoError { kind: .Invalid, path: "X11 setup" } }
-    let ids = [0u32; 44]
+    let ids = [0u32; 51]
     for i in 0..ids.len() { ids[i] = 100 + i.to_u32() }
-    let wm = Wm { conn, root: 1, owner: 2, ids }
+    let wm = Wm { conn, root: 1, owner: 2, ids, selection_event: 0, res: false }
     let outputs: Vec<bloodward.wayland.output.Output> = [bloodward.backend.drm.create_headless(1)]
-    let w = Wire { s: bloodward.wayland.State.new(false), session: bloodward.command.Session.open(.None, mut outputs)?, barrier: bloodward.tree.Barrier.new(), wm, server: move server }
+    let session = bloodward.command.Session.open(.None, mut outputs)?
+    let w = Wire { s: bloodward.wayland.State.new(false), session: move session, barrier: bloodward.tree.Barrier.new(), wm, server: move server }
     start(mut w.s, wm)
     for window in [5u32, 7] { w.maps(window, .Managed) }
     let _ = w.turn()
@@ -141,9 +145,10 @@ priv fn Wire.close(move w: Wire) needs { bloodward.ffi.Xcb, std.os.Libc } {
     bloodward.ffi.Xcb.disconnect(w.wm.conn)
     std.os.close_quiet(move w.server)
     w.barrier.close(mut w.session.tree)
+    w.s.close()
 }
 /// X11 events, in one write.
-priv fn Wire.says(mut w: Wire, events: [[u32; 8]]) needs { bloodward.ffi.Xcb, std.os.Libc, std.Unsafe } fails { std.os.Errno } {
+priv fn Wire.says(mut w: Wire, events: [[u32; 8]]) needs { bloodward.wl.Shim, std.sys.ProcSys, bloodward.ffi.Xcb, std.os.Libc, std.Unsafe } fails { std.os.Errno } {
     let words: Vec<u32> = []
     for e in events { for i in 0..8u64 { words.push(if i == 0 { e[0] | (w.heard & 0xffff) << 16 } else { e[i] }) } }
     std.os.write_all(w.server, bytes_of(words))?
@@ -155,17 +160,17 @@ priv fn Wire.maps(mut w: Wire, window: u32, ownership: Ownership) needs { bloodw
     show(mut w.s, window, 60 + window.to_u64())
 }
 /// What the event loop does after each batch, as far as X11 is concerned.
-priv fn publish(mut s: bloodward.wayland.State, mut session: bloodward.command.Session, mut barrier: bloodward.tree.Barrier) needs { bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.ffi.Xcb, std.os.Libc, std.Unsafe, bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
+priv fn publish(mut s: bloodward.wayland.State, mut session: bloodward.command.Session, mut barrier: bloodward.tree.Barrier) needs { std.sys.ProcSys, bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.ffi.Xcb, std.os.Libc, std.Unsafe, bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
     session.sync(mut s.shell, mut barrier, 0)
     barrier.expire(mut session.tree, std.u64.MAX)
     set_states(mut s.xwm) { view =>
         let (active, fullscreen) = session.view_state(view)
         .{ active, fullscreen, tiled: session.is_tiled(view), urgent: session.is_urgent(view) }
     }
-    settle(mut s, session, barrier)
+    settle(mut s, session, barrier, 0)
 }
 /// Answers what the X server hears of that.
-priv fn Wire.turn(mut w: Wire) -> Vec<Vec<u32>> needs { bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.ffi.Xcb, std.os.Libc, std.Unsafe, bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } { publish(mut w.s, mut w.session, mut w.barrier); w.hears() }
+priv fn Wire.turn(mut w: Wire) -> Vec<Vec<u32>> needs { std.sys.ProcSys, bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.ffi.Xcb, std.os.Libc, std.Unsafe, bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } { publish(mut w.s, mut w.session, mut w.barrier); w.hears() }
 priv fn Wire.hears(mut w: Wire) -> Vec<Vec<u32>> needs { std.os.Libc } {
     let (bytes, buf) = (Vec.new<u8>(), Vec.filled(65536, 0u8))
     while (try std.os.Libc.read(w.server.borrow().raw_fd(), mut buf)) is .Ok(n) && n > 0 { for b in buf[0..n.to_u64()] { bytes.push(b) } }
@@ -188,7 +193,7 @@ priv fn Wire.states(w: Wire, heard: Vec<Vec<u32>>, window: u32) -> Option<Vec<At
 priv fn Wire.fullscreen(w: Wire, window: u32) -> bool { let (_, on) = w.session.view_state(view_of(window)); on }
 
 test "xwm gives the X11 focus back when a menu that had it goes" {
-    provide { bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.ffi.Xcb, bloodward.wayland.xkb.Xkb, bloodward.ffi.Pango, std.os.Libc, std.sys.Host, std.sys.Threads.Live, std.Unsafe } {
+    provide { bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.ffi.Xcb, bloodward.wayland.xkb.Xkb, bloodward.ffi.Pango, std.os.Libc, std.sys.Host, std.sys.ProcSys, std.sys.Threads.Live, std.Unsafe } {
         let w = wire()?
         defer w.close()
         assert w.s.xwm.goal == .Window(7)
@@ -210,7 +215,7 @@ test "xwm gives the X11 focus back when a menu that had it goes" {
 }
 
 test "xwm menus are in the order that X11 stacks them" {
-    provide { bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.ffi.Xcb, bloodward.wayland.xkb.Xkb, bloodward.ffi.Pango, std.os.Libc, std.sys.Host, std.sys.Threads.Live, std.Unsafe } {
+    provide { bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.ffi.Xcb, bloodward.wayland.xkb.Xkb, bloodward.ffi.Pango, std.os.Libc, std.sys.Host, std.sys.ProcSys, std.sys.Threads.Live, std.Unsafe } {
         let w = wire()?
         defer w.close()
         for window in [6u32, 8, 9] { w.maps(window, .Unmanaged) }
@@ -233,7 +238,7 @@ test "xwm menus are in the order that X11 stacks them" {
 }
 
 test "xwm follows each _NET_WM_STATE message, and says what came of it" {
-    provide { bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.ffi.Xcb, bloodward.wayland.xkb.Xkb, bloodward.ffi.Pango, std.os.Libc, std.sys.Host, std.sys.Threads.Live, std.Unsafe } {
+    provide { bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.ffi.Xcb, bloodward.wayland.xkb.Xkb, bloodward.ffi.Pango, std.os.Libc, std.sys.Host, std.sys.ProcSys, std.sys.Threads.Live, std.Unsafe } {
         let w = wire()?
         defer w.close()
         let (kind, full, urgent) = (w.wm.id(.NetWmState), w.wm.id(.Fullscreen), w.wm.id(.DemandsAttention))
@@ -262,7 +267,7 @@ test "xwm follows each _NET_WM_STATE message, and says what came of it" {
 
 @timeout(ms: 20000)
 test "xwm never waits for an Xwayland that does not read, and then sends it all" {
-    provide { bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.ffi.Xcb, bloodward.wayland.xkb.Xkb, bloodward.ffi.Pango, std.os.Libc, std.sys.Host, std.sys.Threads.Live, std.Unsafe } {
+    provide { bloodward.wl.Shim, bloodward.wayland.Peer, bloodward.ffi.Xcb, bloodward.wayland.xkb.Xkb, bloodward.ffi.Pango, std.os.Libc, std.sys.Host, std.sys.ProcSys, std.sys.Threads.Live, std.Unsafe } {
         let w = wire()?
         defer w.close()
         // Fill the socket with requests that do nothing.

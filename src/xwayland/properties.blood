@@ -1,0 +1,158 @@
+namespace bloodward.xwayland.xwm
+
+@derive(Copy) struct SizeHints {
+    min: (i32, i32) = unset_size()
+    max: (i32, i32) = unset_size()
+    base: (i32, i32) = unset_size()
+    explicit_base: bool = false
+    increment: (i32, i32) = unset_size()
+    min_aspect: (i32, i32) = unset_size()
+    max_aspect: (i32, i32) = unset_size()
+}
+fn unset_size() -> (i32, i32) { (0, 0) }
+fn SizeHints.decode(n: Vec<u32>) -> SizeHints {
+    let flags = if n.is_empty() { 0u32 } else { n[0] }
+    let base = if flags & 256 != 0 { size_at(n, 15) } else { unset_size() }
+    let min = if flags & 16 != 0 { size_at(n, 5) } else { base }
+    SizeHints {
+        min, base: if flags & 256 != 0 { base } else { min }, explicit_base: flags & 256 != 0
+        max: if flags & 32 != 0 { size_at(n, 7) } else { (0, 0) }
+        increment: if flags & 64 != 0 { size_at(n, 9) } else { (0, 0) }
+        min_aspect: if flags & 128 != 0 { size_at(n, 11) } else { (0, 0) }
+        max_aspect: if flags & 128 != 0 { size_at(n, 13) } else { (0, 0) }
+    }
+}
+// X11 dimensions are 16-bit. Clamp before snapping; a contradictory hint must not
+// wrap a dimension or take the window below its minimum.
+fn snap(want: i32, low: i32, high: i32, base: i32, step: i32) -> i32 {
+    let lo = std.num.clamp(low, 1, 65_535)
+    let hi = if high > 0 { std.num.clamp(high, lo, 65_535) } else { 65_535 }
+    let n = std.num.clamp(want, lo, hi)
+    if step <= 1 || base > hi { return n }
+    let lower = base + (std.num.max(n - base, 0) / step) * step
+    if lower >= lo { lower } else if step <= hi - lower { lower + step } else { n }
+}
+fn SizeHints.constrain(h: SizeHints, width: i32, height: i32) -> (i32, i32) {
+    let w = snap(width, h.min.0, h.max.0, h.base.0, h.increment.0)
+    let t = snap(height, h.min.1, h.max.1, h.base.1, h.increment.1)
+    let (ax, ay) = h.min_aspect
+    let (bx, by) = h.max_aspect
+    // ICCCM §4.1.2.3: PMinSize is only a fallback for increments, not aspect.
+    let (bw, bh) = if h.explicit_base { h.base } else { unset_size() }
+    let (dw, dh) = (std.num.max(w - bw, 0).to_i64(), std.num.max(t - bh, 0).to_i64())
+    if ax > 0 && ay > 0 && dw * ay.to_i64() < dh * ax.to_i64() {
+        let want = bh.to_i64() + dw * ay.to_i64() / ax.to_i64()
+        t = snap(std.num.min(want, t.to_i64()).to_i32(), h.min.1, h.max.1, h.base.1, h.increment.1)
+    }
+    let dh = std.num.max(t - bh, 0).to_i64()
+    if bx > 0 && by > 0 && dw * by.to_i64() > dh * bx.to_i64() {
+        let want = bw.to_i64() + dh * bx.to_i64() / by.to_i64()
+        w = snap(std.num.min(want, w.to_i64()).to_i32(), h.min.0, h.max.0, h.base.0, h.increment.0)
+    }
+    (w, t)
+}
+pub fn constrain_size(x: State, view: u64, width: i32, height: i32) -> (i32, i32) {
+    if window_of(view) is .Some(k) && x.windows.get_view(k) is .Some(w) { w.hints.constrain(width, height) } else { (width, height) }
+}
+
+// ref: wlroots/xwayland/xwm.c:read_surface_motif_hints
+fn undecorated(n: Vec<u32>, previous: bool) -> bool {
+    if n.is_empty() { return false }
+    if n.len() < 5 || n[0] & 2 == 0 { return previous }
+    let frame = 2 | 8 // border and title
+    n[2] & 1 == 0 && n[2] & frame != frame
+}
+
+fn extension(wm: bloodward.ffi.XcbConnection, name: std.ffi.CStr) -> (bool, u8) needs { bloodward.ffi.Xcb } {
+    let cookie = bloodward.ffi.Xcb.query_extension(wm, name.len().to_u16(), name)
+    let .Some(p) = bloodward.ffi.Xcb.query_extension_reply(wm, move cookie, .None) else { return (false, 0) }
+    let reply = [0u8; 12]
+    let _ = bloodward.ffi.Xcb.copy_header(mut reply, p, 12)
+    bloodward.ffi.Xcb.free(p)
+    (reply[8] != 0, reply[10])
+}
+// A raw QueryExtension does not warm libxcb's per-connection extension cache.
+// Send a real extension request before handing the connection to the main loop.
+fn prime_xres(c: bloodward.ffi.XcbConnection) -> bool needs { bloodward.ffi.Xcb } {
+    if !extension(c, c"X-Resource").0 { return false }
+    let cookie = bloodward.ffi.Xcb.res_query_version(c, 1, 2)
+    let .Some(p) = bloodward.ffi.Xcb.res_query_version_reply(c, move cookie, .None) else { return false }
+    let reply = [0u8; 12]
+    let _ = bloodward.ffi.Xcb.copy_header(mut reply, p, 12)
+    bloodward.ffi.Xcb.free(p)
+    let (major, minor) = (reply[8].to_u16() | reply[9].to_u16() << 8, reply[10].to_u16() | reply[11].to_u16() << 8)
+    major > 1 || major == 1 && minor >= 2
+}
+fn xres_pid(p: std.ffi.Ptr<u8>) -> i32 needs { std.Unsafe } {
+    let n = std.ffi.Ptr.from_raw<u32>(p.raw())
+    // One XRes 1.2 LOCAL_CLIENT_PID result: client, mask, length, pid.
+    if n.read_at(1) >= 4 && n.read_at(2) == 1 && n.read_at(9) == 2 && n.read_at(10) >= 4 { std.num.max(n.read_at(11).cast_signed(), 0) } else { 0 }
+}
+fn dpi(mut x: State, wm: Wm, session: bloodward.command.Session) needs { bloodward.ffi.Xcb } {
+    let scale = 1.0
+    for physical in session.physical_outputs {
+        if session.tree.output_find_by_name(physical.name) is .Some(k) && session.tree.outputs_map.get_view(k) is .Some(o) { scale = std.f64.max(scale, o.scale) }
+    }
+    let dpi = (96.0 * scale).round().to_i32()
+    if dpi == x.dpi || x.dpi_reply.is_some() { return }
+    // Bound the replacement to one XCB buffer. Leave oversized or non-STRING
+    // resources untouched rather than destroying entries we could not read.
+    x.dpi_reply = .Some(bloodward.ffi.Xcb.get_property(wm.conn, 0, wm.root, wm.id(.ResourceManager), XA_STRING, 0, 2048).sequence)
+    x.dpi = dpi
+}
+fn answer_dpi(mut x: State, wm: Wm) -> bool needs { bloodward.ffi.Xcb, std.Unsafe } {
+    let .Some(seq) = x.dpi_reply else { return false }
+    let .Some(reply) = selection_reply(wm, seq) else { return false }
+    x.dpi_reply = .None
+    let .Some(p) = reply else { return true }
+    defer bloodward.ffi.Xcb.free(p)
+    let header = std.ffi.Ptr.from_raw<u32>(p.raw())
+    if header.read_at(3) != 0 || header.read_at(2) != 0 && p.read_at(1) != 8 { return true }
+    let old: Vec<u8> = []
+    if bloodward.ffi.Xcb.get_property_value(p) is .Some(value) {
+        for i in 0..bloodward.ffi.Xcb.get_property_value_length(p).to_u64() { old.push(value.read_at(i)) }
+    }
+    let data = merge_dpi(old, x.dpi)
+    let _ = bloodward.ffi.Xcb.change_property(wm.conn, 0, wm.root, wm.id(.ResourceManager), XA_STRING, 8, data.len().to_u32(), data)
+    true
+}
+fn merge_dpi(old: [u8], dpi: i32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let entry = std.bytes.of_str("Xft.dpi:\t$dpi\n")
+    let start = 0u64
+    let found = false
+    while start < old.len() {
+        let end = start + (old[start..old.len()].find_index({ b => b == 10 }) ?? old.len() - start)
+        let next = std.num.min(end + 1, old.len())
+        let line = old[start..end]
+        let key_start = line.find_index({ b => b != 32 && b != 9 }) ?? line.len()
+        let colon = line.find_index({ b => b == 58 }) ?? line.len()
+        let key_end = colon
+        while key_end > key_start && (line[key_end - 1] == 32 || line[key_end - 1] == 9) { key_end -= 1 }
+        if colon < line.len() && line[key_start..key_end] == std.bytes.of_str("Xft.dpi") {
+            if !found { out.append_copy(entry); found = true }
+        } else { for byte in old[start..next] { out.push(byte) } }
+        start = next
+    }
+    if !found {
+        if !out.is_empty() && out[out.len() - 1] != 10 { out.push(10) }
+        out.append_copy(entry)
+    }
+    out
+}
+
+test "xwm floating content honors its size lattice and aspect limits" {
+    let h = SizeHints { min: (100, 75), max: (300, 200), base: (100, 75), increment: (10, 5), min_aspect: (4, 3) }
+    assert h.constrain(257, 300) == (250, 185)
+    let based = SizeHints.decode([256 | 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 1, 100, 50])
+    assert based.constrain(200, 160) == (200, 150)
+    assert based.constrain(300, 100) == (200, 100)
+    let only_min = SizeHints.decode([16 | 128, 0, 0, 0, 0, 100, 50, 0, 0, 0, 0, 1, 1, 2, 1])
+    assert only_min.constrain(200, 160) == (200, 160)
+    assert h.constrain(600, 20) == (300, 75)
+}
+test "xwm motif all takes precedence and deleting restores the frame" {
+    assert undecorated([2, 0, 0, 0, 0], false) && undecorated([2, 0, 2, 0, 0], false)
+    assert !undecorated([2, 0, 3, 0, 0], true) && !undecorated([], true)
+    assert undecorated([0, 0, 1, 0, 0], true)
+}

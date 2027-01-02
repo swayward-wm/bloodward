@@ -52,16 +52,20 @@ pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64],
             .Destroy => bloodward.wl.Shim.destroy(e.target),
         },
         _ => match bloodward.wl.ExtDataControlOfferV1.decode(e.op, a, b)? {
-            .Receive { mime_type, fd } => receive(s, e.target, mime_type, fd),
+            .Receive { mime_type, fd } => receive(mut s, e.target, mime_type, fd),
             .Destroy => bloodward.wl.Shim.destroy(e.target),
         },
     }
 }
 /// A manager has no business under a lock, not even the one that the lock screen belongs to.
-fn receive(s: bloodward.wayland.State, offer: u64, mime: str, fd: i32) needs { bloodward.wl.Shim, std.os.Libc } {
+fn receive(mut s: bloodward.wayland.State, offer: u64, mime: str, fd: i32) needs { bloodward.wl.Shim, std.os.Libc } {
     if s.data_control.offers.lookup(offer) is .Some(o) && s.lock_gate.allows_normal() { match o.board {
-        .Clipboard => if bloodward.wayland.data_device.held(s.data) is .Some((from, _)) { from.send(mime, fd) },
-        .Primary => if bloodward.protocols.primary_selection.held(s.primary_selection) is .Some((from, _)) { from.send(mime, fd) },
+        .Clipboard => if bloodward.wayland.data_device.held(s.data) is .Some((from, _)) {
+            if from == .X11 { bloodward.xwayland.xwm.paste(mut s, o.board, mime, fd); return }; from.send(mime, fd)
+        },
+        .Primary => if bloodward.protocols.primary_selection.held(s.primary_selection) is .Some((from, _)) {
+            if from == .X11 { bloodward.xwayland.xwm.paste(mut s, o.board, mime, fd); return }; from.send(mime, fd)
+        },
     } }
     std.os.close_quiet(std.os.from_raw(fd))
 }

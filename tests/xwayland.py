@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Headless live Xwayland lifecycle gate: python3 tests/xwayland.py SERVER."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import socket
@@ -23,6 +24,15 @@ def await_value(probe, timeout=10):
             return value
         time.sleep(0.02)
     raise AssertionError(f"timed out: {probe}")
+
+
+def stop_process(pid):
+    os.kill(pid, signal.SIGSTOP)
+    await_value(lambda: Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].startswith(" T ") or None)
+
+
+def parent_pid(pid):
+    return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
 
 
 def ipc_request(path, kind, data=b""):
@@ -103,7 +113,7 @@ class X11:
         size = 8 if isinstance(value, bytes) else 32
         data = value if size == 8 else struct.pack(f"<{len(value)}I", *value)
         kind = self.atom(kind) if isinstance(kind, str) else kind
-        self.send(18, 0, struct.pack("<IIIBxxxI", window, self.atom(name), kind, size, len(value)) + data)
+        self.send(18, 0, struct.pack("<IIIBxxxI", window, self.atom(name) if isinstance(name, str) else name, kind, size, len(value)) + data)
 
     def get(self, window, name):
         reply = self.ask(20, 0, struct.pack("<IIIII", window, self.atom(name), 0, 0, 1024))
@@ -144,6 +154,20 @@ class X11:
         reply = self.ask(15, 0, struct.pack("<I", self.root))
         return list(struct.unpack_from(f"<{struct.unpack_from('<H', reply, 16)[0]}I", reply, 32))
 
+    def event(self, matches):
+        while True:
+            for i, event in enumerate(self.events):
+                if matches(event):
+                    return self.events.pop(i)
+            self.pull()
+
+    def selection_event(self, opcode):
+        return self.event(lambda event: event[0] & 0x7f == opcode)
+
+    def property_event(self, window, atom, state):
+        return self.event(lambda event: event[0] & 0x7f == 28 and event[16] == state
+                          and struct.unpack_from("<II", event, 4) == (window, atom))
+
     def protocol_messages(self, window):
         self.box(window)  # a round trip, so every earlier event is here
         kind = self.atom("WM_PROTOCOLS")
@@ -166,14 +190,243 @@ def x11_nodes(ipc):
     return found
 
 
+def take_selection(x, w, board, target):
+    prop = x.atom("BW_SELECTION_TEST")
+    x.send(24, 0, struct.pack("<5I", w, board, target, prop, 0))
+    event = x.selection_event(31)
+    returned = struct.unpack_from("<I", event, 20)[0]
+    if not returned:
+        return None
+    assert returned == prop
+    x.property_event(w, prop, 0)
+    prop_request = struct.pack("<5I", w, prop, 0, 0, 262144)
+    reply = x.ask(20, 1, prop_request)
+    if struct.unpack_from("<I", reply, 8)[0] != x.atom("INCR"):
+        size = struct.unpack_from("<I", reply, 16)[0] * reply[1] // 8
+        return reply[32:32 + size]
+    data = bytearray()
+    while True:
+        x.property_event(w, prop, 0)
+        reply = x.ask(20, 1, prop_request)
+        count = struct.unpack_from("<I", reply, 16)[0]
+        assert reply[1] == 8
+        if not count:
+            return bytes(data)
+        data += reply[32:32 + count]
+
+
+def send_selection(x, board, target, data, incr, targets_only=False, extra_targets=(), expected_claim=None):
+    while True:
+        request = x.selection_event(30)
+        ts, owner, to, selection, want, prop = struct.unpack_from("<6I", request, 4)
+        assert selection == board
+        if expected_claim is not None:
+            assert (owner, ts) == expected_claim, "conversion used a stale selection owner event"
+        if want == x.atom("TARGETS"):
+            x.set(to, prop, x.ATOM, [target, *extra_targets])
+        else:
+            assert want == target
+            if incr:
+                x.send(2, 0, struct.pack("<III", to, 1 << 11, 1 << 22))
+                x.set(to, prop, "INCR", [len(data)])
+            else:
+                x.set(to, prop, target, data)
+        event = struct.pack("<BBH7I", 31, 0, 0, ts, to, selection, want, prop, 0, 0)
+        x.send(25, 0, struct.pack("<II", to, 0) + event)
+        if want == x.atom("TARGETS") and targets_only:
+            return
+        if want == target:
+            if incr:
+                for offset in range(0, (len(data) + 4095) // 4096 * 4096 + 1, 4096):
+                    x.property_event(to, prop, 1)
+                    x.set(to, prop, target, data[offset:offset + 4096])
+            return
+
+
+@contextmanager
+def receive_together(path, mimes):
+    """One data-control client sends all receive requests before a round trip."""
+    def message(obj, op, body):
+        return struct.pack("<II", obj, (8 + len(body)) << 16 | op) + body
+
+    def string(value):
+        data = value.encode() + b"\0"
+        return struct.pack("<I", len(data)) + data + bytes(-len(data) % 4)
+
+    with ExitStack() as cleanup:
+        sock = cleanup.enter_context(socket.socket(socket.AF_UNIX))
+        sock.settimeout(5)
+        sock.connect(str(path))
+        stream = cleanup.enter_context(sock.makefile("rb"))
+
+        def event():
+            obj, header = struct.unpack("<II", stream.read(8))
+            assert obj != 1 or header & 0xffff != 0, "Wayland protocol error"
+            return obj, header & 0xffff, stream.read((header >> 16) - 8)
+
+        sock.sendall(message(1, 1, struct.pack("<I", 2)) + message(1, 0, struct.pack("<I", 3)))
+        globals_ = {}
+        while (packet := event())[0] != 3:
+            obj, op, body = packet
+            if (obj, op) == (2, 0):
+                name, length = struct.unpack_from("<II", body)
+                globals_[body[8:8 + length - 1].decode()] = name
+        for iface, obj in [("wl_seat", 4), ("ext_data_control_manager_v1", 5)]:
+            sock.sendall(message(2, 0, struct.pack("<I", globals_[iface]) + string(iface) + struct.pack("<II", 1, obj)))
+        sock.sendall(message(5, 1, struct.pack("<II", 6, 4)))
+        while True:
+            obj, op, body = event()
+            if (obj, op) == (6, 1) and (offer := struct.unpack("<I", body)[0]):
+                break
+
+        pipes = [os.pipe() for _ in mimes]
+        readers = [cleanup.enter_context(os.fdopen(rd, "rb")) for rd, _ in pipes]
+        try:
+            requests = b"".join(message(offer, 0, string(mime)) for mime in mimes)
+            requests += message(1, 0, struct.pack("<I", 7))
+            fds = struct.pack(f"<{len(pipes)}i", *(wr for _, wr in pipes))
+            assert sock.sendmsg([requests], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, fds)]) == len(requests)
+        finally:
+            for _, wr in pipes:
+                os.close(wr)
+        while event()[0] != 7:
+            pass
+        yield readers
+
+
+def selections(ipc, path, children):
+    env = dict(os.environ, XDG_RUNTIME_DIR=str(ipc.parent), WAYLAND_DISPLAY="wayland-1")
+    env.pop("WAYLAND_SOCKET", None)
+    x = X11(path)
+    try:
+        w = x.window(b"selection client")
+        await_value(lambda: x11_nodes(ipc).get(w))
+        x.send(2, 0, struct.pack("<III", w, 1 << 11, 1 << 22))
+        with ExitStack() as clients:
+            boards = []
+            binary_payload = bytes(range(256)) * 129
+            for board, flags in [("CLIPBOARD", []), ("PRIMARY", ["--primary"])]:
+                incr = board == "CLIPBOARD"
+                mime = "application/x-bloodward-selection" if incr else "text/plain;charset=utf-8"
+                board_id, target = map(x.atom, (board, mime if incr else "UTF8_STRING"))
+                boards.append((board_id, target))
+                data = binary_payload if incr else b"primary selection"
+                x.send(22, 0, struct.pack("<3I", w, board_id, 0))
+                other_mime = "application/x-bloodward-other"
+                extra_targets = (x.atom(other_mime),) if incr else ()
+                send_selection(x, board_id, target, data, incr, targets_only=True, extra_targets=extra_targets)
+                await_value(lambda: mime in subprocess.run(["wl-paste", "--list-types", *flags], env=env, timeout=2,
+                                                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout.splitlines() or None)
+                with subprocess.Popen(["wl-paste", "--no-newline", "--type", mime, *flags],
+                                      env=env, stdout=subprocess.PIPE) as paste:
+                    send_selection(x, board_id, target, data, incr)
+                    assert paste.communicate(timeout=5)[0] == data
+                    assert paste.returncode == 0
+                if incr:
+                    with receive_together(ipc.parent / "wayland-1", [mime, other_mime]) as readers:
+                        for atom, payload, reader in zip((target, *extra_targets), (b"first", b"second"), readers):
+                            send_selection(x, board_id, atom, payload, False)
+                            assert select.select([reader], [], [], 5)[0] and reader.read() == payload
+                owner = clients.enter_context(subprocess.Popen(
+                    ["wl-copy", "--foreground", "--type", mime, *flags], env=env, stdin=subprocess.PIPE))
+                clients.callback(lambda proc=owner: proc.terminate() if proc.poll() is None else None)
+                owner.stdin.write(data)
+                owner.stdin.close()
+                await_value(lambda: (value if (value := struct.unpack_from("<I", x.ask(23, 0, struct.pack("<I", board_id)), 8)[0]) not in (0, w) else None))
+                targets = take_selection(x, w, board_id, x.atom("TARGETS"))
+                assert target in [atom for atom, in struct.iter_unpack("<I", targets)]
+                assert take_selection(x, w, board_id, target) == data
+            # Leave an outgoing INCR transfer open at the initial handshake. Locking must
+            # terminate it before the requestor deletes the property to ask for a chunk.
+            clipboard, mime_target = boards[0]
+            prop = x.atom("BW_LOCK_PENDING")
+            x.send(24, 0, struct.pack("<5I", w, clipboard, mime_target, prop, 0))
+            assert struct.unpack_from("<I", x.selection_event(31), 20)[0] == prop
+            assert x.get(w, "BW_LOCK_PENDING") == [len(binary_payload)]
+            rd, wr = os.pipe()
+            locker = clients.enter_context(subprocess.Popen(["swaylock", "-C", "/dev/null", "-c", "000000", "--ready-fd", str(wr)],
+                                                            env=env, pass_fds=(wr,)))
+            clients.callback(lambda: locker.terminate() if locker.poll() is None else None)
+            os.close(wr)
+            with os.fdopen(rd, "rb") as ready:
+                assert select.select([ready], [], [], 8)[0] and ready.read(1) == b"\n"
+            pending = x.ask(20, 1, struct.pack("<5I", w, prop, 0, 0, 1024))
+            assert pending[1] == 8 and struct.unpack_from("<I", pending, 16)[0] == 0
+            for (board_id, target), flags in zip(boards, ([], ["--primary"])):
+                assert take_selection(x, w, board_id, x.atom("TARGETS")) is None
+                assert take_selection(x, w, board_id, target) is None
+                x.send(22, 0, struct.pack("<3I", w, board_id, 0))
+                assert struct.unpack_from("<I", x.ask(23, 0, struct.pack("<I", board_id)), 8)[0] == w
+                blocked = subprocess.run(["wl-paste", "--list-types", *flags], env=env, timeout=2, capture_output=True)
+                assert blocked.returncode != 0 and not blocked.stdout
+            x.box(w)  # fence the X event stream
+            assert not any(event[0] & 0x7f == 30 for event in x.events)
+
+            def clipboard_owner():
+                return struct.unpack_from("<I", x.ask(23, 0, struct.pack("<I", clipboard)), 8)[0]
+
+            x.send(22, 0, struct.pack("<3I", 0, clipboard, 0))
+            assert clipboard_owner() == 0
+            ipc_request(ipc, 7)  # let the locked compositor consume the release
+            locker.send_signal(signal.SIGUSR1)
+            assert locker.wait(timeout=5) == 0
+            await_value(lambda: clipboard_owner() not in (0, w) or None, timeout=3)
+            assert take_selection(x, w, clipboard, mime_target) == binary_payload
+            primary, primary_target = boards[1]
+            send_selection(x, primary, primary_target, b"", False, targets_only=True)
+
+            # Deliver two XFixes owner changes in one pump. Losing the Wayland
+            # source on the first must not hide the second notification.
+            other = x.window(b"new clipboard owner")
+            xfixes = b"XFIXES"
+            ext = x.ask(98, 0, struct.pack("<HH", len(xfixes), 0) + xfixes)
+            assert ext[8]
+            major, notify = ext[9:11]
+            x.ask(major, 0, struct.pack("<II", 6, 0))
+            x.send(major, 2, struct.pack("<III", w, clipboard, 1))
+            await_value(lambda: x11_nodes(ipc).get(other))
+            compositor = parent_pid(children()[0])
+            stop_process(compositor)
+            try:
+                claims = []
+                for owner in (w, other):
+                    x.send(22, 0, struct.pack("<3I", owner, clipboard, 0))
+                    event = x.event(lambda e: e[0] == notify and struct.unpack_from("<I", e, 8)[0] == owner)
+                    claims.append(struct.unpack_from("<I", event, 16)[0])
+                    if owner == w:
+                        time.sleep(0.025)  # give the two events distinct X timestamps
+                assert claims[0] != claims[1]
+            finally:
+                os.kill(compositor, signal.SIGCONT)
+            send_selection(x, clipboard, mime_target, b"", False, targets_only=True,
+                           expected_claim=(other, claims[1]))
+    finally:
+        x.conn.close()
+
+
 def stalled(ipc, path, children):
     """An Xwayland that stops reading holds nobody up. It catches up, or is replaced after 10 seconds."""
     x = X11(path)
-    window = x.window(b"still", b"s\0Still\0")
+    child, = children()
+    server = parent_pid(child)
+
+    # Queue the first MapRequest, then let the WM handle it while Xwayland
+    # cannot reply. A lazy libxcb extension lookup would block IPC here.
+    stop_process(server)
+    try:
+        window = x.window(b"still", b"s\0Still\0")
+        x.box(window)  # Xwayland has enqueued the MapRequest
+        stop_process(child)
+    finally:
+        os.kill(server, signal.SIGCONT)
+    try:
+        for _ in range(10):
+            assert b'"human_readable"' in ipc_request(ipc, 7)
+            time.sleep(0.02)
+    finally:
+        os.kill(child, signal.SIGCONT)
     await_value(lambda: x11_nodes(ipc).get(window))
     run_command(ipc, "floating enable; resize set 300 200")
-    child, = children()
-    server = int(Path(f"/proc/{child}/stat").read_text().rsplit(")", 1)[1].split()[1])
 
     def ticks():
         return sum(map(int, Path(f"/proc/{server}/stat").read_text().rsplit(")", 1)[1].split()[11:13]))
@@ -251,7 +504,7 @@ def manage_windows(ipc, path, children):
 
     # A second client halves the first. This one cannot be asked to close.
     b = two.window(b"other", b"second\0Two\0")
-    node(b)
+    assert node(b)["pid"] == os.getpid(), "local X11 PID should fall back to XRes"
     laid_out(two, b)
     laid_out(one, a)
     assert one.box(a)[2] == two.box(b)[2] and one.box(a)[0] < two.box(b)[0]
@@ -316,6 +569,44 @@ def manage_windows(ipc, path, children):
     one.set(a, "WM_TRANSIENT_FOR", X11.WINDOW, [dialog])
     one.set(a, "WM_NAME", X11.STRING, b"circle")
     assert nodes()[a]["window_properties"]["transient_for"] is None
+
+    # A utility floats, uses its own decoration, and constrains requested sizes.
+    hints = [16 | 32 | 64 | 256, 0, 0, 0, 0, 120, 90, 340, 240, 10, 5, 0, 0, 0, 0, 120, 90, 0]
+    helper = one.window(b"utility", size=(850, 70),
+                        _NET_WM_WINDOW_TYPE=(X11.ATOM, [one.atom("_NET_WM_WINDOW_TYPE_UTILITY")]),
+                        _MOTIF_WM_HINTS=("_MOTIF_WM_HINTS", [2, 0, 0, 0, 0]),
+                        WM_NORMAL_HINTS=("WM_SIZE_HINTS", hints))
+    assert node(helper)["type"] == "floating_con"
+    until(lambda: node(helper)["border"] == "csd" and content(helper)[2:] == (340, 90) and one.box(helper) == content(helper))
+    assert node(helper)["window_rect"]["x"] == node(helper)["window_rect"]["y"] == 0
+    one.configure(helper, width=259, height=450)
+    until(lambda: content(helper)[2:] == (250, 240) and one.box(helper) == content(helper))
+    one.set(helper, "_MOTIF_WM_HINTS", "_MOTIF_WM_HINTS", [2, 0, 3, 0, 0])
+    until(lambda: node(helper)["border"] == "normal")
+    one.set(helper, "_MOTIF_WM_HINTS", "_MOTIF_WM_HINTS", [2, 0, 0, 0, 0])
+    until(lambda: node(helper)["border"] == "csd")
+    one.send(19, 0, struct.pack("<II", helper, one.atom("_MOTIF_WM_HINTS")))
+    until(lambda: node(helper)["border"] == "normal")
+    one.send(4, 0, struct.pack("<I", helper))
+    until(lambda: helper not in nodes())
+    for kind, layout in [("SPLASH", "floating_con"), ("TOOLTIP", "con")]:
+        popup = one.window(kind.encode(), _NET_WM_WINDOW_TYPE=(X11.ATOM, [one.atom(f"_NET_WM_WINDOW_TYPE_{kind}")]))
+        assert (node(popup)["type"], node(popup)["border"]) == (layout, "normal")
+        one.send(4, 0, struct.pack("<I", popup))
+        until(lambda: popup not in nodes())
+
+    def dpi():
+        p = one.ask(20, 0, struct.pack("<5I", one.root, one.atom("RESOURCE_MANAGER"), X11.STRING, 0, 64))
+        return p[32:32 + struct.unpack_from("<I", p, 16)[0]]
+    assert dpi() == b"Xft.dpi:\t96\n"
+    output = json.loads(ipc_request(ipc, 3))[0]["name"]
+    before, after = b"Xcursor.theme: Adwaita\n", b"XTerm*faceName: monospace\nXft.dpi.extra: keep\n"
+    one.set(one.root, "RESOURCE_MANAGER", X11.STRING, before + b"Xft.dpi: 110\n" + after)
+    one.focus()  # fence the client write before changing the output scale
+    command(f"output {output} scale 1.5")
+    until(lambda: dpi() == before + b"Xft.dpi:\t144\n" + after)
+    command(f"output {output} scale 1")
+    until(lambda: dpi() == before + b"Xft.dpi:\t96\n" + after)
 
     # A menu is where it says, above all others, and nowhere in the tree.
     menu = two.window(b"menu", size=(90, 60), at=(40, 50), menu=True)
@@ -388,7 +679,9 @@ def run(mode, blocked, fake=None, expected=None, clean_exit=False, reload=False,
     with tempfile.TemporaryDirectory(prefix="bw-xwl-") as temp:
         root = Path(temp)
         config = root / "config"
-        config.write_text(f"xwayland {mode}\nexec printenv DISPLAY > display\n")
+        config.write_text(f"xwayland {mode}\nexec printenv DISPLAY > display\nexec sh ./check-sigpipe\n")
+        (root / "check-sigpipe").write_text("awk '/^SigIgn:/ { print $2 }' /proc/$$/status > sigign\n"
+                                            "mv sigign sigpipe-ready\n")
         env = dict(os.environ, XDG_RUNTIME_DIR=temp, SWAYSOCK=f"{temp}/ipc",
                    WLR_BACKENDS="headless", WLR_HEADLESS_OUTPUTS="1", DISPLAY=":999")
         if fake:
@@ -423,6 +716,9 @@ def run(mode, blocked, fake=None, expected=None, clean_exit=False, reload=False,
 
             try:
                 await_value(lambda: True if (root / "ipc").is_socket() and (root / "display").exists() else None)
+                sigign = await_value(lambda: int((root / "sigpipe-ready").read_text(), 16)
+                                     if (root / "sigpipe-ready").exists() else None)
+                assert not sigign & (1 << (signal.SIGPIPE - 1)), "exec inherited ignored SIGPIPE"
                 if mode == "disable":
                     assert not (root / "display").read_text()
                     assert not children() and "DISPLAY=:" not in logs()
@@ -543,7 +839,7 @@ else:
     sys.exit("no free display for the test")
 try:
     cases = sys.argv[2:] or ["disable", "enable", "force", "crash", "exit-zero", "ignored-sigchld",
-                           "hung-signal", "hung-timeout", "stale", "clean", "reload", "windows", "stalled"]
+                           "hung-signal", "hung-timeout", "stale", "clean", "reload", "windows", "selections", "stalled"]
     for case in cases:
         if case == "stale":
             # Reuse the exact slot we acquired above; never overwrite a foreign lock or socket.
@@ -565,6 +861,8 @@ try:
             run("enable", blocked, clean_exit=True)
         elif case == "windows":
             run("enable", blocked, scenario=manage_windows)
+        elif case == "selections":
+            run("enable", blocked, scenario=selections)
         elif case == "stalled":
             run("enable", blocked, scenario=stalled)
         elif case == "reload":

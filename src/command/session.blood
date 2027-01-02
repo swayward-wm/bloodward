@@ -238,6 +238,7 @@ fn Session.follow(mut s: Session, u: bloodward.protocols.xdg_shell.Update, pid: 
         .Commit(serial) => { let _ = b.committed(mut s.tree, k, serial, now) },
         .Drew { width, height } => { let _ = b.drew(mut s.tree, k, width, height, now) },
         .Wants { width, height } => s.tree.floating_request_size(s.arranger, k, width, height),
+        .Pid(client_pid) => { let _ = (try s.tree.containers_map.update(k) { mut c => c.pid = client_pid }).ok() },
         .X11(facts) => {
             s.tree.containers_map.update(k) { mut c => c.x11 = .Some(facts.clone()) } catch { std.NotFound {} => fail bloodward.tree.TreeError.NotFound {} }
             s.apply_view_rules(k)
@@ -678,7 +679,7 @@ priv fn Session.exec(mut s: Session, name: str, args: [str]) -> CommandResult ne
         s.ipc_path.clone(), s.display.clone(), line
     ]
     try {
-        release(std.sys.spawn_io(cmd, .{ stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false, detached: true })?)
+        release(std.sys.spawn_io(cmd, .{ stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true, detached: true })?)
         done()
     } catch { e => failed("$e") }
 }

@@ -258,6 +258,7 @@ priv fn is_open(fd: i32) -> bool needs { std.os.Libc } { (try std.os.Libc.fcntl(
 test "shm maps a pool that cannot shrink and grows with it" {
     provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.os.Libc } {
         let s = bloodward.wayland.State.new(false)
+        defer { provide { std.os.Libc } { s.close() } }
         let fd = pool_of(mut s, "....abcdefgh", F_SEAL_SHRINK)?
         assert s.shm.pools.get_cloned(POOL.raw) is .Some(p) && p.source is .Sealed { .. }
         assert pixels(mut s, 3) == .Some("1x2/4 Format.Xrgb8888 abcdefgh")
@@ -277,6 +278,7 @@ test "shm maps a pool that cannot shrink and grows with it" {
 test "shm survives a client that truncates its pool" {
     provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.os.Libc } {
         let s = bloodward.wayland.State.new(false)
+        defer { provide { std.os.Libc } { s.close() } }
         let fd = pool_of(mut s, "....abcdefgh", 0)?
         assert pixels(mut s, 3) == .Some("1x2/4 Format.Xrgb8888 abcdefgh")
         let file = std.os.from_raw(fd)
@@ -293,6 +295,7 @@ test "shm survives a client that truncates its pool" {
 test "shm keeps a destroyed buffer until the surface lets go" {
     provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.os.Libc } {
         let s = bloodward.wayland.State.new(false)
+        defer { provide { std.os.Libc } { s.close() } }
         let fd = pool_of(mut s, "....abcdefgh", F_SEAL_SHRINK)?
         let me = bloodward.wl.WlSurface { raw: 5 }
         bloodward.wayland.compositor.on_compositor(mut s, 9, .{ raw: 6 }, .CreateSurface { id: me })

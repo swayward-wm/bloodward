@@ -238,6 +238,7 @@ priv fn width(s: bloodward.wayland.State, raw: u64) -> Option<i32> { if bloodwar
 test "subsurface stacking and position wait for the parent's commit" {
     provide { bloodward.wl.Shim, std.os.Libc } {
         let s = family()
+        defer { provide { std.os.Libc } { s.close() } }
         for raw in [4u64, 2, 3] { show(mut s, raw, 22) }
         show(mut s, 1, 21)
         assert order(s) == [1, 2, 4, 3]
@@ -262,6 +263,7 @@ test "subsurface stacking and position wait for the parent's commit" {
 test "subsurface commits apply at once only when no ancestor is synchronized" {
     provide { bloodward.wl.Shim, std.os.Libc } {
         let s = family()
+        defer { provide { std.os.Libc } { s.close() } }
         show(mut s, 2, 22)
         assert width(s, 2) is .None
         show(mut s, 1, 21)
@@ -286,6 +288,7 @@ priv fn poke(mut s: bloodward.wayland.State, raw: u64) needs { bloodward.wl.Shim
 test "subsurface commits reach the root only through each parent's own commit" {
     provide { bloodward.wl.Shim, std.os.Libc } {
         let s = family() // 4 is in 2, which is in 1
+        defer { provide { std.os.Libc } { s.close() } }
         bloodward.wayland.compositor.on_compositor(mut s, 9, .{ raw: 30 }, .CreateSurface { id: .{ raw: 5 } })
         on_subcompositor(mut s, 9, .{ raw: 31 }, .GetSubsurface { id: .{ raw: 15 }, surface: .{ raw: 5 }, parent: .{ raw: 4 } })
         show(mut s, 5, 22); show(mut s, 4, 22); show(mut s, 2, 22); show(mut s, 1, 21)

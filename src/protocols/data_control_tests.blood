@@ -60,7 +60,7 @@ test "data_control shows nothing and takes nothing under a lock, not even for th
         for phase in [bloodward.wayland.LockPhase.Arming, .Locked, .Abandoned] {
             r.s.lock_gate.phase = phase
             assert bloodward.wayland.seat.serves(r.s, client) // it is the lock client
-            for offer in old { receive(r.s, offer, "text/plain", bloodward.wayland.xkb.Xkb.memfd_create(c"receive", 1)?) }
+            for offer in old { receive(mut r.s, offer, "text/plain", bloodward.wayland.xkb.Xkb.memfd_create(c"receive", 1)?) }
             assert r.hear().is_empty()
             let late = r.fresh()
             let told = r.ask(ext, 1, [late, seat]).filter({ e => e.object != 1 })
@@ -90,7 +90,8 @@ test "data_control shows nothing and takes nothing under a lock, not even for th
         assert told.len() == 4 && told[0].op == 0 && told[2].op == 1 && told[2].args[0] == told[0].args[0] && told[3].op == 3 && told[3].args[0] == 0
         sync(mut r.s)
         assert r.hear().is_empty()
-        receive(r.s, r.s.data_control.offers.keys_view()[0], "text/plain", bloodward.wayland.xkb.Xkb.memfd_create(c"receive", 1)?)
+        let offer = r.s.data_control.offers.keys_view()[0]
+        receive(mut r.s, offer, "text/plain", bloodward.wayland.xkb.Xkb.memfd_create(c"receive", 1)?)
         assert bloodward.protocols.output_wire.names(r.hear()) == "${sources[0]}.0"
     }
 }

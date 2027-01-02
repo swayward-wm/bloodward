@@ -510,6 +510,7 @@ test "surface damage reaches the renderer in buffer pixels and stays bounded" {
 test "surface roles last and input regions count" {
     provide { bloodward.wl.Shim, std.os.Libc } {
         let s = bloodward.wayland.State.new(false)
+        defer { provide { std.os.Libc } { s.close() } }
         let (me, hole) = (bloodward.wl.WlSurface { raw: 1 }, bloodward.wl.WlRegion { raw: 2 })
         on_compositor(mut s, 9, .{ raw: 3 }, .CreateSurface { id: me })
         on_compositor(mut s, 9, .{ raw: 3 }, .CreateRegion { id: hole })

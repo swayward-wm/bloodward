@@ -25,6 +25,7 @@ pub enum Change {
     /// What only X11 windows do: change what they say of themselves, commit a buffer of this size, ask
     /// for a size, ask for attention, or ask for the focus.
     X11(bloodward.tree.X11Window)
+    Pid(i32)
     Drew { width: i32, height: i32 }
     Wants { width: i32, height: i32 }
     Urgent(bool)
