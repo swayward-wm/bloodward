@@ -1,12 +1,288 @@
 namespace bloodward.protocols.layer_shell
 
-pub struct State {}
+@derive(Copy, Eq) pub enum Layer { Background, Bottom, Top, Overlay }
+@derive(Copy, Eq) enum Keyboard { None, Exclusive, OnDemand }
+@derive(Copy, Eq) enum Phase { Initial, Configuring, Ready, Mapped, Closed }
+
+fn layer(n: u32) -> Option<Layer> {
+    match n { 0 => .Some(.Background), 1 => .Some(.Bottom), 2 => .Some(.Top), 3 => .Some(.Overlay), _ => .None }
+}
+fn keyboard(n: u32, version: i32) -> Option<Keyboard> {
+    match n { 0 => .Some(.None), 1 => .Some(.Exclusive), 2 if version >= 4 => .Some(.OnDemand), _ => .None }
+}
+const TOP: u32 = 1
+const BOTTOM: u32 = 2
+const LEFT: u32 = 4
+const RIGHT: u32 = 8
+const HORIZONTAL: u32 = LEFT | RIGHT
+const VERTICAL: u32 = TOP | BOTTOM
+
+@derive(Copy) struct Margins { top: i32 = 0, right: i32 = 0, bottom: i32 = 0, left: i32 = 0 }
+@derive(Copy) struct Layout {
+    kind: Layer
+    w: i32 = 0, h: i32 = 0, anchors: u32 = 0, zone: i32 = 0
+    margins: Margins = Margins {}
+    keyboard: Keyboard = .None
+}
+struct Surface {
+    id: bloodward.wl.ZwlrLayerSurfaceV1
+    wl: u64
+    output: Option<u64>
+    initial_layer: Layer
+    pending: Layout
+    current: Layout
+    phase: Phase = .Initial
+    serials: Vec<u32> = []
+    rect: bloodward.tree.Rect = bloodward.tree.Rect {}
+    last_size: Option<(i32, i32)> = .None
+}
+pub struct State { surfaces: Vec<Surface> = [], areas: Map<u64, bloodward.tree.Rect> = Map.new() }
 pub fn State.new() -> State { State {} }
 
-// Register this global only once the handlers are implemented.
-pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {}
+pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
+    let _ = bloodward.wl.Shim.global(bloodward.wl.ZWLR_LAYER_SHELL_V1, 4, 0)
+}
 pub fn bind(mut s: bloodward.wayland.State, e: bloodward.ffi.Event) needs { bloodward.wl.Shim } {}
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+pub fn live_role(s: State, wl: u64) -> bool { s.surfaces.any({ x => x.wl == wl }) }
+pub fn popup_parent(s: State, raw: u64) -> Option<bool> {
+    let x = s.surfaces.find({ x => x.id.raw == raw }) ?? return .None
+    .Some(x.phase == .Mapped)
+}
+
+fn create(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, id: bloodward.wl.ZwlrLayerSurfaceV1, wl: u64, output: Option<bloodward.wl.WlOutput>, kind: u32) needs { bloodward.wl.Shim } {
+    let .Some(k) = layer(kind) else {
+        bloodward.wayland.reject(mut s, e.client, e.target, bloodward.wl.ZWLR_LAYER_SHELL_V1_ERROR_INVALID_LAYER, c"unknown layer")
+        return
+    }
+    if live_role(s.layer_shell, wl) || !bloodward.wayland.compositor.take_role(mut s, wl, .LayerShell) {
+        bloodward.wayland.reject(mut s, e.client, e.target, bloodward.wl.ZWLR_LAYER_SHELL_V1_ERROR_ROLE, c"surface already has a role")
+        return
+    }
+    if bloodward.wayland.compositor.has_attached(s.surfaces, wl) {
+        bloodward.wayland.reject(mut s, e.client, e.target, bloodward.wl.ZWLR_LAYER_SHELL_V1_ERROR_ALREADY_CONSTRUCTED, c"surface already has a buffer")
+        return
+    }
+    let n: Option<u64> = if output is .Some(o) { s.outputs.bound.lookup(o.raw) } else if s.outputs.list.is_empty() { .None } else { .Some(s.outputs.list[0].number) }
+    let initial = Layout { kind: k }
+    s.layer_shell.surfaces.push(Surface { id, wl, output: n, initial_layer: k, pending: initial, current: initial })
+    if n is .Some(number) { arrange(mut s, number) }
+    else { id.send_closed(); close(mut s.layer_shell.surfaces[s.layer_shell.surfaces.len()-1]) }
+}
+
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
+    if iface == bloodward.wl.ZWLR_LAYER_SURFACE_V1 { remove(mut s, raw) }
+}
+pub fn surface_gone(mut s: bloodward.wayland.State, raw: u64) needs { bloodward.wl.Shim } {
+    let x = s.layer_shell.surfaces.find({ x => x.wl == raw }) ?? return
+    remove(mut s, x.id.raw)
+}
+fn remove(mut s: bloodward.wayland.State, role: u64) needs { bloodward.wl.Shim } {
+    let x = s.layer_shell.surfaces.find({ x => x.id.raw == role }) ?? return
+    let (wl, output) = (x.wl, x.output)
+    s.layer_shell.surfaces.retain { x => x.id.raw != role }
+    bloodward.protocols.xdg_shell.dismiss_layer_popups(mut s.shell, role)
+    bloodward.wayland.compositor.show_on(mut s, .{ raw: wl }, [])
+    if output is .Some(n) { arrange(mut s, n) }
+}
+
 pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs { bloodward.wl.Shim, std.os.Libc } fails { std.Malformed } {
-    bloodward.wayland.unimplemented_request(mut s, e, a)
+    if e.iface == bloodward.wl.ZWLR_LAYER_SHELL_V1 {
+        match bloodward.wl.ZwlrLayerShellV1.decode(e.op, a, b)? {
+            .Destroy => bloodward.wl.Shim.destroy(e.target),
+            .GetLayerSurface { id, surface, output, r#layer: n, .. } => create(mut s, e, id, surface.raw, output, n),
+        }
+        return
+    }
+    let req = bloodward.wl.ZwlrLayerSurfaceV1.decode(e.op, a, b)?
+    if req is .Destroy { remove(mut s, e.target); bloodward.wl.Shim.destroy(e.target); return }
+    let i = s.layer_shell.surfaces.find_index({ x => x.id.raw == e.target }) ?? return
+    if s.layer_shell.surfaces[i].phase == .Closed { return }
+    if req is .GetPopup { popup } {
+        bloodward.protocols.xdg_shell.parent_layer_popup(mut s, e.client, e.target, popup)
+        return
+    }
+    if update(mut s.layer_shell.surfaces[i], req, bloodward.wl.Shim.version(e.target)) is .Some(code) {
+        bloodward.wayland.reject(mut s, e.client, e.target, code, c"invalid layer surface request")
+    }
+}
+
+fn update(mut x: Surface, req: bloodward.wl.ZwlrLayerSurfaceV1Request, version: i32) -> Option<u32> {
+    match req {
+        .SetAnchor { anchor } if anchor <= 15 => { x.pending.anchors = anchor },
+        .SetAnchor { .. } => return .Some(bloodward.wl.ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_ANCHOR),
+        .SetSize { width, height } if width <= 0x7fffffffu32 && height <= 0x7fffffffu32 => {
+            x.pending.w = width.to_i32(); x.pending.h = height.to_i32()
+        },
+        .SetSize { .. } => return .Some(bloodward.wl.ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_SIZE),
+        .SetExclusiveZone { zone } => { x.pending.zone = zone },
+        .SetMargin { top, right, bottom, left } => { x.pending.margins = .{ top, right, bottom, left } },
+        .SetKeyboardInteractivity { keyboard_interactivity } => {
+            x.pending.keyboard = keyboard(keyboard_interactivity, version) ?? return .Some(bloodward.wl.ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_KEYBOARD_INTERACTIVITY)
+        },
+        .SetLayer { r#layer: n } => { x.pending.kind = layer(n) ?? return .Some(bloodward.wl.ZWLR_LAYER_SHELL_V1_ERROR_INVALID_LAYER) },
+        .AckConfigure { serial } => {
+            let i = x.serials.find_index({ n => n == serial }) ?? return .Some(bloodward.wl.ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_SURFACE_STATE)
+            x.serials.drop_front(i + 1)
+            if x.phase == .Configuring { x.phase = .Ready }
+        },
+        _ => {},
+    }
+    .None
+}
+
+fn commit(mut x: Surface, buffer: Option<(i32, i32)>) -> Option<u32> {
+    match x.phase {
+        .Closed => return .None,
+        .Initial | .Configuring if buffer.is_some() => return .Some(bloodward.wl.ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_SURFACE_STATE),
+        .Mapped if buffer.is_none() => {
+            x.pending = Layout { kind: x.initial_layer }; x.current = x.pending
+            x.phase = .Initial; x.serials.clear(); x.last_size = .None
+            return .None
+        },
+        _ => {},
+    }
+    let l = x.pending
+    if (l.w == 0 && l.anchors & HORIZONTAL != HORIZONTAL) || (l.h == 0 && l.anchors & VERTICAL != VERTICAL) {
+        return .Some(bloodward.wl.ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_SIZE)
+    }
+    x.current = l
+    if x.phase == .Initial { x.phase = .Configuring }
+    if x.phase == .Ready && buffer.is_some() { x.phase = .Mapped }
+    .None
+}
+pub fn on_commit(mut s: bloodward.wayland.State, client: u64, raw: u64, buffer: Option<(i32, i32)>) needs { bloodward.wl.Shim } {
+    let i = s.layer_shell.surfaces.find_index({ x => x.wl == raw }) ?? return
+    let (role, n, phase) = (s.layer_shell.surfaces[i].id.raw, s.layer_shell.surfaces[i].output, s.layer_shell.surfaces[i].phase)
+    if commit(mut s.layer_shell.surfaces[i], buffer) is .Some(code) {
+        bloodward.wayland.reject(mut s, client, role, code, c"invalid layer surface commit")
+        return
+    }
+    if s.layer_shell.surfaces[i].phase == .Initial && phase == .Mapped {
+        bloodward.protocols.xdg_shell.dismiss_layer_popups(mut s.shell, role)
+        bloodward.wayland.compositor.show_on(mut s, .{ raw }, [])
+    }
+    if n is .Some(number) { arrange(mut s, number) }
+}
+
+// ref: wlroots/types/scene/layer_shell_v1.c:wlr_scene_layer_surface_v1_configure
+fn axis(start: i32, span: i32, desired: i32, anchors: u32, low: u32, high: u32, before: i32, after: i32) -> (i32, i32) {
+    let (base, extent) = (start.to_i64(), span.to_i64())
+    let (a, b) = (before.to_i64(), after.to_i64())
+    let size = if desired == 0 { extent - a - b } else { desired.to_i64() }
+    let pos = match anchors & (low | high) {
+        edge if edge == low => base + a,
+        edge if edge == high => base + extent - size - b,
+        edge if edge == (low | high) => if desired == 0 { base + a } else { base + (extent - size) / 2 },
+        _ => base + (extent - size) / 2,
+    }
+    (std.num.clamp(pos, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32(), std.num.clamp(size, 0, std.i32.MAX.to_i64()).to_i32())
+}
+fn place(l: Layout, b: bloodward.tree.Rect) -> bloodward.tree.Rect {
+    let (x, width) = axis(b.x, b.width, l.w, l.anchors, LEFT, RIGHT, l.margins.left, l.margins.right)
+    let (y, height) = axis(b.y, b.height, l.h, l.anchors, TOP, BOTTOM, l.margins.top, l.margins.bottom)
+    .{ x, y, width, height }
+}
+fn reserve(mut b: bloodward.tree.Rect, l: Layout) {
+    if l.zone <= 0 { return }
+    match l.anchors {
+        a if a == TOP || a == (TOP | HORIZONTAL) => {
+            let n = std.num.clamp(l.zone.saturating_add(l.margins.top), 0, b.height)
+            b.y = b.y.saturating_add(n); b.height -= n
+        },
+        a if a == BOTTOM || a == (BOTTOM | HORIZONTAL) => { b.height -= std.num.clamp(l.zone.saturating_add(l.margins.bottom), 0, b.height) },
+        a if a == LEFT || a == (LEFT | VERTICAL) => {
+            let n = std.num.clamp(l.zone.saturating_add(l.margins.left), 0, b.width)
+            b.x = b.x.saturating_add(n); b.width -= n
+        },
+        a if a == RIGHT || a == (RIGHT | VERTICAL) => { b.width -= std.num.clamp(l.zone.saturating_add(l.margins.right), 0, b.width) },
+        _ => {},
+    }
+}
+fn close(mut x: Surface) {
+    x.phase = .Closed
+    x.serials.clear()
+
+}
+fn arrange(mut s: bloodward.wayland.State, output: u64) needs { bloodward.wl.Shim } {
+    let full = bloodward.protocols.xdg_output.current(s, output)
+    sync_output(mut s, output, full)
+}
+
+/// Reconfigure on geometry/mode changes; None closes the layer roles on a removed output.
+pub fn sync_output(mut s: bloodward.wayland.State, output: u64, full: Option<bloodward.tree.Rect>) needs { bloodward.wl.Shim } {
+    let rect = full ?? bloodward.tree.Rect {}
+    let usable = rect
+    let shown: Vec<u64> = []
+    let closed: Vec<(u64, u64)> = []
+    for exclusive in [true, false] {
+        for kind in [Layer.Overlay, .Top, .Bottom, .Background] {
+            for i in 0..s.layer_shell.surfaces.len() {
+                let x = s.layer_shell.surfaces[i]
+                let (n, phase, current, id, last, wl) = (x.output, x.phase, x.current, x.id, x.last_size, x.wl)
+                if n != .Some(output) || phase == .Closed || current.kind != kind || (current.zone > 0) != exclusive { continue }
+                if full.is_none() { id.send_closed(); close(mut s.layer_shell.surfaces[i]); closed.push((wl, id.raw)); continue }
+                if phase == .Initial { continue }
+                let r = place(current, if current.zone < 0 { rect } else { usable })
+                let size = (r.width, r.height)
+                s.layer_shell.surfaces[i].rect = r
+                if last != .Some(size) {
+                    let serial = bloodward.wl.Shim.serial()
+                    id.send_configure(serial, r.width.to_u32(), r.height.to_u32())
+                    s.layer_shell.surfaces[i].serials.push(serial)
+                    s.layer_shell.surfaces[i].last_size = .Some(size)
+                }
+                if phase == .Mapped { reserve(mut usable, current); shown.push(wl) }
+            }
+        }
+    }
+    for raw in shown { bloodward.wayland.compositor.show_on(mut s, .{ raw }, [output].to_vec()) }
+    for (wl, role) in closed {
+        bloodward.protocols.xdg_shell.dismiss_layer_popups(mut s.shell, role)
+        bloodward.wayland.compositor.show_on(mut s, .{ raw: wl }, [])
+    }
+    if full.is_some() { s.layer_shell.areas.insert(output, usable) }
+    else { let _ = s.layer_shell.areas.remove(output) }
+}
+
+/// The usable rectangle in output-layout coordinates, for the tree's arrange pass.
+pub fn usable_area(s: State, output: u64) -> Option<bloodward.tree.Rect> { s.areas.get_cloned(output) }
+
+/// The seat may focus OnDemand roles through normal pointer focus; Exclusive roles
+/// in the top/overlay layers take precedence until they unmap or change mode.
+pub fn exclusive_focus(s: State, output: u64) -> Option<bloodward.wl.WlSurface> {
+    for kind in [Layer.Overlay, .Top] {
+        for i in 0..s.surfaces.len() {
+            let x = s.surfaces[s.surfaces.len() - i - 1]
+            if x.output == .Some(output) && x.phase == .Mapped && x.current.kind == kind && x.current.keyboard == .Exclusive {
+                return .Some(.{ raw: x.wl })
+            }
+        }
+    }
+    .None
+}
+pub fn can_focus(s: State, wl: u64) -> bool {
+    s.surfaces.any({ x => x.wl == wl && x.phase == .Mapped && x.current.keyboard != .None })
+}
+
+@derive(Copy) pub struct Item { pub wl: u64, pub role: u64, pub rect: bloodward.tree.Rect }
+pub fn mapped(s: State, output: u64, kind: Layer) -> Vec<Item> {
+    let items: Vec<Item> = []
+    for x in s.surfaces {
+        if x.output == .Some(output) && x.phase == .Mapped && x.current.kind == kind { items.push(.{ wl: x.wl, role: x.id.raw, rect: x.rect }) }
+    }
+    items
+}
+
+test "layer exclusive zone subtracts edge and margin, but not ambiguous anchors" {
+    let b: bloodward.tree.Rect = .{ x: 100, y: 20, width: 300, height: 200 }
+    let l = Layout { kind: .Top, w: 0, h: 30, zone: 30, anchors: TOP | HORIZONTAL, margins: .{ top: 5, left: 10, right: 10 } }
+    assert place(l, b) == bloodward.tree.Rect { x: 110, y: 25, width: 280, height: 30 }
+    reserve(mut b, l)
+    assert b.y == 55 && b.height == 165
+    l.anchors = TOP | LEFT
+    reserve(mut b, l)
+    assert b.y == 55 && b.height == 165
+    l.anchors = BOTTOM; l.zone = 900
+    reserve(mut b, l)
+    assert b.height == 0
 }

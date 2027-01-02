@@ -1,12 +1,61 @@
 namespace bloodward.protocols.fractional_scale
 
-pub struct State {}
+@derive(Copy) struct Subscription { id: bloodward.wl.WpFractionalScaleV1, last: u32 = 0 }
+pub struct State { surfaces: Map<u64, Subscription> = Map.new(), exact: Map<u64, u32> = Map.new() }
 pub fn State.new() -> State { State {} }
 
-// Register this global only once the handlers are implemented.
-pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {}
+pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
+    let _ = bloodward.wl.Shim.global(bloodward.wl.WP_FRACTIONAL_SCALE_MANAGER_V1, 1, 0)
+}
 pub fn bind(mut s: bloodward.wayland.State, e: bloodward.ffi.Event) needs { bloodward.wl.Shim } {}
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
+    if iface == bloodward.wl.WP_FRACTIONAL_SCALE_V1 { s.fractional_scale.surfaces.retain { _, a => a.id.raw != raw } }
+}
+pub fn surface_gone(mut s: State, raw: u64) { let _ = s.surfaces.remove(raw); let _ = s.exact.remove(raw) }
+
+fn units(scale: f64) -> u32 { (scale * 120.0).round().to_u32() }
+/// Provide the exact scale of the primary output once output assignment is known.
+pub fn sync(mut s: State, surface: u64, scale: f64) needs { bloodward.wl.Shim } {
+    let n = units(scale)
+    s.exact.insert(surface, n)
+    send(mut s, surface, n)
+}
+
+pub fn hint(mut s: State, surface: u64, integer: i32) needs { bloodward.wl.Shim } {
+    let n = s.exact.get_cloned(surface) ?? units(integer.to_f64())
+    send(mut s, surface, n)
+}
+
+fn send(mut s: State, surface: u64, n: u32) needs { bloodward.wl.Shim } {
+    let _ = s.surfaces.modify(surface) { it =>
+        if it.last != n { it.id.send_preferred_scale(n); it.last = n }
+    }
+}
+
 pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs { bloodward.wl.Shim, std.os.Libc } fails { std.Malformed } {
-    bloodward.wayland.unimplemented_request(mut s, e, a)
+    if e.iface == bloodward.wl.WP_FRACTIONAL_SCALE_V1 {
+        let _ = bloodward.wl.WpFractionalScaleV1.decode(e.op, a, b)?
+        gone(mut s, e.iface, e.target)
+        bloodward.wl.Shim.destroy(e.target)
+        return
+    }
+    match bloodward.wl.WpFractionalScaleManagerV1.decode(e.op, a, b)? {
+        .Destroy => bloodward.wl.Shim.destroy(e.target),
+        .GetFractionalScale { id, surface } => {
+            if s.fractional_scale.surfaces.contains(surface.raw) {
+                bloodward.wayland.reject(mut s, e.client, e.target, bloodward.wl.WP_FRACTIONAL_SCALE_MANAGER_V1_ERROR_FRACTIONAL_SCALE_EXISTS, c"surface already has a fractional scale object")
+                return
+            }
+            let .Some(obj) = s.surfaces.objects.get_view(surface.raw) else { return }
+            let fallback = if s.outputs.list.is_empty() { 1 } else { s.outputs.list[0].scale }
+            let scale = if obj.preferred is .Some(p) { p.scale } else { fallback }
+            s.fractional_scale.surfaces.insert(surface.raw, Subscription { id })
+            hint(mut s.fractional_scale, surface.raw, scale)
+        },
+    }
+}
+
+test "fractional scale rounds to nearest 120th" {
+    assert units(1.0) == 120 && units(1.25) == 150 && units(1.5) == 180
+    assert units(1.003) == 120 && units(1.006) == 121
 }

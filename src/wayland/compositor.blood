@@ -5,7 +5,7 @@ namespace bloodward.wayland.compositor
 @derive(Copy) priv struct RegionOp { combine: Combine, area: bloodward.tree.Rect }
 
 /// A surface takes one role for life. xdg-shell keeps its own record, which `take_role` reads.
-@derive(Copy, Eq, Show) pub enum Role { Subsurface, Cursor, DragIcon }
+@derive(Copy, Eq, Show) pub enum Role { Subsurface, Cursor, DragIcon, LayerShell }
 
 /// The scale and transform that suit the outputs showing a surface.
 @derive(Copy, Eq) pub struct Preferred { pub scale: i32, pub transform: i32 }
@@ -25,6 +25,7 @@ priv struct Delta {
     frames: Vec<bloodward.wl.WlCallback> = []
     /// The stacking order of the subsurfaces.
     children: Option<Vec<bloodward.wayland.subcompositor.Place>> = .None
+    viewport: bloodward.protocols.viewporter.View = bloodward.protocols.viewporter.View {}
 }
 /// A commit that may not apply yet: it waits for surface `by`, an ancestor, to commit.
 priv struct Waiting { by: u64, delta: Delta }
@@ -48,6 +49,7 @@ priv struct Surface {
     ready: Vec<bloodward.wl.WlCallback> = []
     outputs: Vec<u64> = []
     preferred: Option<Preferred> = .None
+    viewport: bloodward.protocols.viewporter.View = bloodward.protocols.viewporter.View {}
 }
 
 /// `uses` counts the commits that hold each buffer. It is released when the last one lets go.
@@ -80,7 +82,7 @@ pub fn on_surface(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.
     let version = bloodward.wl.Shim.version(me.raw)
     if fault(version, req) is .Some((code, why)) { bloodward.wayland.reject(mut s, client, me.raw, code, why); return }
     if req is .Destroy {
-        if s.subsurfaces.links.contains(me.raw) || s.shell.surfaces.any({ x => x.wl == me.raw && x.role != 0 }) {
+        if s.subsurfaces.links.contains(me.raw) || bloodward.protocols.layer_shell.live_role(s.layer_shell, me.raw) || s.shell.surfaces.any({ x => x.wl == me.raw && x.role != 0 }) {
             bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_SURFACE_ERROR_DEFUNCT_ROLE_OBJECT, c"surface destroyed before its role object")
         } else { bloodward.wl.Shim.destroy(me.raw) }
         return
@@ -90,7 +92,7 @@ pub fn on_surface(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.
     let most = std.i32.MAX.to_i64()
     match req {
         .Attach { buffer, x, y } => {
-            let b: Option<bloodward.wayland.shm.Buffer> = if buffer is .Some(h) { bloodward.wayland.shm.buffer(s.shm, h.raw) } else { .None }
+            let b: Option<bloodward.wayland.shm.Buffer> = if buffer is .Some(h) { known_buffer(s, h.raw) } else { .None }
             surface.pending.buffer = .Some(b)
             if version < OFFSET_SINCE { surface.pending.offset = (x, y) }
         },
@@ -109,16 +111,24 @@ pub fn on_surface(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.
 
 priv fn commit(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlSurface) needs { bloodward.wl.Shim, std.os.Libc } {
     let .Some(surface) = s.surfaces.objects.remove(me.raw) else { return }
-    // A cursor or a surface without a role may get this wrong, as in wlroots.
-    let strict = surface.role == .Some(.Subsurface) || s.shell.roles.contains(me.raw)
-    if strict && !surface.is_whole() {
+    let (viewport_id, viewport) = bloodward.protocols.viewporter.pending(s.viewporter, me.raw)
+    let (buffer, scale, transform) = surface.projected()
+    let pixels = buffer.map({ move b => if transform % 2 == 0 { (b.width, b.height) } else { (b.height, b.width) } })
+    if !bloodward.protocols.viewporter.validate(mut s, client, viewport_id, viewport, pixels, scale) {
+        s.surfaces.objects.insert(me.raw, move surface)
+        return
+    }
+    // A viewport or a cursor need not divide exactly by buffer scale.
+    let strict = surface.role is .Some(.Subsurface) | .Some(.LayerShell) || s.shell.roles.contains(me.raw)
+    if strict && viewport.source.is_none() && viewport.destination.is_none() && !whole(pixels, scale) {
         s.surfaces.objects.insert(me.raw, move surface)
         bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_SURFACE_ERROR_INVALID_SIZE, c"buffer size is not a multiple of its scale")
         return
     }
     let delta = std.mem.replace(mut surface.pending, Delta {})
+    delta.viewport = viewport
     if delta.buffer is .Some(.Some(b)) {
-        if bloodward.wayland.shm.buffer(s.shm, b.raw) is .None { delta.buffer = .Some(.None) } // destroyed since `attach`
+        if known_buffer(s, b.raw) is .None { delta.buffer = .Some(.None) } // destroyed since `attach`
         else { s.surfaces.uses.insert(b.raw, (s.surfaces.uses.get_cloned(b.raw) ?? 0) + 1) }
     }
     delta.children = bloodward.wayland.subcompositor.order_of(s.subsurfaces, me.raw)
@@ -132,23 +142,39 @@ priv fn commit(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlS
     }
     bloodward.wayland.subcompositor.commit(mut s, me.raw)
     let size = buffer_size(s, me.raw)
+    bloodward.protocols.layer_shell.on_commit(mut s, client, me.raw, size)
     bloodward.protocols.xdg_shell.on_commit(mut s, client, me.raw, size)
 }
 
 /// Whether the buffer and the scale in force after this commit divide evenly.
 /// ref: wlroots/types/wlr_compositor.c:surface_finalize_pending
-priv fn Surface.is_whole(surface: Surface) -> bool {
-    let (buffer, scale) = (surface.buffer, surface.scale)
-    for w in surface.waiting { buffer = w.delta.buffer ?? buffer; scale = w.delta.scale ?? scale }
-    buffer = surface.pending.buffer ?? buffer
-    scale = surface.pending.scale ?? scale
-    let .Some(b) = buffer else { return true }
-    b.width % scale == 0 && b.height % scale == 0
+priv fn Surface.projected(surface: Surface) -> (Option<bloodward.wayland.shm.Buffer>, i32, i32) {
+    let (buffer, scale, transform) = (surface.buffer, surface.scale, surface.transform)
+    for w in surface.waiting {
+        buffer = w.delta.buffer ?? buffer; scale = w.delta.scale ?? scale; transform = w.delta.transform ?? transform
+    }
+    (surface.pending.buffer ?? buffer, surface.pending.scale ?? scale, surface.pending.transform ?? transform)
+}
+priv fn whole(size: Option<(i32, i32)>, scale: i32) -> bool {
+    let .Some((w, h)) = size else { return true }
+    w % scale == 0 && h % scale == 0
+}
+
+pub fn has_attached(s: State, raw: u64) -> bool {
+    let .Some(o) = s.objects.get_view(raw) else { return false }
+    o.buffer.is_some() || (o.pending.buffer ?? .None).is_some()
+}
+
+priv fn known_buffer(s: bloodward.wayland.State, raw: u64) -> Option<bloodward.wayland.shm.Buffer> {
+    if bloodward.protocols.single_pixel.live(s.single_pixel, raw) { return .Some(.{ raw, width: 1, height: 1, format: .Argb8888 }) }
+    if bloodward.protocols.dmabuf.size(s.dmabuf, raw) is .Some((width, height)) { return .Some(.{ raw, width, height, format: .Argb8888 }) }
+    bloodward.wayland.shm.buffer(s.shm, raw)
 }
 
 /// Adds a later commit to this one. Returns the buffer it replaced.
 priv fn Delta.add(mut held: Delta, move next: Delta) -> Option<bloodward.wayland.shm.Buffer> {
-    let Delta { buffer, offset: (dx, dy), transform, scale, surface_damage, buffer_damage, opaque, input, frames, children } = move next
+    let Delta { buffer, offset: (dx, dy), transform, scale, surface_damage, buffer_damage, opaque, input, frames, children, viewport } = move next
+    held.viewport = viewport
     let old: Option<bloodward.wayland.shm.Buffer> = .None
     if buffer is .Some(_) { old = held.buffer ?? .None; held.buffer = buffer }
     held.offset = (held.offset.0.saturating_add(dx), held.offset.1.saturating_add(dy))
@@ -173,7 +199,8 @@ priv fn Surface.wait(mut surface: Surface, by: u64, move delta: Delta) -> Option
 
 /// Makes a commit current. Returns the buffer it replaced.
 priv fn Surface.apply(mut surface: Surface, move delta: Delta) -> Option<bloodward.wayland.shm.Buffer> {
-    let Delta { buffer, offset: (dx, dy), transform, scale, surface_damage, buffer_damage, opaque, input, frames, .. } = move delta
+    let Delta { buffer, offset: (dx, dy), transform, scale, surface_damage, buffer_damage, opaque, input, frames, viewport, .. } = move delta
+    surface.viewport = viewport
     let old: Option<bloodward.wayland.shm.Buffer> = .None
     if buffer is .Some(next) { old = surface.buffer; surface.buffer = next }
     surface.offset = (surface.offset.0.saturating_add(dx), surface.offset.1.saturating_add(dy))
@@ -183,8 +210,8 @@ priv fn Surface.apply(mut surface: Surface, move delta: Delta) -> Option<bloodwa
         let (w, h, n) = (b.width.to_i64(), b.height.to_i64(), surface.scale.to_i64())
         for r in buffer_damage { add_damage(mut surface.damage, clip(r.x.to_i64(), r.y.to_i64(), r.width.to_i64(), r.height.to_i64(), w, h)) }
         for r in surface_damage {
-            // Turned buffers are rare, so all of one is repainted.
-            add_damage(mut surface.damage, if surface.transform != 0 { clip(0, 0, w, h, w, h) } else { clip(r.x.to_i64() * n, r.y.to_i64() * n, r.width.to_i64() * n, r.height.to_i64() * n, w, h) })
+            // Turned or viewport-cropped buffers are repainted in full so fractional-scale damage never misses pixels.
+            add_damage(mut surface.damage, if surface.transform != 0 || surface.viewport.source.is_some() || surface.viewport.destination.is_some() { clip(0, 0, w, h, w, h) } else { clip(r.x.to_i64() * n, r.y.to_i64() * n, r.width.to_i64() * n, r.height.to_i64() * n, w, h) })
         }
     }
     if move opaque is .Some(r) { surface.opaque = move r }
@@ -285,6 +312,8 @@ priv fn release_use(mut s: bloodward.wayland.State, buffer: Option<bloodward.way
     if count > 1 { s.surfaces.uses.insert(b.raw, count - 1); return }
     bloodward.wl.WlBuffer { raw: b.raw }.send_release()
     s.shm.reap_buffer(b.raw)
+    bloodward.protocols.dmabuf.reap(mut s.dmabuf, b.raw)
+    bloodward.protocols.single_pixel.reap(mut s.single_pixel, b.raw)
 }
 
 priv fn copy_region(s: State, reg: Option<bloodward.wl.WlRegion>) -> Option<Vec<RegionOp>> {
@@ -346,6 +375,7 @@ pub fn show_on(mut s: bloodward.wayland.State, me: bloodward.wl.WlSurface, outpu
         obj.preferred = best
         me.send_preferred_buffer_scale(now.scale)
         me.send_preferred_buffer_transform(now.transform.to_u32())
+        bloodward.protocols.fractional_scale.hint(mut s.fractional_scale, me.raw, now.scale)
     }
     s.surfaces.objects.insert(me.raw, move obj)
 }
@@ -369,6 +399,10 @@ pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodw
         }
         release_use(mut s, obj.buffer)
     }
+    bloodward.protocols.layer_shell.surface_gone(mut s, raw)
+    bloodward.protocols.viewporter.surface_gone(mut s.viewporter, raw)
+    bloodward.protocols.fractional_scale.surface_gone(mut s.fractional_scale, raw)
+    bloodward.protocols.kde_decoration.surface_gone(mut s.kde_decoration, raw)
     bloodward.wayland.subcompositor.surface_gone(mut s, raw)
     bloodward.wayland.seat.surface_gone(mut s, .{ raw })
 }
@@ -410,7 +444,12 @@ pub fn pixel_epochs(s: State, raw: u64) -> (u64, u64) {
 pub fn buffer_size(s: bloodward.wayland.State, surface: u64) -> Option<(i32, i32)> {
     let .Some((b, as)) = shown(s.surfaces, surface) else { return .None }
     let (w, h) = (b.width / as.scale, b.height / as.scale)
-    .Some(if as.transform % 2 == 1 { (h, w) } else { (w, h) }) // the odd transforms turn by 90 or 270 degrees
+    let (w, h) = if as.transform % 2 == 1 { (h, w) } else { (w, h) }
+    .Some(viewport(s.surfaces, surface).size(w, h))
+}
+
+pub fn viewport(s: State, raw: u64) -> bloodward.protocols.viewporter.View {
+    if s.objects.get_view(raw) is .Some(o) { o.viewport } else { .{} }
 }
 
 /// Commits what is pending, as a surface that waits for no one does.
@@ -443,7 +482,8 @@ test "surface damage reaches the renderer in buffer pixels and stays bounded" {
     for i in 0..40i64 { add_damage(mut obj.damage, clip(i % 16, 5, 1, 1, 16, 16)) }
     assert obj.damage.len() <= MAX_DAMAGE
     obj.pending.scale = .Some(3)
-    assert !obj.is_whole()
+    let (buffer, scale, _) = obj.projected()
+    assert !whole(buffer.map({ move b => (b.width, b.height) }), scale)
 }
 test "surface roles last and input regions count" {
     provide { bloodward.wl.Shim, std.os.Libc } {

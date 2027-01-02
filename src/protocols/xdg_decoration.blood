@@ -1,12 +1,100 @@
 namespace bloodward.protocols.xdg_decoration
 
-pub struct State {}
+@derive(Copy, Eq) pub enum Mode { ClientSide, ServerSide }
+fn Mode.wire(m: Mode) -> u32 { match m { .ClientSide => 1, .ServerSide => 2 } }
+struct Decoration {
+    id: bloodward.wl.ZxdgToplevelDecorationV1
+    requested: Option<Mode> = .None
+    sent: Option<Mode> = .None
+    current: Option<Mode> = .None
+    configures: Vec<(u32, Mode)> = []
+}
+pub struct State { toplevels: Map<u64, Decoration> = Map.new() }
 pub fn State.new() -> State { State {} }
 
-// Register this global only once the handlers are implemented.
-pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {}
+pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
+    let _ = bloodward.wl.Shim.global(bloodward.wl.ZXDG_DECORATION_MANAGER_V1, 1, 0)
+}
 pub fn bind(mut s: bloodward.wayland.State, e: bloodward.ffi.Event) needs { bloodward.wl.Shim } {}
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+
+// ref: sway/sway/xdg_decoration.c:set_xdg_decoration_mode
+// default_border sets the in-compositor frame, not the wire preference.
+fn negotiate(requested: Option<Mode>, presentation: Presentation) -> Mode {
+    match presentation { .Tiled => .ServerSide, .Floating => requested ?? .ServerSide }
+}
+@derive(Copy) pub enum Presentation { Tiled, Floating }
+
+pub fn configure(mut s: State, top: u64, p: Presentation, serial: u32) needs { bloodward.wl.Shim } {
+    let _ = s.toplevels.modify(top) { d =>
+        let mode = negotiate(d.requested, p)
+        if d.sent != .Some(mode) { d.id.send_configure(mode.wire()); d.sent = .Some(mode) }
+        d.configures.push((serial, mode))
+    }
+}
+/// Mode in force only after the corresponding xdg-surface ack was committed.
+pub fn mode(s: State, top: u64) -> Option<Mode> {
+    let .Some(d) = s.toplevels.get_view(top) else { return .None }
+    d.current
+}
+pub fn object(s: State, top: u64) -> Option<u64> {
+    let .Some(d) = s.toplevels.get_view(top) else { return .None }
+    .Some(d.id.raw)
+}
+pub fn apply(mut s: State, top: u64, serial: u32) {
+    let _ = s.toplevels.modify(top) { d =>
+        if d.configures.find_index({ pair => pair.0 == serial }) is .Some(i) {
+            d.current = .Some(d.configures[i].1)
+            d.configures.drop_front(i + 1)
+        }
+    }
+}
+pub fn unmap(mut s: State, top: u64) {
+    let _ = s.toplevels.modify(top) { d => d.current = .None; d.sent = .None; d.configures.clear() }
+}
+pub fn toplevel_gone(mut s: State, top: u64) { let _ = s.toplevels.remove(top) }
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
+    if iface != bloodward.wl.ZXDG_TOPLEVEL_DECORATION_V1 { return }
+    s.xdg_decoration.toplevels.retain { _, d => d.id.raw != raw }
+}
+
 pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs { bloodward.wl.Shim, std.os.Libc } fails { std.Malformed } {
-    bloodward.wayland.unimplemented_request(mut s, e, a)
+    if e.iface == bloodward.wl.ZXDG_DECORATION_MANAGER_V1 {
+        match bloodward.wl.ZxdgDecorationManagerV1.decode(e.op, a, b)? {
+            .Destroy => bloodward.wl.Shim.destroy(e.target),
+            .GetToplevelDecoration { id, toplevel } => create(mut s, e, id, toplevel),
+        }
+        return
+    }
+    let req = bloodward.wl.ZxdgToplevelDecorationV1.decode(e.op, a, b)?
+    if req is .Destroy { gone(mut s, e.iface, e.target); bloodward.wl.Shim.destroy(e.target); return }
+    let top = s.xdg_decoration.toplevels.keys_view().find({ top => object(s.xdg_decoration, top) == .Some(e.target) }) ?? return
+    let desired: Option<Mode> = match req {
+        .SetMode { mode: 1 } => .Some(.ClientSide),
+        .SetMode { mode: 2 } => .Some(.ServerSide),
+        .UnsetMode => .None,
+        _ => { bloodward.wayland.reject(mut s, e.client, e.target, bloodward.wl.ZXDG_TOPLEVEL_DECORATION_V1_ERROR_INVALID_MODE, c"invalid decoration mode"); return },
+    }
+    let _ = s.xdg_decoration.toplevels.modify(top) { d => d.requested = desired }
+    bloodward.protocols.xdg_shell.schedule_decoration(mut s.shell, top)
+}
+
+fn create(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, id: bloodward.wl.ZxdgToplevelDecorationV1, top: bloodward.wl.XdgToplevel) needs { bloodward.wl.Shim } {
+    if s.xdg_decoration.toplevels.contains(top.raw) {
+        bloodward.wayland.reject(mut s, e.client, id.raw, bloodward.wl.ZXDG_TOPLEVEL_DECORATION_V1_ERROR_ALREADY_CONSTRUCTED, c"toplevel already has a decoration")
+        return
+    }
+    let x = s.shell.surfaces.find({ x => x.role == top.raw }) ?? return
+    if bloodward.wayland.compositor.has_attached(s.surfaces, x.wl) {
+        bloodward.wayland.reject(mut s, e.client, id.raw, bloodward.wl.ZXDG_TOPLEVEL_DECORATION_V1_ERROR_UNCONFIGURED_BUFFER, c"decoration requested after attaching a buffer")
+        return
+    }
+    s.xdg_decoration.toplevels.insert(top.raw, Decoration { id })
+    bloodward.protocols.xdg_shell.schedule_decoration(mut s.shell, top.raw)
+}
+
+test "xdg-decoration honors client preference only for floating windows" {
+    assert negotiate(.None, .Floating) == .ServerSide
+    assert negotiate(.Some(.ClientSide), .Floating) == .ClientSide
+    assert negotiate(.Some(.ClientSide), .Tiled) == .ServerSide
+    assert Mode.ClientSide.wire() == 1 && Mode.ServerSide.wire() == 2
 }

@@ -1,12 +1,42 @@
 namespace bloodward.protocols.single_pixel
 
-pub struct State {}
+/// Channels are premultiplied, with UINT32_MAX representing 1.0.
+@derive(Copy, Eq) pub struct Color { pub r: u32, pub g: u32, pub b: u32, pub a: u32 }
+
+pub fn Color.components(c: Color) -> (f32, f32, f32, f32) {
+    let max = std.u32.MAX.to_f64()
+    ((c.r.to_f64()/max).to_f32(), (c.g.to_f64()/max).to_f32(), (c.b.to_f64()/max).to_f32(), (c.a.to_f64()/max).to_f32())
+}
+
+pub struct State { buffers: Map<u64, (Color, Lifetime)> = Map.new() }
+@derive(Copy, Eq) enum Lifetime { Live, Detached }
 pub fn State.new() -> State { State {} }
 
-// Register this global only once the handlers are implemented.
-pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {}
+pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
+    let _ = bloodward.wl.Shim.global(bloodward.wl.WP_SINGLE_PIXEL_BUFFER_MANAGER_V1, 1, 0)
+}
 pub fn bind(mut s: bloodward.wayland.State, e: bloodward.ffi.Event) needs { bloodward.wl.Shim } {}
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+pub fn live(s: State, raw: u64) -> bool { s.buffers.get_cloned(raw) is .Some((_, .Live)) }
+pub fn color(s: State, raw: u64) -> Option<Color> {
+    let (c, _) = s.buffers.get_cloned(raw) ?? return .None
+    .Some(c)
+}
+pub fn reap(mut s: State, raw: u64) {
+    if s.buffers.get_cloned(raw) is .Some((_, .Detached)) { let _ = s.buffers.remove(raw) }
+}
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
+    let c = color(s.single_pixel, raw) ?? return
+    if bloodward.wayland.compositor.holds(s.surfaces, raw) { s.single_pixel.buffers.insert(raw, (c, .Detached)) }
+    else { let _ = s.single_pixel.buffers.remove(raw) }
+}
 pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs { bloodward.wl.Shim, std.os.Libc } fails { std.Malformed } {
-    bloodward.wayland.unimplemented_request(mut s, e, a)
+    match bloodward.wl.WpSinglePixelBufferManagerV1.decode(e.op, a, b)? {
+        .Destroy => bloodward.wl.Shim.destroy(e.target),
+        .CreateU32RgbaBuffer { id, r, g, b: blue, a: alpha } => s.single_pixel.buffers.insert(id.raw, (Color { r, g, b: blue, a: alpha }, .Live)),
+    }
+}
+
+test "single-pixel channels are premultiplied and keep their precision" {
+    let c = Color { r: 0x80000000, g: 0x40000000, b: 0, a: 0x80000000 }
+    assert c.components() == (0.5f32, 0.25f32, 0.0f32, 0.5f32)
 }

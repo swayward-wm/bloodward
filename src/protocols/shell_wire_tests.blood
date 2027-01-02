@@ -1,0 +1,107 @@
+namespace bloodward.protocols.shell_wire_tests
+
+// The shared rig snapshots registry events at open; append a global announced later.
+fn announced(mut r: bloodward.wayland.wire_tests.Rig, iface: str) needs { bloodward.wl.Shim, std.os.Libc, std.sys.Stdio } {
+    let got = r.hear()
+    assert got.len() == 1 && got[0].object == 2 && got[0].op == 0
+    r.globals.push((got[0].args[0], iface.clone()))
+}
+
+test "wire: xdg-output v2 and v3 use different done events" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = bloodward.wayland.wire_tests.open()?
+        defer bloodward.wayland.wire_tests.close(move r)
+        bloodward.protocols.xdg_output.advertise(mut r.s)
+        announced(mut r, "zxdg_output_manager_v1")
+        let out = r.bind("wl_output", 4)
+        for ver in [1u32, 2, 3] {
+            let manager = r.bind("zxdg_output_manager_v1", ver)
+            let id = r.fresh()
+            let got = r.ask(manager, 1, [id, out])
+            let names = bloodward.wayland.wire_tests.names(got)
+            assert names == (if ver == 1 { "$id.0 $id.1 $id.2" } else if ver == 2 { "$id.3 $id.4 $id.0 $id.1 $id.2" } else { "$id.3 $id.4 $id.0 $id.1 $out.2" })
+            assert got[if ver == 1 { 1u64 } else { 3u64 }].args == [5u32, 5]
+        }
+    }
+}
+
+test "wire: layer configure and viewport resize a single-pixel buffer" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = bloodward.wayland.wire_tests.open()?
+        defer bloodward.wayland.wire_tests.close(move r)
+        bloodward.protocols.layer_shell.advertise(mut r.s)
+        announced(mut r, "zwlr_layer_shell_v1")
+        bloodward.protocols.viewporter.advertise(mut r.s)
+        announced(mut r, "wp_viewporter")
+        bloodward.protocols.single_pixel.advertise(mut r.s)
+        announced(mut r, "wp_single_pixel_buffer_manager_v1")
+        bloodward.protocols.fractional_scale.advertise(mut r.s)
+        announced(mut r, "wp_fractional_scale_manager_v1")
+        let comp = r.bind("wl_compositor", 6)
+        let shell = r.bind("zwlr_layer_shell_v1", 4)
+        let viewporter = r.bind("wp_viewporter", 1)
+        let pixels = r.bind("wp_single_pixel_buffer_manager_v1", 1)
+        let scales = r.bind("wp_fractional_scale_manager_v1", 1)
+        let wl = r.make(comp, 0)
+        let raw = r.surface().raw
+        let scale = r.fresh()
+        let notice = r.ask(scales, 1, [scale, wl])
+        assert notice.len() == 1 && notice[0].object == scale && notice[0].args == [240u32]
+        let panel = r.make(shell, 0, [wl, 0, 2, 1, 0]) // empty namespace
+        let _ = r.ask(panel, 0, [0, 1]) // stretch across the top edge
+        let _ = r.ask(panel, 1, [13])
+        let _ = r.ask(panel, 2, [1])
+        let config = r.ask(wl, 6, [])
+        assert config.len() == 1 && config[0].object == panel && config[0].op == 0
+        assert config[0].args[1..3] == [5u32, 1]
+        let _ = r.ask(panel, 6, [config[0].args[0]])
+        let vp = r.make(viewporter, 1, [wl])
+        let _ = r.ask(vp, 2, [5, 1])
+        let buffer = r.make(pixels, 1, [0xffffffff, 0, 0, 0xffffffff])
+        let _ = r.ask(wl, 1, [buffer, 0, 0])
+        let _ = r.ask(wl, 6, [])
+        assert bloodward.wayland.compositor.buffer_size(r.s, raw) == .Some((5, 1))
+        let area = bloodward.protocols.layer_shell.usable_area(r.s.layer_shell, 1) ?? fail std.Malformed { at: 0 }
+        assert area.y == 1 && area.height == 4
+        let _ = r.ask(buffer, 0, [])
+        assert bloodward.wayland.compositor.buffer_size(r.s, raw) == .Some((5, 1))
+        let duplicate = r.fresh()
+        let err = r.ask(viewporter, 1, [duplicate, wl])
+        assert err.any({ e => e.object == 1 && e.op == 0 && e.args[0] == viewporter && e.args[1] == 0 })
+    }
+}
+
+test "wire: KDE echoes mode and xdg-decoration configures before xdg-surface" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = bloodward.wayland.wire_tests.open()?
+        defer bloodward.wayland.wire_tests.close(move r)
+        bloodward.protocols.kde_decoration.advertise(mut r.s)
+        announced(mut r, "org_kde_kwin_server_decoration_manager")
+        bloodward.protocols.xdg_decoration.advertise(mut r.s)
+        announced(mut r, "zxdg_decoration_manager_v1")
+        let comp = r.bind("wl_compositor", 6)
+        let wm = r.bind("xdg_wm_base", 5)
+        let kde = r.bind("org_kde_kwin_server_decoration_manager", 1)
+        let manager = r.bind("zxdg_decoration_manager_v1", 1)
+        let wl = r.make(comp, 0)
+        let legacy = r.fresh()
+        let initial = r.ask(kde, 0, [legacy, wl])
+        assert initial.len() == 1 && initial[0].object == legacy && initial[0].args == [2u32]
+        let reply = r.ask(legacy, 1, [1])
+        assert reply.len() == 1 && reply[0].object == legacy && reply[0].args == [1u32]
+        let xdg = r.make(wm, 2, [wl])
+        let top = r.make(xdg, 1)
+        let deco = r.make(manager, 1, [top])
+        let _ = r.ask(deco, 1, [1])
+        let _ = r.ask(wl, 6, [])
+        bloodward.protocols.xdg_shell.flush_configures(mut r.s)
+        let got = r.hear()
+        assert bloodward.wayland.wire_tests.names(got) == "$deco.0 $top.3 $top.0 $xdg.0"
+        assert got[0].args == [2u32] // tiled toplevel overrides the CSD request
+        let view = r.s.shell.surfaces[0].raw
+        let _ = r.ask(xdg, 4, [got[3].args[0]])
+        assert bloodward.protocols.xdg_shell.decoration_for_view(r.s, view) == .None
+        let _ = r.ask(wl, 6, [])
+        assert bloodward.protocols.xdg_shell.decoration_for_view(r.s, view) == .Some(.ServerSide)
+    }
+}

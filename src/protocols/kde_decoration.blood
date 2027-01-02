@@ -1,12 +1,49 @@
 namespace bloodward.protocols.kde_decoration
 
-pub struct State {}
+@derive(Copy, Eq) enum Mode { None, ClientSide, ServerSide }
+fn decode_mode(n: u32) -> Option<Mode> {
+    match n { 0 => .Some(.None), 1 => .Some(.ClientSide), 2 => .Some(.ServerSide), _ => .None }
+}
+fn Mode.wire(m: Mode) -> u32 { match m { .None => 0, .ClientSide => 1, .ServerSide => 2 } }
+const DEFAULT: Mode = .ServerSide
+@derive(Copy) struct Decoration { surface: u64, mode: Mode = DEFAULT }
+pub struct State { decorations: Map<u64, Decoration> = Map.new() }
 pub fn State.new() -> State { State {} }
 
-// Register this global only once the handlers are implemented.
-pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {}
-pub fn bind(mut s: bloodward.wayland.State, e: bloodward.ffi.Event) needs { bloodward.wl.Shim } {}
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
+    let _ = bloodward.wl.Shim.global(bloodward.wl.ORG_KDE_KWIN_SERVER_DECORATION_MANAGER, 1, 0)
+}
+pub fn bind(mut s: bloodward.wayland.State, e: bloodward.ffi.Event) needs { bloodward.wl.Shim } {
+    bloodward.wl.OrgKdeKwinServerDecorationManager { raw: e.target }.send_default_mode(DEFAULT.wire())
+}
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
+    if iface == bloodward.wl.ORG_KDE_KWIN_SERVER_DECORATION { let _ = s.kde_decoration.decorations.remove(raw) }
+}
+pub fn surface_gone(mut s: State, raw: u64) { s.decorations.retain { _, d => d.surface != raw } }
+pub fn preference(s: State, raw: u64) -> Option<bloodward.protocols.xdg_decoration.Mode> {
+    let d = s.decorations.values_view().find({ d => d.surface == raw }) ?? return .None
+    if d.mode == .ServerSide { .Some(.ServerSide) } else { .Some(.ClientSide) }
+}
+
 pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs { bloodward.wl.Shim, std.os.Libc } fails { std.Malformed } {
-    bloodward.wayland.unimplemented_request(mut s, e, a)
+    if e.iface == bloodward.wl.ORG_KDE_KWIN_SERVER_DECORATION_MANAGER {
+        let .Create { id, surface } = bloodward.wl.OrgKdeKwinServerDecorationManager.decode(e.op, a, b)?
+        s.kde_decoration.decorations.insert(id.raw, Decoration { surface: surface.raw })
+        id.send_mode(DEFAULT.wire())
+        return
+    }
+    let me = bloodward.wl.OrgKdeKwinServerDecoration { raw: e.target }
+    match bloodward.wl.OrgKdeKwinServerDecoration.decode(e.op, a, b)? {
+        .Release => { gone(mut s, e.iface, e.target); bloodward.wl.Shim.destroy(e.target) },
+        .RequestMode { mode } => {
+            let requested = decode_mode(mode) ?? return
+            let changed = s.kde_decoration.decorations.modify(me.raw) { it => it.mode = requested }
+            if changed { me.send_mode(requested.wire()) }
+        },
+    }
+}
+
+test "KDE decoration wire mode includes the no-decoration option" {
+    assert DEFAULT.wire() == 2 && decode_mode(0) == .Some(Mode.None)
+    assert decode_mode(1) == .Some(Mode.ClientSide) && decode_mode(3) == .None
 }

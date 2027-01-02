@@ -1,12 +1,76 @@
 namespace bloodward.protocols.xdg_output
 
-pub struct State {}
+@derive(Copy) struct Subscription { number: u64, output: bloodward.wl.WlOutput }
+pub struct State { layout: Map<u64, bloodward.tree.Rect> = Map.new(), objects: Map<u64, Subscription> = Map.new() }
 pub fn State.new() -> State { State {} }
 
-// Register this global only once the handlers are implemented.
-pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {}
+pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
+    let _ = bloodward.wl.Shim.global(bloodward.wl.ZXDG_OUTPUT_MANAGER_V1, 3, 0)
+}
 pub fn bind(mut s: bloodward.wayland.State, e: bloodward.ffi.Event) needs { bloodward.wl.Shim } {}
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
+    if iface == bloodward.wl.ZXDG_OUTPUT_V1 { let _ = s.xdg_output.objects.remove(raw) }
+}
+
+pub fn logical_size(o: bloodward.wayland.output.Output) -> (i32, i32) {
+    let scale = std.num.max(1, o.scale)
+    let (w, h) = (o.width / scale, o.height / scale)
+    if o.transform % 2 == 0 { (w, h) } else { (h, w) }
+}
+
+/// The automatic layout packs outputs left to right in announcement order.
+pub fn geometry(s: bloodward.wayland.output.State, number: u64) -> Option<bloodward.tree.Rect> {
+    let x = 0i32
+    for o in s.list {
+        let (width, height) = logical_size(o)
+        if o.number == number { return .Some(.{ x, y: 0, width, height }) }
+        x = x.saturating_add(width)
+    }
+    .None
+}
+
+pub fn current(s: bloodward.wayland.State, number: u64) -> Option<bloodward.tree.Rect> {
+    if s.xdg_output.layout.get_cloned(number) is .Some(rect) { .Some(rect) } else { geometry(s.outputs, number) }
+}
+
+fn details(id: bloodward.wl.ZxdgOutputV1, output: bloodward.wl.WlOutput, r: bloodward.tree.Rect) needs { bloodward.wl.Shim } {
+    id.send_logical_position(r.x, r.y)
+    id.send_logical_size(r.width, r.height)
+    if bloodward.wl.Shim.version(id.raw) < 3 { id.send_done() }
+    else { output.send_done() }
+}
+
+/// Publish after placement and effective scale have been applied to an output.
+pub fn sync(mut s: State, number: u64, rect: Option<bloodward.tree.Rect>) needs { bloodward.wl.Shim } {
+    let previous = s.layout.remove(number)
+    let .Some(r) = rect else { s.objects.retain { _, a => a.number != number }; return }
+    s.layout.insert(number, r)
+    if previous != rect {
+        s.objects.for_each(|raw, a| if a.number == number { details(.{ raw }, a.output, r) })
+    }
+}
+
 pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs { bloodward.wl.Shim, std.os.Libc } fails { std.Malformed } {
-    bloodward.wayland.unimplemented_request(mut s, e, a)
+    if e.iface == bloodward.wl.ZXDG_OUTPUT_V1 {
+        let _ = bloodward.wl.ZxdgOutputV1.decode(e.op, a, b)?
+        gone(mut s, e.iface, e.target)
+        bloodward.wl.Shim.destroy(e.target)
+        return
+    }
+    match bloodward.wl.ZxdgOutputManagerV1.decode(e.op, a, b)? {
+        .Destroy => bloodward.wl.Shim.destroy(e.target),
+        .GetXdgOutput { id, output } => {
+            let n = s.outputs.bound.lookup(output.raw) ?? return
+            let o = s.outputs.list.find({ o => o.number == n }) ?? return
+            let r = current(s, n) ?? return
+            if bloodward.wl.Shim.version(id.raw) >= 2 { id.send_name(o.name); id.send_description(o.description) }
+            details(id, output, r)
+            s.xdg_output.objects.insert(id.raw, Subscription { number: n, output })
+        },
+    }
+}
+
+test "xdg-output logical size applies scale and output rotation" {
+    let o: bloodward.wayland.output.Output = .{ number: 2, name: "DP-2", description: "", width: 1920, height: 1080, scale: 2, transform: 1, refresh_mhz: 60000 }
+    assert logical_size(o) == (540, 960)
 }

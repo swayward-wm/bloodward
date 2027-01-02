@@ -1,12 +1,242 @@
 namespace bloodward.protocols.dmabuf
 
-pub struct State {}
+const IMPLICIT: u64 = 0x00ffffffffffffff
+@derive(Copy, Eq) pub struct Format { pub fourcc: u32, pub modifier: u64 }
+struct Planes { slots: [Option<bloodward.render.DmaPlane>; 4], modifier: Option<u64> = .None }
+fn Planes.new() -> Planes { Planes { slots: [.None, .None, .None, .None] } }
+enum Params { Collecting(Planes), Used }
+@derive(Copy, Eq) enum Lifetime { Live, Detached }
+struct Buffer { attributes: bloodward.render.DmaAttributes, lifetime: Lifetime = .Live }
+struct Feedback { device: u64, formats: Vec<Format>, probe: bloodward.render.DmaProbe }
+pub struct State {
+    feedback: Option<Feedback> = .None
+    params: Map<u64, Params> = Map.new()
+    buffers: Map<u64, Buffer> = Map.new()
+}
 pub fn State.new() -> State { State {} }
 
-// Register this global only once the handlers are implemented.
+// Headless has no importer or DRM device. The GLES2 backend publishes the global
+// on its first current frame, with the formats and device it actually supports.
 pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {}
-pub fn bind(mut s: bloodward.wayland.State, e: bloodward.ffi.Event) needs { bloodward.wl.Shim } {}
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+pub fn enable(mut s: State, device: u64, move formats: Vec<Format>, probe: bloodward.render.DmaProbe) needs { bloodward.wl.Shim } {
+    if s.feedback.is_some() || formats.is_empty() { return }
+    if bloodward.wl.Shim.global(bloodward.wl.ZWP_LINUX_DMABUF_V1, 4, 0) != 0 {
+        s.feedback = .Some(Feedback { device, formats: move formats, probe })
+    }
+}
+pub fn bind(mut s: bloodward.wayland.State, e: bloodward.ffi.Event) needs { bloodward.wl.Shim } {
+    let .Some(f) = s.dmabuf.feedback else { return }
+    let ver = bloodward.wl.Shim.version(e.target)
+    if ver >= 4 { return }
+    let me = bloodward.wl.ZwpLinuxDmabufV1 { raw: e.target }
+    for fmt in f.formats {
+        if ver >= 3 { me.send_modifier(fmt.fourcc, (fmt.modifier >> 32).to_u32(), (fmt.modifier & 0xffffffff).to_u32()) }
+        else if fmt.modifier == IMPLICIT { me.send_format(fmt.fourcc) }
+    }
+}
+fn close_fd(fd: i32) needs { std.os.Libc } { if fd >= 0 { std.os.close_quiet(std.os.from_raw(fd)) } }
+fn Planes.close(p: Planes) needs { std.os.Libc } {
+    for slot in p.slots { if slot is .Some(plane) { close_fd(plane.fd) } }
+}
+pub fn reap(mut s: State, raw: u64) needs { std.os.Libc } {
+    if !(s.buffers.get_view(raw) is .Some(b) && b.lifetime == .Detached) { return }
+    if s.buffers.remove(raw) is .Some(b) { for p in b.attributes.planes { close_fd(p.fd) } }
+}
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim, std.os.Libc } {
+    match iface {
+        bloodward.wl.ZWP_LINUX_BUFFER_PARAMS_V1 => { if s.dmabuf.params.remove(raw) is .Some(.Collecting(p)) { p.close() } },
+        bloodward.wl.WL_BUFFER => {
+            let _ = s.dmabuf.buffers.modify(raw) { b => b.lifetime = .Detached }
+            if !bloodward.wayland.compositor.holds(s.surfaces, raw) { reap(mut s.dmabuf, raw) }
+        },
+        _ => {},
+    }
+}
+pub fn size(s: State, raw: u64) -> Option<(i32, i32)> {
+    let .Some(b) = s.buffers.get_view(raw) else { return .None }
+    if b.lifetime == .Live { .Some((b.attributes.width, b.attributes.height)) } else { .None }
+}
+pub fn attributes(s: State, raw: u64) -> Option<bloodward.render.DmaAttributes> {
+    let .Some(b) = s.buffers.get_view(raw) else { return .None }
+    .Some(bloodward.render.DmaAttributes { width: b.attributes.width, height: b.attributes.height, fourcc: b.attributes.fourcc, modifier: b.attributes.modifier, planes: b.attributes.planes.clone() })
+}
+
+fn Planes.add(mut p: Planes, index: u32, plane: bloodward.render.DmaPlane, modifier: u64) -> Option<u32> {
+    if index >= 4 { return .Some(bloodward.wl.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_IDX) }
+    if p.slots[index.to_u64()].is_some() { return .Some(bloodward.wl.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_SET) }
+    if p.modifier.is_some() && p.modifier != .Some(modifier) { return .Some(bloodward.wl.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_FORMAT) }
+    p.slots[index.to_u64()] = .Some(plane)
+    p.modifier = .Some(modifier)
+    .None
+}
+fn reject(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, code: u32) needs { bloodward.wl.Shim } {
+    bloodward.wayland.reject(mut s, e.client, e.target, code, c"invalid linux-dmabuf buffer parameters")
+}
+fn add(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, index: u32, plane: bloodward.render.DmaPlane, modifier: u64) needs { bloodward.wl.Shim, std.os.Libc } {
+    let .Some(.Collecting(p)) = s.dmabuf.params.remove(e.target) else {
+        close_fd(plane.fd)
+        reject(mut s, e, bloodward.wl.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED)
+        return
+    }
+    if p.add(index, plane, modifier) is .Some(code) {
+        close_fd(plane.fd); p.close(); reject(mut s, e, code)
+    } else { s.dmabuf.params.insert(e.target, .Collecting(move p)) }
+}
+fn extent(fd: i32) -> Option<u64> needs { std.os.Libc } {
+    let file = std.os.from_raw(fd)
+    // Linux dma-buf supports SEEK_END for discovering its allocation size.
+    let size = file.lseek(0, 2) ?? 0
+    let _ = file.lseek(0, 0) ?? 0
+    let _ = std.os.into_raw(move file)
+    if size == 0 { .None } else { .Some(size) }
+}
+@derive(Copy) struct Image { width: i32, height: i32, format: u32, flags: u32 }
+fn validate(p: Planes, img: Image) -> Option<u32> needs { std.os.Libc } {
+    if img.width <= 0 || img.height <= 0 { return .Some(bloodward.wl.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_DIMENSIONS) }
+    if p.slots[0].is_none() { return .Some(bloodward.wl.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INCOMPLETE) }
+    let count = 0u64
+    for i in 0..4u64 {
+        let plane = p.slots[i] ?? continue
+        if i != count { return .Some(bloodward.wl.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INCOMPLETE) }
+        count += 1
+        let stride = plane.stride.to_u64()
+        let offset = plane.offset.to_u64()
+        let rows = if i == 0 { img.height.to_u64() } else { 1 }
+        let last = offset + rows*stride
+        if plane.fd < 0 || stride == 0 || stride > 0x7fffffff || offset > 0x7fffffff || last > std.u32.MAX.to_u64() || last > (extent(plane.fd) ?? std.u64.MAX) {
+            return .Some(bloodward.wl.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_OUT_OF_BOUNDS)
+        }
+    }
+    .None
+}
+fn failure(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, immediate: Option<bloodward.wl.WlBuffer>) needs { bloodward.wl.Shim } {
+    if immediate.is_some() { reject(mut s, e, bloodward.wl.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_WL_BUFFER) }
+    else { bloodward.wl.ZwpLinuxBufferParamsV1 { raw: e.target }.send_failed() }
+}
+fn create(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, img: Image, immediate: Option<bloodward.wl.WlBuffer>, import: |bloodward.render.DmaProbe, bloodward.render.DmaAttributes| -> bool) needs { bloodward.wl.Shim, std.os.Libc } {
+    let .Some(.Collecting(p)) = s.dmabuf.params.remove(e.target) else {
+        reject(mut s, e, bloodward.wl.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_ALREADY_USED); return
+    }
+    s.dmabuf.params.insert(e.target, .Used)
+    if validate(p, img) is .Some(code) { p.close(); reject(mut s, e, code); return }
+    let f = s.dmabuf.feedback ?? { p.close(); failure(mut s, e, immediate); return }
+    let modifier = p.modifier ?? IMPLICIT
+    if (img.flags & ~7u32) != 0 || !f.formats.contains(Format { fourcc: img.format, modifier }) {
+        p.close(); reject(mut s, e, bloodward.wl.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_FORMAT); return
+    }
+    let planes: Vec<bloodward.render.DmaPlane> = []
+    for slot in p.slots { if slot is .Some(plane) { planes.push(plane) } }
+    let attrs: bloodward.render.DmaAttributes = .{ width: img.width, height: img.height, fourcc: img.format, modifier: .Some(modifier), planes: move planes }
+    // Interlaced and Y-inverted storage are not supported by the GLES2 scene.
+    let imported = img.flags == 0 && import(f.probe, attrs)
+    if !imported { p.close(); failure(mut s, e, immediate); return }
+    let raw = if immediate is .Some(id) { id.raw } else { bloodward.wl.Shim.create(e.target, bloodward.wl.WL_BUFFER) }
+    if raw == 0 { p.close(); failure(mut s, e, immediate); return }
+    s.dmabuf.buffers.insert(raw, Buffer { attributes: move attrs })
+    if immediate.is_none() { bloodward.wl.ZwpLinuxBufferParamsV1 { raw: e.target }.send_created(.{ raw }) }
+}
+
+fn table(formats: Vec<Format>) -> Vec<u8> {
+    let data: Vec<u8> = []
+    for fmt in formats {
+        data.push_u32_le(fmt.fourcc); data.push_u32_le(0); data.push_u64_le(fmt.modifier)
+    }
+    data
+}
+priv fn table_fd(data: [u8]) -> i32 needs { std.os.Libc, bloodward.wayland.xkb.Xkb } fails { std.os.Errno } {
+    let fd = bloodward.wayland.xkb.Xkb.memfd_create(c"bloodward-dmabuf", 3)?
+    errdefer close_fd(fd)
+    std.os.write_raw_all(fd, data)?
+    let _ = std.os.Libc.fcntl(fd, 1033, 15)? // F_ADD_SEALS, all seals
+    fd
+}
+fn feedback(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, id: bloodward.wl.ZwpLinuxDmabufFeedbackV1, seal: |[u8]| -> Option<i32>) needs { bloodward.wl.Shim, std.os.Libc } {
+    let f = s.dmabuf.feedback ?? return
+    let bytes = table(f.formats)
+    let fd = seal(bytes) ?? { reject(mut s, e, 0); return }
+    defer close_fd(fd)
+    let dev: Vec<u8> = []
+    dev.push_u64_le(f.device)
+    let indices: Vec<u8> = []
+    for n in 0..f.formats.len() { indices.push((n & 255).to_u8()); indices.push((n >> 8).to_u8()) }
+    id.send_format_table(fd, bytes.len().to_u32())
+    id.send_main_device(dev)
+    id.send_tranche_target_device(dev)
+    id.send_tranche_flags(0)
+    id.send_tranche_formats(indices)
+    id.send_tranche_done()
+    id.send_done()
+}
+
 pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs { bloodward.wl.Shim, std.os.Libc } fails { std.Malformed } {
-    bloodward.wayland.unimplemented_request(mut s, e, a)
+    dispatch(mut s, e, a, b, { _, _ => false }, { _ => .None })?
+}
+
+/// Hardware dispatch must share the renderer's EGL display and provide sealed format tables.
+pub fn request_drm(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs { bloodward.wl.Shim, std.os.Libc, bloodward.ffi.Egl, bloodward.wayland.xkb.Xkb } fails { std.Malformed } {
+    dispatch(mut s, e, a, b, { p, a => p.accepts(a) }, { bytes => (try table_fd(bytes)).ok() })?
+}
+
+fn dispatch(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64], b: [u8], import: |bloodward.render.DmaProbe, bloodward.render.DmaAttributes| -> bool, seal: |[u8]| -> Option<i32>) needs { bloodward.wl.Shim, std.os.Libc } fails { std.Malformed } {
+    match e.iface {
+        bloodward.wl.ZWP_LINUX_DMABUF_V1 => match bloodward.wl.ZwpLinuxDmabufV1.decode(e.op, a, b)? {
+            .Destroy => bloodward.wl.Shim.destroy(e.target),
+            .CreateParams { params_id } => s.dmabuf.params.insert(params_id.raw, .Collecting(Planes.new())),
+            .GetDefaultFeedback { id } | .GetSurfaceFeedback { id, .. } => feedback(mut s, e, id, seal),
+        },
+        bloodward.wl.ZWP_LINUX_BUFFER_PARAMS_V1 => match bloodward.wl.ZwpLinuxBufferParamsV1.decode(e.op, a, b)? {
+            .Destroy => { gone(mut s, e.iface, e.target); bloodward.wl.Shim.destroy(e.target) },
+            .Add { fd, plane_idx, offset, stride, modifier_hi, modifier_lo } => add(mut s, e, plane_idx, .{ fd, offset, stride }, modifier_hi.to_u64() << 32 | modifier_lo.to_u64()),
+            .Create { width, height, format, flags } => create(mut s, e, .{ width, height, format, flags }, .None, import),
+            .CreateImmed { buffer_id, width, height, format, flags } => create(mut s, e, .{ width, height, format, flags }, .Some(buffer_id), import),
+            .SetSamplingDevice { .. } => {}, // newer than the advertised version
+        },
+        _ => { let _ = bloodward.wl.ZwpLinuxDmabufFeedbackV1.decode(e.op, a, b)?; bloodward.wl.Shim.destroy(e.target) },
+    }
+}
+
+test "dmabuf checks plane indices, gaps, repeated planes, and fd extents" {
+    provide { std.os.Libc, bloodward.wayland.xkb.Xkb } {
+        let fd = bloodward.wayland.xkb.Xkb.memfd_create(c"dmabuf-test", 1)?
+        std.os.write_raw_all(fd, [0u8; 32])?
+        let p = Planes.new()
+        let image = Image { width: 4, height: 2, format: 0, flags: 0 }
+        let plane: bloodward.render.DmaPlane = .{ fd, offset: 0, stride: 16 }
+        assert p.add(4, plane, 0) == .Some(bloodward.wl.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_IDX)
+        assert validate(p, image) == .Some(bloodward.wl.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INCOMPLETE)
+        assert p.add(0, plane, 0) == .None
+        assert p.add(0, plane, 0) == .Some(bloodward.wl.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_PLANE_SET)
+        assert p.add(2, plane, 1) == .Some(bloodward.wl.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_FORMAT)
+        assert validate(p, image) == .None
+        image.height = 3
+        assert validate(p, image) == .Some(bloodward.wl.ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_OUT_OF_BOUNDS)
+        p.close()
+        assert (try std.os.Libc.fcntl(fd, 1, 0)).is_err()
+    }
+}
+
+test "dmabuf owns add descriptors through error and destructor paths" {
+    provide { std.os.Libc, bloodward.wayland.xkb.Xkb, bloodward.wl.Shim } {
+        let s = bloodward.wayland.State.new(false)
+        let batch = bloodward.ffi.Batch.new()
+        let iface = bloodward.wl.ZWP_LINUX_BUFFER_PARAMS_V1
+        for index in [0u64, 4] {
+            batch.clear()
+            s.dmabuf.params.insert(19, .Collecting(Planes.new()))
+            let fd = bloodward.wayland.xkb.Xkb.memfd_create(c"dmabuf-add", 1)?
+            batch.push(bloodward.ffi.EV_REQUEST, iface, 1, 1, 19, [fd.to_u64(), index, 0, 8, 0, 0], [])
+            let e = batch.events[0]
+            request(mut s, e, batch.args_of(e), [])?
+            if index == 0 {
+                assert (try std.os.Libc.fcntl(fd, 1, 0)).is_ok()
+                gone(mut s, e.iface, e.target)
+            }
+            assert (try std.os.Libc.fcntl(fd, 1, 0)).is_err()
+        }
+        let bytes = table([Format { fourcc: 0x34325258, modifier: 0x0100000000000002 }].to_vec())
+        assert bytes == [0x58u8, 0x52, 0x32, 0x34, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 1]
+        let fd = table_fd(bytes)?
+        defer close_fd(fd)
+        assert std.os.Libc.fcntl(fd, 1034, 0)? == 15 // F_GET_SEALS
+    }
 }

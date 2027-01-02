@@ -183,7 +183,7 @@ fn Painter.fill(g: Painter, view: bloodward.tree.Rect, r: bloodward.tree.Rect, r
     bloodward.ffi.Gles2.uniform_rgba(g.solid.color, red*alpha, green*alpha, blue*alpha, alpha)
     g.solid.draw()
 }
-fn Painter.draw_texture(g: Painter, view: bloodward.tree.Rect, r: bloodward.tree.Rect, tex: Texture, transform: i32) needs { bloodward.ffi.Gles2 } {
+fn Painter.draw_texture(g: Painter, view: bloodward.tree.Rect, r: bloodward.tree.Rect, tex: Texture, transform: i32, crop: Option<UvCrop> = .None) needs { bloodward.ffi.Gles2 } {
     let p = match tex.kind {
         .External => { let .Some(p) = g.external else { return }; p },
         .Rgba | .Rgbx => g.rgba,
@@ -192,14 +192,27 @@ fn Painter.draw_texture(g: Painter, view: bloodward.tree.Rect, r: bloodward.tree
     tex.bind()
     bloodward.ffi.Gles2.uniform_i(p.image, 0)
     bloodward.ffi.Gles2.uniform_f(p.opaque, if tex.kind == .Rgbx { 1.0 } else { 0.0 })
-    bloodward.ffi.Gles2.uniform_matrix3(p.uv, 1, 0, uv_transform(transform))
+    bloodward.ffi.Gles2.uniform_matrix3(p.uv, 1, 0, texture_uv(transform, crop))
     p.draw()
 }
 
 @derive(Copy, Eq)
-struct SurfaceImage { surface: u64, buffer: u64, storage: u64, revision: u64, transform: i32 }
+struct UvCrop { x: f32, y: f32, w: f32, h: f32 }
+fn texture_uv(transform: i32, crop: Option<UvCrop>) -> [f32; 9] {
+    let m = uv_transform(transform)
+    let c = crop ?? return m
+    [m[0]*c.w, m[1]*c.w, 0.0, m[3]*c.h, m[4]*c.h, 0.0,
+        m[0]*c.x + m[3]*c.y + m[6], m[1]*c.x + m[4]*c.y + m[7], 1.0]
+}
+
+@derive(Copy, Eq)
+struct SurfaceImage {
+    surface: u64, buffer: u64, storage: u64, revision: u64, transform: i32
+    crop: Option<UvCrop> = .None
+}
 @derive(Copy)
-struct CachedImage { texture: Texture, storage: u64, revision: u64 }
+struct CachedImage { texture: Texture, storage: u64, revision: u64, backing: Backing }
+@derive(Copy, Eq) enum Backing { Shm, Dma }
 
 @derive(Eq)
 enum Draw {
@@ -239,9 +252,16 @@ fn add_surface(mut pass: ScenePass, s: bloodward.wayland.State, surface: u64, x:
     let .Some((b, preferred)) = bloodward.wayland.compositor.shown(s.surfaces, surface) else { return }
     let (bw, bh) = (b.width.to_f64(), b.height.to_f64())
     let (w, h) = if preferred.transform % 2 == 0 { (bw, bh) } else { (bh, bw) }
-    let r = screen.rect(.{ x, y, width: w/preferred.scale.to_f64(), height: h/preferred.scale.to_f64() })
+    let viewport = bloodward.wayland.compositor.viewport(s.surfaces, surface)
+    let scale = preferred.scale.to_f64()
+    let (width, height) = viewport.size((w/scale).to_i32(), (h/scale).to_i32())
+    let r = screen.rect(.{ x, y, width: width.to_f64(), height: height.to_f64() })
+    let crop = viewport.source.map({ move src => let n = scale / 256.0; UvCrop {
+        x: (src.x.to_f64()*n/w).to_f32(), y: (src.y.to_f64()*n/h).to_f32(),
+        w: (src.width.to_f64()*n/w).to_f32(), h: (src.height.to_f64()*n/h).to_f32(),
+    } })
     let (storage, revision) = bloodward.wayland.compositor.pixel_epochs(s.surfaces, surface)
-    pass.add(.Surface(r, .{ surface, buffer: b.raw, storage, revision, transform: preferred.transform }), screen.clip)
+    pass.add(.Surface(r, .{ surface, buffer: b.raw, storage, revision, transform: preferred.transform, crop }), screen.clip)
 }
 
 fn add_layers(mut pass: ScenePass, s: bloodward.wayland.State, root: u64, x: f64, y: f64, screen: Screen) {
@@ -259,15 +279,17 @@ struct PopupLayer {
 // this output's scene walk, so hidden tabs/workspaces cannot show popups.
 // ref: sway/sway/desktop/xdg_shell.c:handle_new_popup
 fn PopupLayer.draw(p: PopupLayer, mut pass: ScenePass, s: bloodward.wayland.State, screen: Screen) {
+    for (view, x, y) in p.roots { p.draw_root(mut pass, s, screen, view, x, y) }
+}
+
+fn PopupLayer.draw_root(p: PopupLayer, mut pass: ScenePass, s: bloodward.wayland.State, screen: Screen, view: u64, origin_x: f64, origin_y: f64) {
     let todo: Vec<(bloodward.protocols.xdg_shell.PopupSurface, f64, f64)> = []
-    for (view, x, y) in p.roots {
-        p.queue(mut todo, view, x, y)
-        while todo.try_pop() is .Some((popup, left, top)) {
-            if bloodward.wayland.compositor.shown(s.surfaces, popup.wl).is_none() { continue }
-            let (x, y) = (left + popup.x.to_f64(), top + popup.y.to_f64())
-            add_layers(mut pass, s, popup.wl, x - popup.left.to_f64(), y - popup.top.to_f64(), screen)
-            p.queue(mut todo, popup.view, x, y)
-        }
+    p.queue(mut todo, view, origin_x, origin_y)
+    while todo.try_pop() is .Some((popup, left, top)) {
+        if bloodward.wayland.compositor.shown(s.surfaces, popup.wl).is_none() { continue }
+        let (x, y) = (left + popup.x.to_f64(), top + popup.y.to_f64())
+        add_layers(mut pass, s, popup.wl, x - popup.left.to_f64(), y - popup.top.to_f64(), screen)
+        p.queue(mut todo, popup.view, x, y)
     }
 }
 
@@ -292,6 +314,12 @@ fn compose(s: bloodward.wayland.State, session: bloodward.command.Session, barri
             let .Some(output) = barrier.outputs.get_view(k) else { return pass }
             let screen = Screen { clip, origin: output.rect, scale }
             let popups = PopupLayer { children: bloodward.protocols.xdg_shell.popup_children(s.shell) }
+            let show_bottom = barrier.fullscreen_global.is_none() && (output.active_workspace.is_none() ||
+                !(output.active_workspace is .Some(key) && session.tree.workspaces_map.get_view(key) is .Some(ws) && ws.current.fullscreen.is_some()))
+            if show_bottom {
+                draw_shell_layer(mut pass, s, out, .Background, popups, screen)
+                draw_shell_layer(mut pass, s, out, .Bottom, popups, screen)
+            }
             if barrier.fullscreen_global is .Some(root) {
                 container_items(mut pass, mut popups, s, session, barrier, root, screen)
             } else if output.active_workspace is .Some(key) && session.tree.workspaces_map.get_view(key) is .Some(ws) {
@@ -305,9 +333,19 @@ fn compose(s: bloodward.wayland.State, session: bloodward.command.Session, barri
                 }
             }
             popups.draw(mut pass, s, screen)
+            if show_bottom { draw_shell_layer(mut pass, s, out, .Top, popups, screen) }
+            draw_shell_layer(mut pass, s, out, .Overlay, popups, screen)
             cursor_items(mut pass, cursor, s, session.pointer_position(), screen)
             pass
         },
+    }
+}
+
+fn draw_shell_layer(mut pass: ScenePass, s: bloodward.wayland.State, out: u64, layer: bloodward.protocols.layer_shell.Layer, popups: PopupLayer, screen: Screen) {
+    for item in bloodward.protocols.layer_shell.mapped(s.layer_shell, out, layer) {
+        let (x, y) = (item.rect.x.to_f64(), item.rect.y.to_f64())
+        add_layers(mut pass, s, item.wl, x, y, screen)
+        popups.draw_root(mut pass, s, screen, item.role, x, y)
     }
 }
 
@@ -399,25 +437,32 @@ fn ScenePass.damage(p: ScenePass, previous: Option<ScenePass>, clip: bloodward.t
     changed
 }
 
-fn Painter.surface_texture(mut g: Painter, mut s: bloodward.wayland.State, image: SurfaceImage) -> Option<Texture> needs { std.os.Libc, bloodward.ffi.Gles2 } {
+fn Painter.surface_texture(mut g: Painter, mut s: bloodward.wayland.State, image: SurfaceImage, import: |DmaAttributes| -> Option<Texture>) -> Option<Texture> needs { std.os.Libc, bloodward.ffi.Gles2 } {
     let old = g.images.lookup(image.surface)
     if old is .Some(c) && c.revision == image.revision { return .Some(c.texture) }
-    let previous: Option<Texture> = if old is .Some(c) && c.storage == image.storage { .Some(c.texture) } else { .None }
+    let previous: Option<Texture> = if old is .Some(c) && c.storage == image.storage && c.backing == .Shm { .Some(c.texture) } else { .None }
     let damage = bloodward.wayland.compositor.take_damage(mut s.surfaces, image.surface)
-    let tex = shm_texture(mut s.shm, image.buffer, g.upload, previous, damage.view_of())
-    if old is .Some(c) && (previous.is_none() || tex.is_none()) { c.texture.destroy(); let _ = g.images.remove(image.surface) }
-    if tex is .Some(t) { g.images.insert(image.surface, .{ texture: t, storage: image.storage, revision: image.revision }) }
+    let (tex, backing) = if bloodward.protocols.dmabuf.attributes(s.dmabuf, image.buffer) is .Some(attrs) {
+        (import(attrs), Backing.Dma)
+    } else { (shm_texture(mut s.shm, image.buffer, g.upload, previous, damage.view_of()), Backing.Shm) }
+    if old is .Some(c) && tex != .Some(c.texture) { c.texture.destroy(); let _ = g.images.remove(image.surface) }
+    if tex is .Some(t) { g.images.insert(image.surface, .{ texture: t, storage: image.storage, revision: image.revision, backing }) }
     tex
 }
 
+fn texture_surface(s: bloodward.wayland.State, raw: u64) -> bool {
+    let (b, _) = bloodward.wayland.compositor.shown(s.surfaces, raw) ?? return false
+    bloodward.protocols.single_pixel.color(s.single_pixel, b.raw).is_none()
+}
+
 fn Painter.has_garbage(g: Painter, s: bloodward.wayland.State, t: bloodward.tree.Tree) -> bool {
-    g.images.keys_view().any({ id => bloodward.wayland.compositor.shown(s.surfaces, id).is_none() }) ||
+    g.images.keys_view().any({ id => !texture_surface(s, id) }) ||
         g.titles.keys_view().any({ id => !t.id_to_node.contains(id) })
 }
 
 fn Painter.collect(mut g: Painter, s: bloodward.wayland.State, t: bloodward.tree.Tree) needs { bloodward.ffi.Gles2 } {
     g.images.retain { id, c =>
-        if bloodward.wayland.compositor.shown(s.surfaces, id).is_some() { true } else { c.texture.destroy(); false }
+        if texture_surface(s, id) { true } else { c.texture.destroy(); false }
     }
     g.titles.retain { id, c =>
         if t.id_to_node.contains(id) { true } else { c.texture.destroy(); false }
@@ -425,6 +470,10 @@ fn Painter.collect(mut g: Painter, s: bloodward.wayland.State, t: bloodward.tree
 }
 
 fn Painter.paint(mut g: Painter, mut s: bloodward.wayland.State, pass: ScenePass, view: bloodward.tree.Rect, damage: Region) needs { bloodward.ffi.Gles2, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, std.os.Libc, std.Unsafe } fails { RenderError } {
+    g.paint_impl(mut s, pass, view, damage, { _ => .None })?
+}
+
+fn Painter.paint_impl(mut g: Painter, mut s: bloodward.wayland.State, pass: ScenePass, view: bloodward.tree.Rect, damage: Region, import: |DmaAttributes| -> Option<Texture>) needs { bloodward.ffi.Gles2, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, std.os.Libc, std.Unsafe } fails { RenderError } {
     bloodward.ffi.Gles2.viewport(0, 0, view.width, view.height)
     bloodward.ffi.Gles2.bind_buffer(bloodward.ffi.GL_ARRAY_BUFFER, g.quad)
     bloodward.ffi.Gles2.enable(bloodward.ffi.GL_SCISSOR_TEST)
@@ -440,7 +489,12 @@ fn Painter.paint(mut g: Painter, mut s: bloodward.wayland.State, pass: ScenePass
             match d {
                 .Fill(area, rgba) => g.fill(view, area, rgba),
                 .Surface(area, source) => {
-                    if g.surface_texture(mut s, source) is .Some(tex) { g.draw_texture(view, area, tex, source.transform) }
+                    if bloodward.protocols.single_pixel.color(s.single_pixel, source.buffer) is .Some(color) {
+                        let (red, green, blue, alpha) = color.components()
+                        g.solid.start(view, area)
+                        bloodward.ffi.Gles2.uniform_rgba(g.solid.color, red, green, blue, alpha)
+                        g.solid.draw()
+                    } else if g.surface_texture(mut s, source, import) is .Some(tex) { g.draw_texture(view, area, tex, source.transform, source.crop) }
                 },
                 .Title(area, id, style) => {
                     if title_texture(mut g.titles, id, style, area) is .Some(tex) { g.draw_texture(view, area, tex, 0) }
@@ -451,6 +505,51 @@ fn Painter.paint(mut g: Painter, mut s: bloodward.wayland.State, pass: ScenePass
     }
     bloodward.ffi.Gles2.disable(bloodward.ffi.GL_SCISSOR_TEST)
     if bloodward.ffi.Gles2.error() != 0 { fail RenderError.Texture }
+}
+
+/// This probe borrows EGL display lifetime from the DRM renderer.
+@derive(Copy) pub struct DmaProbe { display: bloodward.ffi.EglDisplay, cap: ImageImport }
+pub fn DmaProbe.accepts(p: DmaProbe, a: DmaAttributes) -> bool needs { bloodward.ffi.Egl } {
+    let modifier: Option<u64> = if a.modifier == .Some(INVALID_MODIFIER) { .None } else { a.modifier }
+    let attrs = (try image_attributes(a, modifier, p.cap)).ok() ?? return false
+    let image = bloodward.ffi.Egl.create_image(p.display, .None, bloodward.ffi.EGL_LINUX_DMA_BUF_EXT, .None, attrs.view_of()) ?? return false
+    let _ = bloodward.ffi.Egl.destroy_image(p.display, image)
+    true
+}
+
+fn import_texture(egl: EglContext, a: DmaAttributes) -> Option<Texture> needs { bloodward.ffi.Egl, bloodward.ffi.EglExt, bloodward.ffi.Gles2, std.Unsafe } {
+    let .Some(dma) = (try DmaTexture.open(egl, a)).ok() else { return .None }
+    let DmaTexture { image, texture } = move dma
+    // The imported GL sibling keeps the backing allocation alive.
+    let _ = bloodward.ffi.Egl.destroy_image(egl.display, image)
+    .Some(texture)
+}
+
+fn enable_dmabuf(mut s: bloodward.protocols.dmabuf.State, egl: EglContext, fd: i32) needs { bloodward.ffi.Egl, bloodward.ffi.EglExt, bloodward.ffi.Gles2, std.os.Libc, std.Unsafe, bloodward.wl.Shim } {
+    if egl.import == .Unavailable { return }
+    let gl_ext = extensions(bloodward.ffi.Gles2.string(bloodward.ffi.GL_EXTENSIONS))
+    if !has_extension(gl_ext, "GL_OES_EGL_image") { return }
+    let file = std.os.from_raw(fd)
+    let st = (try file.fstat()).ok()
+    let _ = std.os.into_raw(move file)
+    let dev = std.sys.stat_rdev(st ?? return)
+    let formats: Vec<bloodward.protocols.dmabuf.Format> = []
+    let query = bloodward.ffi.Egl.proc_address(c"eglQueryDmaBufModifiersEXT")
+    for fourcc in [bloodward.ffi.DRM_FORMAT_ARGB8888, bloodward.ffi.DRM_FORMAT_XRGB8888] {
+        formats.push(.{ fourcc, modifier: INVALID_MODIFIER })
+        if egl.import != .Modifiers || query == 0 { continue }
+        let count = 0i32
+        if bloodward.ffi.EglExt.modifiers(query, egl.display, fourcc.to_i32(), 0, mut .None, mut .None, mut count) == 0 || count <= 0 || count > 1024 { continue }
+        let mods = Vec.filled(count.to_u64(), 0u64)
+        let external = Vec.filled(count.to_u64(), 0u32)
+        if bloodward.ffi.EglExt.modifiers(query, egl.display, fourcc.to_i32(), count, mut .Some(mods.view_of_mut()), mut .Some(external.view_of_mut()), mut count) == 0 { continue }
+        for i in 0..std.num.min(count.to_u64(), mods.len()) {
+            if external[i] != 0 && !has_extension(gl_ext, "GL_OES_EGL_image_external") { continue }
+            let fmt: bloodward.protocols.dmabuf.Format = .{ fourcc, modifier: mods[i] }
+            if !formats.contains(fmt) { formats.push(fmt) }
+        }
+    }
+    bloodward.protocols.dmabuf.enable(mut s, dev, move formats, DmaProbe { display: egl.display, cap: egl.import })
 }
 
 pub struct Renderer { priv egl: EglContext, priv painter: Option<Painter> = .None }
@@ -506,7 +605,23 @@ pub fn Target.frame_done(t: Target, mut s: bloodward.wayland.State, ms: u32) nee
     }
 }
 
+/// Baseline path until the DRM package supplies the extension and Wayland effects.
 pub fn Target.render(mut t: Target, mut r: Renderer, mut s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, o: bloodward.wayland.output.Output, fd: i32) -> Option<Rendered> needs { bloodward.ffi.Egl, bloodward.ffi.Gbm, bloodward.ffi.Libdrm, bloodward.ffi.Gles2, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, bloodward.ffi.Xcursor, std.sys.Env, std.os.Libc, std.Unsafe } fails { RenderError } {
+    t.render_impl(mut r, mut s, session, barrier, o, fd, { _ => .None })?
+}
+
+/// Use with dmabuf.request_drm. Publish only after a current GLES2 context proves import support.
+pub fn Target.render_drm(mut t: Target, mut r: Renderer, mut s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, o: bloodward.wayland.output.Output, fd: i32) -> Option<Rendered> needs { bloodward.ffi.Egl, bloodward.ffi.EglExt, bloodward.wl.Shim, bloodward.ffi.Gbm, bloodward.ffi.Libdrm, bloodward.ffi.Gles2, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, bloodward.ffi.Xcursor, std.sys.Env, std.os.Libc, std.Unsafe } fails { RenderError } {
+    if r.painter.is_none() {
+        t.swapchain.bind(r.egl)?
+        enable_dmabuf(mut s.dmabuf, r.egl, fd)
+    }
+    // EglContext is owned by the renderer; this temporary record only borrows its handles.
+    let e = EglContext { display: r.egl.display, config: r.egl.config, format: r.egl.format, ctx: r.egl.ctx, age: r.egl.age, import: r.egl.import }
+    t.render_impl(mut r, mut s, session, barrier, o, fd, { attrs => import_texture(e, attrs) })?
+}
+
+fn Target.render_impl(mut t: Target, mut r: Renderer, mut s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, o: bloodward.wayland.output.Output, fd: i32, import: |DmaAttributes| -> Option<Texture>) -> Option<Rendered> needs { bloodward.ffi.Egl, bloodward.ffi.Gbm, bloodward.ffi.Libdrm, bloodward.ffi.Gles2, bloodward.ffi.Cairo, bloodward.ffi.Pango, bloodward.ffi.PangoCairo, bloodward.ffi.Xcursor, std.sys.Env, std.os.Libc, std.Unsafe } fails { RenderError } {
     if r.painter.is_none() {
         t.swapchain.bind(r.egl)?
         r.painter = .Some(Painter.open()?)
@@ -522,7 +637,7 @@ pub fn Target.render(mut t: Target, mut r: Renderer, mut s: bloodward.wayland.St
             t.swapchain.bind(r.egl)?
             g.collect(s, session.tree)
             let repair = t.damage.repaint(delta, t.swapchain.buffer_age(r.egl))
-            g.paint(mut s, pass, t.clip, repair)?
+            g.paint_impl(mut s, pass, t.clip, repair, import)?
             let front = t.swapchain.swap(r.egl, fd)?
             let tag = pass.tag
             t.previous = .Some(move pass)

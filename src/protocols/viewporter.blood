@@ -1,12 +1,99 @@
 namespace bloodward.protocols.viewporter
 
-pub struct State {}
+/// Source coordinates in 24.8 surface units, after the buffer transform and scale.
+const ONE: i32 = 256
+@derive(Copy, Eq) pub struct View {
+    pub source: Option<bloodward.tree.Rect> = .None
+    pub destination: Option<(i32, i32)> = .None
+}
+@derive(Copy) struct Viewport { surface: u64, pending: View = View {} }
+pub struct State { objects: Map<u64, Viewport> = Map.new() }
 pub fn State.new() -> State { State {} }
 
-// Register this global only once the handlers are implemented.
-pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {}
+pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
+    let _ = bloodward.wl.Shim.global(bloodward.wl.WP_VIEWPORTER, 1, 0)
+}
 pub fn bind(mut s: bloodward.wayland.State, e: bloodward.ffi.Event) needs { bloodward.wl.Shim } {}
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
+    if iface == bloodward.wl.WP_VIEWPORT { let _ = s.viewporter.objects.remove(raw) }
+}
+pub fn surface_gone(mut s: State, raw: u64) { s.objects.retain { _, v => v.surface != raw } }
+
+@derive(Copy, Eq) enum Change { Source(Option<bloodward.tree.Rect>), Destination(Option<(i32, i32)>) }
+fn change(req: bloodward.wl.WpViewportRequest) -> Option<Change> {
+    match req {
+        .SetSource { x, y, width, height } if x == -ONE && y == -ONE && width == -ONE && height == -ONE => .Some(.Source(.None)),
+        .SetSource { x, y, width, height } if x >= 0 && y >= 0 && width > 0 && height > 0 => .Some(.Source(.Some(.{ x, y, width, height }))),
+        .SetDestination { width: -1, height: -1 } => .Some(.Destination(.None)),
+        .SetDestination { width, height } if width > 0 && height > 0 => .Some(.Destination(.Some((width, height)))),
+        _ => .None,
+    }
+}
+
 pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs { bloodward.wl.Shim, std.os.Libc } fails { std.Malformed } {
-    bloodward.wayland.unimplemented_request(mut s, e, a)
+    if e.iface == bloodward.wl.WP_VIEWPORTER {
+        match bloodward.wl.WpViewporter.decode(e.op, a, b)? {
+            .Destroy => bloodward.wl.Shim.destroy(e.target),
+            .GetViewport { id, surface } => {
+                if s.viewporter.objects.values_view().any({ v => v.surface == surface.raw }) {
+                    bloodward.wayland.reject(mut s, e.client, e.target, bloodward.wl.WP_VIEWPORTER_ERROR_VIEWPORT_EXISTS, c"surface already has a viewport")
+                } else { s.viewporter.objects.insert(id.raw, Viewport { surface: surface.raw }) }
+            },
+        }
+        return
+    }
+    let req = bloodward.wl.WpViewport.decode(e.op, a, b)?
+    if req is .Destroy { gone(mut s, e.iface, e.target); bloodward.wl.Shim.destroy(e.target); return }
+    if !s.viewporter.objects.contains(e.target) {
+        bloodward.wayland.reject(mut s, e.client, e.target, bloodward.wl.WP_VIEWPORT_ERROR_NO_SURFACE, c"viewport has no surface")
+        return
+    }
+    match change(req) {
+        .Some(.Source(src)) => { let _ = s.viewporter.objects.modify(e.target) { v => v.pending.source = src } },
+        .Some(.Destination(dst)) => { let _ = s.viewporter.objects.modify(e.target) { v => v.pending.destination = dst } },
+        .None => bloodward.wayland.reject(mut s, e.client, e.target, bloodward.wl.WP_VIEWPORT_ERROR_BAD_VALUE, c"invalid viewport coordinates or size"),
+    }
+}
+
+fn fault(view: View, pixels: Option<(i32, i32)>, scale: i32) -> Option<u32> {
+    let src = view.source ?? return .None
+    if view.destination.is_none() && (src.width % ONE != 0 || src.height % ONE != 0) {
+        return .Some(bloodward.wl.WP_VIEWPORT_ERROR_BAD_SIZE)
+    }
+    let (w, h) = pixels ?? return .None
+    let (right, bottom) = (src.x.to_i64() + src.width.to_i64(), src.y.to_i64() + src.height.to_i64())
+    if right > w.to_i64() * ONE.to_i64() / scale.to_i64() || bottom > h.to_i64() * ONE.to_i64() / scale.to_i64() {
+        return .Some(bloodward.wl.WP_VIEWPORT_ERROR_OUT_OF_BUFFER)
+    }
+    .None
+}
+
+pub fn pending(s: State, raw: u64) -> (u64, View) {
+    for id in s.objects.keys_view() {
+        let .Some(v) = s.objects.get_cloned(id) else { continue }
+        if v.surface == raw { return (id, v.pending) }
+    }
+    (0, View {})
+}
+
+pub fn validate(mut s: bloodward.wayland.State, client: u64, id: u64, view: View, pixels: Option<(i32, i32)>, scale: i32) -> bool needs { bloodward.wl.Shim } {
+    let code = fault(view, pixels, scale) ?? return true
+    bloodward.wayland.reject(mut s, client, id, code, c"viewport does not fit the committed buffer")
+    false
+}
+
+pub fn View.size(v: View, w: i32, h: i32) -> (i32, i32) {
+    if v.destination is .Some(size) { return size }
+    if v.source is .Some(r) { (r.width / ONE, r.height / ONE) } else { (w, h) }
+}
+
+test "viewport rejects invalid request and commit geometry" {
+    assert change(.SetDestination { width: -1, height: 2 }) == .None
+    assert change(.SetSource { x: -256, y: -256, width: -256, height: -256 }) == .Some(.Source(.None))
+    assert change(.SetSource { x: 0, y: 0, width: 256, height: 0 }) == .None
+    let v = View { source: .Some(.{ x: 128, y: 0, width: 257, height: 256 }) }
+    assert fault(v, .Some((2, 2)), 1) == .Some(bloodward.wl.WP_VIEWPORT_ERROR_BAD_SIZE)
+    v.destination = .Some((30, 30))
+    assert fault(v, .Some((2, 2)), 2) == .Some(bloodward.wl.WP_VIEWPORT_ERROR_OUT_OF_BUFFER)
+    assert fault(v, .Some((2, 2)), 1) == .None && v.size(2, 2) == (30, 30)
 }

@@ -194,13 +194,21 @@ fn parent_for(xs: Vec<Surface>, own: u64, candidate: u64) -> (u64, Option<Fault>
     (candidate, .None)
 }
 
+pub fn schedule_decoration(mut shell: State, top: u64) {
+    if shell.surfaces.find_index({ x => x.role == top }) is .Some(i) { shell.surfaces[i].schedule() }
+}
+
 pub fn on_toplevel(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.XdgToplevel, move req: bloodward.wl.XdgToplevelRequest) needs { bloodward.wl.Shim } {
     let .Some(i) = s.shell.surfaces.find_index { x => x.role == me.raw } else {
         if req is .Destroy { bloodward.wl.Shim.destroy(me.raw) }
         return
     }
     match req {
-        .Destroy => { gone(mut s, bloodward.wl.XDG_TOPLEVEL, me.raw); bloodward.wl.Shim.destroy(me.raw) }
+        .Destroy => {
+            if bloodward.protocols.xdg_decoration.object(s.xdg_decoration, me.raw) is .Some(deco) {
+                bloodward.wayland.reject(mut s, client, deco, bloodward.wl.ZXDG_TOPLEVEL_DECORATION_V1_ERROR_ORPHANED, c"toplevel destroyed before its decoration")
+            } else { gone(mut s, bloodward.wl.XDG_TOPLEVEL, me.raw); bloodward.wl.Shim.destroy(me.raw) }
+        }
         .SetParent { parent } => {
             let candidate = if parent is .Some(h) { h.raw } else { 0 }
             let (p, f) = parent_for(s.shell.surfaces, me.raw, candidate)
@@ -257,6 +265,20 @@ pub fn popup_request(mut s: bloodward.wayland.State, client: u64, me: bloodward.
     }
 }
 
+pub fn parent_layer_popup(mut s: bloodward.wayland.State, client: u64, layer: u64, pop: bloodward.wl.XdgPopup) needs { bloodward.wl.Shim } {
+    let i = s.shell.surfaces.find_index({ x => x.role == pop.raw }) ?? return
+    let x = s.shell.surfaces[i]
+    let p = x.popup ?? return
+    if p.parent != 0 || p.dismissed || x.state != .AwaitingInitialCommit {
+        bloodward.wayland.reject(mut s, client, x.base, bloodward.wl.XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT, c"layer popup already has a parent or was committed")
+        return
+    }
+    p.parent = layer
+    s.shell.surfaces[i].popup = .Some(p)
+}
+
+pub fn dismiss_layer_popups(mut shell: State, raw: u64) needs { bloodward.wl.Shim } { detach(mut shell, raw, 0, 0) }
+
 fn reset(mut x: Surface) {
     x.state = .AwaitingInitialCommit
     x.serials.clear()
@@ -294,6 +316,7 @@ pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodw
     let is_surface = iface == bloodward.wl.XDG_SURFACE
     let .Some(i) = s.shell.surfaces.find_index { x => (if is_surface { x.raw } else { x.role }) == raw } else { return }
     let (h, role, parent) = (s.shell.surfaces[i].raw, s.shell.surfaces[i].role, s.shell.surfaces[i].parent)
+    bloodward.protocols.xdg_decoration.toplevel_gone(mut s.xdg_decoration, role)
     s.shell.tell(i, .Unmap)
     detach(mut s.shell, h, role, parent)
     if is_surface { s.shell.surfaces.retain { x => x.raw != raw } }
@@ -364,11 +387,15 @@ pub fn on_commit(mut s: bloodward.wayland.State, client: u64, surface: u64, buff
     let x = s.shell.surfaces[i]
     let p = bloodward.protocols.xdg_popup.parent_of(x.popup)
     let parent_index = s.shell.surfaces.find_index { y => p != 0 && y.raw == p && y.state != .Unconstructed }
-    let parent_mapped: Option<bool> = if parent_index is .Some(j) { .Some(s.shell.surfaces[j].state is .Mapped(_)) } else { .None }
+    let parent_mapped: Option<bool> = if parent_index is .Some(j) { .Some(s.shell.surfaces[j].state is .Mapped(_)) } else { bloodward.protocols.layer_shell.popup_parent(s.layer_shell, p) }
     let (raw, role, parent) = (x.raw, x.role, x.parent)
-    match commit(mut s.shell.surfaces[i], Commit { buffer: buffer is .Some(_), parent_mapped }) {
-        .Rejected(e) => report(mut s, client, e, c"invalid xdg commit"),
+    let ack = x.pending_ack
+    let outcome = commit(mut s.shell.surfaces[i], Commit { buffer: buffer.is_some(), parent_mapped })
+    if outcome is .Rejected(e) { report(mut s, client, e, c"invalid xdg commit"); return }
+    if ack is .Some(serial) { bloodward.protocols.xdg_decoration.apply(mut s.xdg_decoration, role, serial) }
+    match outcome {
         .Unmap => {
+            bloodward.protocols.xdg_decoration.unmap(mut s.xdg_decoration, role)
             if s.shell.surfaces[i].popup is .None { s.shell.updates.push(Update { view: raw, change: .Unmap }) }
             detach(mut s.shell, raw, role, parent)
         },
@@ -381,7 +408,7 @@ pub fn on_commit(mut s: bloodward.wayland.State, client: u64, surface: u64, buff
             s.shell.note_size(i, buffer)
             if s.shell.surfaces[i].acked is .Some(serial) { s.shell.tell(i, .Commit(serial)) }
         },
-        .Unchanged => {},
+        .Unchanged | .Rejected(_) => {},
     }
 }
 
@@ -406,6 +433,16 @@ pub fn set_states(mut shell: State, state: u64 -> ToplevelFlags) {
 }
 
 /// Render origin is relative to the client's committed window geometry.
+/// The decoration preference a tree view should use for its frame/geometry policy.
+/// Modern decorations take precedence over KDE's legacy per-surface request.
+pub fn decoration_for_view(s: bloodward.wayland.State, view: u64) -> Option<bloodward.protocols.xdg_decoration.Mode> {
+    let x = s.shell.surfaces.find({ x => x.raw == view }) ?? return .None
+    if bloodward.protocols.xdg_decoration.object(s.xdg_decoration, x.role).is_some() {
+        return bloodward.protocols.xdg_decoration.mode(s.xdg_decoration, x.role)
+    }
+    bloodward.protocols.kde_decoration.preference(s.kde_decoration, x.wl)
+}
+
 pub fn render_origin(s: State, view: u64) -> Option<(u64, i32, i32)> {
     let .Some(x) = s.surfaces.find({ x => x.raw == view && x.state is .Mapped(_) }) else { return .None }
     let (left, top) = if x.geometry is .Some(g) { (g.x, g.y) } else { (0i32, 0i32) }
@@ -510,6 +547,10 @@ fn send(mut s: bloodward.wayland.State, j: u64) -> Option<u32> needs { bloodward
         s.shell.surfaces[j].popup = .Some(bloodward.protocols.xdg_popup.clear_token(p))
     } else {
         let top = bloodward.wl.XdgToplevel { raw: x.role }
+        let presentation: bloodward.protocols.xdg_decoration.Presentation = if x.state is .Mapped(_) {
+            if x.flags.tiled { .Tiled } else { .Floating }
+        } else if s.shell.kind(j) == .Normal { .Tiled } else { .Floating }
+        bloodward.protocols.xdg_decoration.configure(mut s.xdg_decoration, top.raw, presentation, c.serial)
         if c.capabilities { top.send_wm_capabilities([3u8, 0, 0, 0]) } // Sway advertises fullscreen only.
         top.send_configure(c.size.0, c.size.1, c.states.view_of())
     }
