@@ -1,12 +1,163 @@
 namespace bloodward.protocols.gamma_control
 
-pub struct State {}
-pub fn State.new() -> State { State {} }
+const MAX_ENTRIES: u32 = 65536
 
-// Register this global only once the handlers are implemented.
-pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {}
+/// The driver restores its identity LUT for Reset; entries are in native channel order.
+pub enum Ramp { Reset, Channels(Vec<u16>) }
+pub struct Change { pub output: u64, pub ramp: Ramp, owner: Option<u64> }
+@derive(Copy) struct Output { size: u32, owner: Option<u64> }
+@derive(Copy) struct Control { output: u64, size: u32 }
+
+pub struct State { outputs: Map<u64, Output>, owners: Map<u64, Control>, changes: Map<u64, Change> }
+pub fn State.new() -> State { .{ outputs: Map.new(), owners: Map.new(), changes: Map.new() } }
+
+pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
+    let _ = bloodward.wl.Shim.global(bloodward.wl.ZWLR_GAMMA_CONTROL_MANAGER_V1, 1, 0)
+}
 pub fn bind(mut s: bloodward.wayland.State, e: bloodward.ffi.Event) needs { bloodward.wl.Shim } {}
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+
+/// Call once when a CRTC's gamma capacity becomes available, and with zero when it goes away.
+/// A change of capacity revokes the old owner's contract.
+pub fn size_changed(mut s: State, output: u64, size: u32) needs { bloodward.wl.Shim } {
+    if s.outputs.lookup(output) is .Some(old) {
+        if old.size == size { return }
+        if old.owner is .Some(raw) { evict(mut s, raw) }
+    }
+    let _ = s.outputs.remove(output)
+    if size == 0 || size > MAX_ENTRIES {
+        let _ = s.changes.remove(output)
+        return
+    }
+    s.outputs.insert(output, Output { size, owner: .None })
+}
+
+fn release(mut s: State, raw: u64) {
+    let .Some(c) = s.owners.remove(raw) else { return }
+    s.outputs.insert(c.output, Output { size: c.size, owner: .None })
+    s.changes.insert(c.output, Change { output: c.output, ramp: .Reset, owner: .None })
+}
+fn evict(mut s: State, raw: u64) needs { bloodward.wl.Shim } {
+    release(mut s, raw)
+    bloodward.wl.ZwlrGammaControlV1 { raw }.send_failed()
+}
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
+    if iface == bloodward.wl.ZWLR_GAMMA_CONTROL_V1 { release(mut s.gamma_control, raw) }
+}
+
+/// Only the newest LUT for each output matters. Drain before committing the frame.
+pub fn take_changes(mut s: State) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for n in s.changes.keys_view().to_vec() {
+        if move s.changes.remove(n) is .Some(change) { out.push(move change) }
+    }
+    out
+}
+
+/// The DRM setter could not honor this control; do not evict a different, newer owner.
+pub fn failed(mut s: State, change: Change) needs { bloodward.wl.Shim } {
+    if change.owner is .Some(raw) && s.owners.lookup(raw) is .Some(_) { evict(mut s, raw) }
+}
+
+fn acquire(mut s: State, me: bloodward.wl.ZwlrGammaControlV1, number: Option<u64>) needs { bloodward.wl.Shim } {
+    let .Some(output) = number else { me.send_failed(); return }
+    let .Some(o) = s.outputs.lookup(output) else { me.send_failed(); return }
+    if o.owner is .Some(_) { me.send_failed(); return }
+    s.outputs.insert(output, Output { owner: .Some(me.raw), ..o })
+    s.owners.insert(me.raw, Control { output, size: o.size })
+    me.send_gamma_size(o.size)
+}
+
+@derive(Copy) enum ReadError { IncorrectLength, Unreadable }
+// ref: wlroots/types/wlr_gamma_control_v1.c:gamma_control_handle_set_gamma
+fn read_ramp(fd: std.os.Fd, size: u32) -> Vec<u16> needs { std.os.Libc } fails { ReadError } {
+    let count = size.to_u64() * 3
+    let length = count * 2
+    let stat = std.sys.stat_meta(fd.fstat() ?? fail .Unreadable)
+    if !(stat.kind is .File) { fail .Unreadable }
+    if stat.len != length { fail .IncorrectLength }
+    let bytes = Vec.zeroed_u8(length)
+    let at = 0u64
+    while at < length {
+        let n = fd.pread(mut bytes[at..length], at) ?? fail .Unreadable
+        if n == 0 { fail .IncorrectLength }
+        at += n
+    }
+    let ramp: Vec<u16> = Vec.with_capacity(count)
+    for i in 0..count { ramp.push(bytes[i * 2].to_u16() | (bytes[i * 2 + 1].to_u16() << 8)) }
+    ramp
+}
+
+fn set_gamma(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, raw_fd: i32) needs { bloodward.wl.Shim, std.os.Libc } {
+    let fd = std.os.from_raw(raw_fd)
+    defer std.os.close_quiet(move fd)
+    let .Some(c) = s.gamma_control.owners.lookup(e.target) else { return }
+    try {
+        let table = read_ramp(fd, c.size)?
+        s.gamma_control.changes.insert(c.output, Change { output: c.output, ramp: .Channels(move table), owner: .Some(e.target) })
+    } catch {
+        ReadError.IncorrectLength => bloodward.wayland.reject(mut s, e.client, e.target, bloodward.wl.ZWLR_GAMMA_CONTROL_V1_ERROR_INVALID_GAMMA, c"incorrect gamma ramp length"),
+        ReadError.Unreadable => evict(mut s.gamma_control, e.target),
+    }
+}
+
 pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs { bloodward.wl.Shim, std.os.Libc } fails { std.Malformed } {
-    bloodward.wayland.unimplemented_request(mut s, e, a)
+    if e.iface == bloodward.wl.ZWLR_GAMMA_CONTROL_MANAGER_V1 {
+        match bloodward.wl.ZwlrGammaControlManagerV1.decode(e.op, a, b)? {
+            .GetGammaControl { id, output } => acquire(mut s.gamma_control, id, s.outputs.bound.lookup(output.raw)),
+            .Destroy => bloodward.wl.Shim.destroy(e.target),
+        }
+        return
+    }
+    match bloodward.wl.ZwlrGammaControlV1.decode(e.op, a, b)? {
+        .SetGamma { fd } => set_gamma(mut s, e, fd),
+        .Destroy => { release(mut s.gamma_control, e.target); bloodward.wl.Shim.destroy(e.target) },
+    }
+}
+
+priv fn lend_ramp(mut s: bloodward.wayland.State, target: u64, bytes: [u8]) needs { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.os.Libc } fails { std.os.Errno, std.Malformed } {
+    let fd = bloodward.wayland.xkb.Xkb.memfd_create(c"gamma-test", 1)?
+    std.os.write_raw_all(fd, bytes)?
+    let batch = bloodward.ffi.Batch.new()
+    batch.push(bloodward.ffi.EV_REQUEST, bloodward.wl.ZWLR_GAMMA_CONTROL_V1, 0, 0, target, [fd.to_u64()], [])
+    request(mut s, batch.events[0], batch.args_of(batch.events[0]), [])?
+    assert (try std.os.Libc.fcntl(fd, 1, 0)).is_err()
+}
+
+test "gamma control is exclusive, closes the ramp fd and resets on eviction" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.os.Libc, std.sys.Host } {
+        let r = bloodward.protocols.output_wire.open()?
+        defer bloodward.protocols.output_wire.close(move r)
+        advertise(mut r.s)
+        let (manager, _) = bloodward.protocols.output_wire.wire_bind(mut r, "zwlr_gamma_control_manager_v1", 1)
+        let output = r.bind("wl_output", 4)
+        size_changed(mut r.s.gamma_control, 1, 1)
+        let control = r.fresh()
+        let initial = r.ask(manager, 0, [control, output])
+        assert bloodward.protocols.output_wire.names(initial) == "$control.0" && initial[0].args[0] == 1
+        let duplicate = r.fresh()
+        assert bloodward.protocols.output_wire.names(r.ask(manager, 0, [duplicate, output])) == "$duplicate.1"
+        // The socket Rig has no fd passing; drive the decoded set_gamma dispatch.
+        let raw = r.s.gamma_control.owners.keys_view()[0]
+        lend_ramp(mut r.s, raw, [1, 2, 3, 4, 5, 6])?
+        let updates = take_changes(mut r.s.gamma_control)
+        assert updates.len() == 1 && updates[0].output == 1
+        assert updates[0].ramp is .Channels(entries) && entries == [0x0201u16, 0x0403, 0x0605].to_vec()
+        failed(mut r.s.gamma_control, updates[0])
+        assert bloodward.protocols.output_wire.names(r.hear()) == "$control.1"
+        let reset = take_changes(mut r.s.gamma_control)
+        assert reset.len() == 1 && reset[0].ramp is .Reset
+        lend_ramp(mut r.s, raw, [1, 2, 3, 4, 5, 6])? // inert resource still owns the received fd
+        assert take_changes(mut r.s.gamma_control).is_empty()
+    }
+}
+
+test "gamma ramps reject both short and overlong regular files" {
+    provide { bloodward.wayland.xkb.Xkb, std.os.Libc } {
+        let raw = bloodward.wayland.xkb.Xkb.memfd_create(c"gamma-size-test", 1)?
+        let fd = std.os.from_raw(raw)
+        defer std.os.close_quiet(move fd)
+        assert (try read_ramp(fd, 1)) is .Err(ReadError.IncorrectLength)
+        std.os.write_raw_all(raw, [1u8, 2, 3, 4, 5, 6, 7])?
+        assert (try read_ramp(fd, 1)) is .Err(ReadError.IncorrectLength)
+    }
 }

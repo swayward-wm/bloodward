@@ -1,12 +1,152 @@
 namespace bloodward.protocols.output_power
 
-pub struct State {}
-pub fn State.new() -> State { State {} }
+@derive(Copy, Eq) pub enum Mode { Off, On }
+fn Mode.decode(raw: u32) -> Option<Mode> {
+    match raw {
+        bloodward.wl.ZWLR_OUTPUT_POWER_V1_MODE_OFF => .Some(.Off),
+        bloodward.wl.ZWLR_OUTPUT_POWER_V1_MODE_ON => .Some(.On),
+        _ => .None,
+    }
+}
+fn Mode.wire(mode: Mode) -> u32 {
+    match mode {
+        .Off => bloodward.wl.ZWLR_OUTPUT_POWER_V1_MODE_OFF,
+        .On => bloodward.wl.ZWLR_OUTPUT_POWER_V1_MODE_ON,
+    }
+}
 
-// Register this global only once the handlers are implemented.
-pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {}
+@derive(Copy) pub struct Change { pub output: u64, pub mode: Mode, control: u64 }
+@derive(Copy) pub enum Outcome { Applied, Failed }
+@derive(Copy) struct Output { mode: Mode, control: Option<u64> }
+pub struct State { outputs: Map<u64, Output>, controls: Map<u64, u64>, changes: Vec<Change> }
+pub fn State.new() -> State { .{ outputs: Map.new(), controls: Map.new(), changes: [] } }
+
+pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
+    let _ = bloodward.wl.Shim.global(bloodward.wl.ZWLR_OUTPUT_POWER_MANAGER_V1, 1, 0)
+}
 pub fn bind(mut s: bloodward.wayland.State, e: bloodward.ffi.Event) needs { bloodward.wl.Shim } {}
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+
+fn release(mut s: State, raw: u64) {
+    let .Some(number) = s.controls.remove(raw) else { return }
+    let .Some(old) = s.outputs.lookup(number) else { return }
+    s.outputs.insert(number, Output { control: .None, ..old })
+}
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
+    if iface == bloodward.wl.ZWLR_OUTPUT_POWER_V1 { release(mut s.output_power, raw) }
+}
+
+/// Report hardware state (including out-of-band changes), or withdraw support on disconnect.
+pub fn changed(mut s: State, number: u64, mode: Option<Mode>) needs { bloodward.wl.Shim } {
+    let old = s.outputs.lookup(number)
+    let control: Option<u64> = if old is .Some(o) { o.control } else { .None }
+    match mode {
+        .Some(now) => {
+            s.outputs.insert(number, Output { mode: now, control })
+            if control is .Some(raw) && old is .Some(o) && o.mode != now {
+                bloodward.wl.ZwlrOutputPowerV1 { raw }.send_mode(now.wire())
+            }
+        },
+        .None => {
+            if control is .Some(raw) { fail_control(mut s, raw) }
+            let _ = s.outputs.remove(number)
+            s.changes.retain { c => c.output != number }
+        },
+    }
+}
+fn fail_control(mut s: State, raw: u64) needs { bloodward.wl.Shim } {
+    release(mut s, raw)
+    bloodward.wl.ZwlrOutputPowerV1 { raw }.send_failed()
+}
+
+/// Drain on the backend turn. DPMS must not change the logical workspace layout.
+pub fn take_changes(mut s: State) -> Vec<Change> { std.mem.take(mut s.changes) }
+pub fn complete(mut s: State, change: Change, outcome: Outcome) needs { bloodward.wl.Shim } {
+    let .Some(output) = s.outputs.lookup(change.output) else { return }
+    match outcome {
+        .Applied => changed(mut s, change.output, .Some(change.mode)),
+        .Failed => { if output.control == .Some(change.control) { fail_control(mut s, change.control) } },
+    }
+}
+
+// ref: wlroots/types/wlr_output_power_management_v1.c:output_power_manager_get_output_power
+fn acquire(mut s: State, control: bloodward.wl.ZwlrOutputPowerV1, number: Option<u64>) needs { bloodward.wl.Shim } {
+    let .Some(n) = number else { control.send_failed(); return }
+    let .Some(o) = s.outputs.lookup(n) else { control.send_failed(); return }
+    if o.control is .Some(_) { control.send_failed(); return }
+    s.outputs.insert(n, Output { control: .Some(control.raw), ..o })
+    s.controls.insert(control.raw, n)
+    control.send_mode(o.mode.wire())
+}
+
 pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs { bloodward.wl.Shim, std.os.Libc } fails { std.Malformed } {
-    bloodward.wayland.unimplemented_request(mut s, e, a)
+    if e.iface == bloodward.wl.ZWLR_OUTPUT_POWER_MANAGER_V1 {
+        match bloodward.wl.ZwlrOutputPowerManagerV1.decode(e.op, a, b)? {
+            .GetOutputPower { id, output } => acquire(mut s.output_power, id, s.outputs.bound.lookup(output.raw)),
+            .Destroy => bloodward.wl.Shim.destroy(e.target),
+        }
+        return
+    }
+    match bloodward.wl.ZwlrOutputPowerV1.decode(e.op, a, b)? {
+        .SetMode { mode } => {
+            let .Some(output) = s.output_power.controls.lookup(e.target) else { return }
+            let .Some(next) = Mode.decode(mode) else {
+                bloodward.wayland.reject(mut s, e.client, e.target, bloodward.wl.ZWLR_OUTPUT_POWER_V1_ERROR_INVALID_MODE, c"invalid power mode")
+                return
+            }
+            s.output_power.changes.retain { queued => queued.output != output }
+            if s.output_power.outputs.lookup(output) is .Some(now) && now.mode != next {
+                s.output_power.changes.push(.{ output, mode: next, control: e.target })
+            }
+        },
+        .Destroy => { release(mut s.output_power, e.target); bloodward.wl.Shim.destroy(e.target) },
+    }
+}
+
+test "output power keeps a queued mode change after control destroy" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = bloodward.protocols.output_wire.open()?
+        defer bloodward.protocols.output_wire.close(move r)
+        advertise(mut r.s)
+        let (manager, _) = bloodward.protocols.output_wire.wire_bind(mut r, "zwlr_output_power_manager_v1", 1)
+        let output = r.bind("wl_output", 4)
+        changed(mut r.s.output_power, 1, .Some(.On))
+        let control = r.make(manager, 0, [output])
+        assert r.ask(control, 0, [0]).is_empty()
+        let _ = r.ask(control, 1, [])
+        let requests = take_changes(mut r.s.output_power)
+        assert requests.len() == 1 && requests[0].output == 1 && requests[0].mode == .Off
+        complete(mut r.s.output_power, requests[0], .Applied)
+        assert !r.hear().any({ e => e.object == control })
+
+        let next = r.fresh()
+        let initial = r.ask(manager, 0, [next, output])
+        assert initial.any({ e => e.object == next && e.op == 0 && e.args[0] == 0 })
+        assert r.ask(next, 0, [1]).is_empty()
+        changed(mut r.s.output_power, 1, .None)
+        assert take_changes(mut r.s.output_power).is_empty()
+    }
+}
+
+test "output power publishes only confirmed modes and fails on disconnect" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = bloodward.protocols.output_wire.open()?
+        defer bloodward.protocols.output_wire.close(move r)
+        advertise(mut r.s)
+        let (manager, _) = bloodward.protocols.output_wire.wire_bind(mut r, "zwlr_output_power_manager_v1", 1)
+        let output = r.bind("wl_output", 4)
+        changed(mut r.s.output_power, 1, .Some(.On))
+        let control = r.fresh()
+        let initial = r.ask(manager, 0, [control, output])
+        assert bloodward.protocols.output_wire.names(initial) == "$control.0" && initial[0].args[0] == 1
+        assert r.ask(control, 0, [0]).is_empty()
+        let requests = take_changes(mut r.s.output_power)
+        assert requests.len() == 1 && requests[0].output == 1 && requests[0].mode == .Off
+        complete(mut r.s.output_power, requests[0], .Applied)
+        let applied = r.hear()
+        assert bloodward.protocols.output_wire.names(applied) == "$control.0" && applied[0].args[0] == 0
+        assert r.s.outputs.list.len() == 1
+        changed(mut r.s.output_power, 1, .None)
+        assert bloodward.protocols.output_wire.names(r.hear()) == "$control.1"
+        assert r.ask(control, 0, [1]).is_empty() && take_changes(mut r.s.output_power).is_empty()
+    }
 }

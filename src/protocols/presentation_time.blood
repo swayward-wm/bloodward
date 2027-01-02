@@ -1,12 +1,171 @@
 namespace bloodward.protocols.presentation_time
 
-pub struct State {}
-pub fn State.new() -> State { State {} }
+@derive(Copy) pub struct Timestamp { pub seconds: u64, pub nanoseconds: u32 }
+@derive(Copy) pub struct Present {
+    pub timestamp: Timestamp
+    pub refresh_ns: u32
+    pub sequence: u64
+    /// wp_presentation_feedback.kind bits, as guaranteed by the completion source.
+    pub flags: u32
+}
+@derive(Copy, Eq) pub struct Sample { pub surface: u64, pub revision: u64 }
+@derive(Copy) pub enum Commit { Visible(u64), Unmapped }
+@derive(Copy) enum Phase { Pending, Committed(u64), Sampled { output: u64, revision: u64 } }
+@derive(Copy) struct Feedback { client: u64, surface: u64, phase: Phase }
+@derive(Copy) struct Output { client: u64, number: u64, object: bloodward.wl.WlOutput }
+@derive(Copy) enum Tracking { Unavailable, Active }
 
-// Register this global only once the handlers are implemented.
-pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {}
-pub fn bind(mut s: bloodward.wayland.State, e: bloodward.ffi.Event) needs { bloodward.wl.Shim } {}
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+pub struct State { tracking: Tracking, feedback: Map<u64, Feedback>, outputs: Vec<Output> }
+pub fn State.new() -> State { .{ tracking: .Unavailable, feedback: Map.new(), outputs: [] } }
+
+/// Enable only once the compositor and presentation source drive the hooks below.
+pub fn enable(mut s: State) { s.tracking = .Active }
+
+pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
+    let _ = bloodward.wl.Shim.global(bloodward.wl.WP_PRESENTATION, 2, 0)
+}
+pub fn bind(mut s: bloodward.wayland.State, e: bloodward.ffi.Event) needs { bloodward.wl.Shim } {
+    bloodward.wl.WpPresentation { raw: e.target }.send_clock_id(1) // CLOCK_MONOTONIC on Linux
+}
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
+    if iface == bloodward.wl.WP_PRESENTATION_FEEDBACK { let _ = s.presentation_time.feedback.remove(raw) }
+}
+
+pub fn output_bound(mut s: State, number: u64, client: u64, object: bloodward.wl.WlOutput) {
+    s.outputs.push(.{ client, number, object })
+}
+pub fn output_gone(mut s: State, object: bloodward.wl.WlOutput) { s.outputs.retain { o => o.object != object } }
+
+fn discard(mut s: State, raw: u64) needs { bloodward.wl.Shim } {
+    let _ = s.feedback.remove(raw)
+    bloodward.wl.WpPresentationFeedback { raw }.send_discarded()
+    bloodward.wl.Shim.destroy(raw)
+}
+
+/// Call for the effective surface commit, not for a cached synchronized subsurface commit.
+/// The revision is per commit, even when no new wl_buffer was attached.
+pub fn committed(mut s: State, surface: u64, commit: Commit) needs { bloodward.wl.Shim } {
+    for raw in s.feedback.keys_view().to_vec() {
+        let .Some(f) = s.feedback.lookup(raw) else { continue }
+        if f.surface != surface { continue }
+        match (f.phase, commit) {
+            (.Pending, .Visible(revision)) => s.feedback.insert(raw, Feedback { phase: .Committed(revision), ..f }),
+            (.Sampled { .. }, _) => {},
+            _ => discard(mut s, raw),
+        }
+    }
+}
+
+/// Call when a frame is queued, before another surface commit can supersede its samples.
+// ref: wlroots/types/wlr_presentation_time.c:wlr_presentation_surface_sampled
+pub fn sampled(mut s: State, output: u64, samples: [Sample]) {
+    s.feedback.for_each_mut { _, mut f =>
+        if f.phase is .Committed(revision) && includes(samples, Sample { surface: f.surface, revision }) {
+            f.phase = .Sampled { output, revision }
+        }
+    }
+}
+
+/// Call after a successful presentation, with only the surface commits sampled by that frame.
+pub fn presented(mut s: State, output: u64, samples: [Sample], info: Present) needs { bloodward.wl.Shim } {
+    for raw in s.feedback.keys_view().to_vec() {
+        let .Some(f) = s.feedback.lookup(raw) else { continue }
+        let .Sampled { output: queued, revision } = f.phase else { continue }
+        if queued != output || !includes(samples, Sample { surface: f.surface, revision }) { continue }
+        let me = bloodward.wl.WpPresentationFeedback { raw }
+        for o in s.outputs { if o.number == output && o.client == f.client { me.send_sync_output(o.object) } }
+        let (secs, seq) = (info.timestamp.seconds, info.sequence)
+        me.send_presented((secs >> 32).to_u32(), secs.to_u32(), info.timestamp.nanoseconds, info.refresh_ns,
+            (seq >> 32).to_u32(), seq.to_u32(), info.flags)
+        let _ = s.feedback.remove(raw)
+        bloodward.wl.Shim.destroy(raw)
+    }
+}
+
+/// Call when the output's one in-flight frame fails to present.
+pub fn failed(mut s: State, output: u64) needs { bloodward.wl.Shim } {
+    for raw in s.feedback.keys_view().to_vec() {
+        if s.feedback.lookup(raw) is .Some(f) && f.phase is .Sampled { output: queued, .. } && queued == output {
+            discard(mut s, raw)
+        }
+    }
+}
+
+/// Remove the physical/logical output, not just an individual wl_output binding.
+pub fn output_removed(mut s: State, output: u64) needs { bloodward.wl.Shim } {
+    failed(mut s, output)
+    s.outputs.retain { o => o.number != output }
+}
+
+fn includes(samples: [Sample], key: Sample) -> bool {
+    for sample in samples { if sample == key { return true } }
+    false
+}
+
+/// Discard pending and unsampled committed feedback. A queued frame owns its sampled feedback.
+pub fn surface_gone(mut s: State, surface: u64) needs { bloodward.wl.Shim } {
+    for raw in s.feedback.keys_view().to_vec() {
+        if s.feedback.lookup(raw) is .Some(f) && f.surface == surface && !(f.phase is .Sampled { .. }) { discard(mut s, raw) }
+    }
+}
+
 pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs { bloodward.wl.Shim, std.os.Libc } fails { std.Malformed } {
-    bloodward.wayland.unimplemented_request(mut s, e, a)
+    match bloodward.wl.WpPresentation.decode(e.op, a, b)? {
+        .Destroy => bloodward.wl.Shim.destroy(e.target),
+        .Feedback { surface, callback } => {
+            if s.presentation_time.tracking is .Unavailable || bloodward.wayland.compositor.client_of(s.surfaces, surface.raw) != .Some(e.client) {
+                discard(mut s.presentation_time, callback.raw)
+                return
+            }
+            s.presentation_time.feedback.insert(callback.raw, Feedback { client: e.client, surface: surface.raw, phase: .Pending })
+        },
+    }
+}
+
+test "presentation reports only the sampled surface commit and discards superseded feedback" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = bloodward.protocols.output_wire.open()?
+        defer bloodward.protocols.output_wire.close(move r)
+        advertise(mut r.s)
+        let (manager, clock) = bloodward.protocols.output_wire.wire_bind(mut r, "wp_presentation", 2)
+        assert bloodward.protocols.output_wire.names(clock) == "$manager.0" && clock[0].args[0] == 1
+        enable(mut r.s.presentation_time)
+        let compositor = r.bind("wl_compositor", 6)
+        let output = r.bind("wl_output", 4)
+        let surface = r.make(compositor, 0)
+        let raw = r.surface().raw
+        let client = bloodward.wayland.compositor.client_of(r.s.surfaces, raw) ?? 0
+        output_bound(mut r.s.presentation_time, 1, client, .{ raw: r.s.outputs.bound.keys_view()[0] })
+        let feedback = r.fresh()
+        assert r.ask(manager, 1, [surface, feedback]).is_empty()
+        let info = Present { timestamp: .{ seconds: 0x0000_0001_0000_0002, nanoseconds: 3 }, refresh_ns: 4, sequence: 0x0000_0005_0000_0006, flags: 7 }
+        let frame = [Sample { surface: raw, revision: 42 }]
+        committed(mut r.s.presentation_time, raw, .Visible(42))
+        sampled(mut r.s.presentation_time, 1, frame)
+        committed(mut r.s.presentation_time, raw, .Visible(43))
+        presented(mut r.s.presentation_time, 1, [Sample { surface: raw, revision: 41 }], info)
+        presented(mut r.s.presentation_time, 2, frame, info)
+        assert r.hear().is_empty()
+        presented(mut r.s.presentation_time, 1, frame, info)
+        let result = r.hear()
+        assert bloodward.protocols.output_wire.names(result) == "$feedback.0 $feedback.1 1.1"
+        assert result[0].args[0] == output && result[1].args == [1u32, 2, 3, 4, 5, 6, 7].to_vec()
+        let stale = r.fresh()
+        assert r.ask(manager, 1, [surface, stale]).is_empty()
+        committed(mut r.s.presentation_time, raw, .Visible(43))
+        committed(mut r.s.presentation_time, raw, .Visible(44))
+        assert bloodward.protocols.output_wire.names(r.hear()) == "$stale.2 1.1"
+
+        for revision in [45u64, 46] {
+            let discarded = r.fresh()
+            assert r.ask(manager, 1, [surface, discarded]).is_empty()
+            committed(mut r.s.presentation_time, raw, .Visible(revision))
+            sampled(mut r.s.presentation_time, 1, [Sample { surface: raw, revision }])
+            failed(mut r.s.presentation_time, 2)
+            assert r.hear().is_empty()
+            if revision == 45 { failed(mut r.s.presentation_time, 1) }
+            else { output_removed(mut r.s.presentation_time, 1) }
+            assert bloodward.protocols.output_wire.names(r.hear()) == "$discarded.2 1.1"
+        }
+    }
 }

@@ -1,12 +1,453 @@
 namespace bloodward.protocols.output_management
 
-pub struct State {}
-pub fn State.new() -> State { State {} }
+@derive(Copy, Eq) pub struct Timing { pub width: i32, pub height: i32, pub refresh_mhz: i32 }
+@derive(Copy, Eq) pub enum Preference { Ordinary, Preferred }
+@derive(Copy, Eq) pub struct Mode { pub timing: Timing, pub preference: Preference }
+@derive(Copy, Eq) pub enum AdaptiveSync { Disabled, Enabled }
+@derive(Copy, Eq) pub struct Settings {
+    pub mode: Timing
+    pub position: (i32, i32)
+    /// wl_output.transform value and Wayland 24.8 fixed-point scale, respectively.
+    pub transform: i32
+    pub scale: i32
+    pub adaptive_sync: AdaptiveSync
+}
+@derive(Eq) pub struct Head {
+    pub number: u64
+    pub name: str
+    pub description: str
+    pub physical_mm: (i32, i32)
+    pub make: str
+    pub model: str
+    pub serial_number: Option<str>
+    pub modes: Vec<Mode>
+    pub active: Option<Settings>
+}
 
-// Register this global only once the handlers are implemented.
-pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {}
-pub fn bind(mut s: bloodward.wayland.State, e: bloodward.ffi.Event) needs { bloodward.wl.Shim } {}
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+@derive(Copy) pub enum ModeChoice { Advertised(Timing), Custom(Timing) }
+@derive(Copy) pub struct Edits {
+    pub mode: Option<ModeChoice> = .None
+    pub position: Option<(i32, i32)> = .None
+    pub transform: Option<i32> = .None
+    pub scale: Option<i32> = .None
+    pub adaptive_sync: Option<AdaptiveSync> = .None
+}
+@derive(Copy) pub enum Selection { Disable, Enable(Edits) }
+@derive(Copy, Eq) pub enum Operation { Test, Apply }
+@derive(Copy) pub enum Outcome { Succeeded, Failed, Cancelled }
+
+pub struct Transaction {
+    pub operation: Operation
+    pub heads: Map<u64, Selection>
+    config: u64
+    serial: u32
+}
+
+enum Config { Collecting { serial: u32, heads: Map<u64, Selection> }, Submitted, Cancelled, Used }
+@derive(Copy) struct Child { config: u64, number: Option<u64> }
+@derive(Copy) struct ModeObject { raw: u64, timing: Timing }
+struct HeadObject { number: u64, head: Option<bloodward.wl.ZwlrOutputHeadV1>, modes: Vec<ModeObject> }
+struct Manager { raw: u64, heads: Vec<HeadObject> }
+@derive(Copy) enum Driver { Observer, Configurable }
+
+pub struct State {
+    heads: Vec<Head>
+    managers: Vec<Manager>
+    serial: u32
+    driver: Driver
+    configurations: Map<u64, Config>
+    children: Map<u64, Child>
+    queue: Vec<Transaction>
+}
+pub fn State.new() -> State {
+    .{ heads: [], managers: [], serial: 0, driver: .Observer, configurations: Map.new(), children: Map.new(), queue: [] }
+}
+
+pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
+    let _ = bloodward.wl.Shim.global(bloodward.wl.ZWLR_OUTPUT_MANAGER_V1, 4, 0)
+}
+
+fn from_output(o: bloodward.wayland.output.Output) -> Head {
+    let mode = Timing { width: o.width, height: o.height, refresh_mhz: o.refresh_mhz }
+    .{ number: o.number, name: o.name.clone(), description: o.description.clone(), make: o.make.clone(), model: o.model.clone(),
+       physical_mm: o.physical_mm, serial_number: .None, modes: [Mode { timing: mode, preference: .Preferred }].to_vec(),
+       active: .Some(.{ mode, position: (0, 0), transform: o.transform, scale: std.num.min(o.scale, std.i32.MAX / 256) * 256, adaptive_sync: .Disabled }) }
+}
+fn observe(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
+    if s.output_management.driver is .Observer { publish(mut s.output_management, s.outputs.list.map { o => from_output(o) }) }
+}
+
+fn Settings.send(now: Settings, me: bloodward.wl.ZwlrOutputHeadV1, modes: Vec<ModeObject>) needs { bloodward.wl.Shim } {
+    for m in modes { if m.timing == now.mode { me.send_current_mode(.{ raw: m.raw }); break } }
+    me.send_position(now.position.0, now.position.1)
+    me.send_transform(now.transform)
+    me.send_scale(now.scale)
+    me.send_adaptive_sync(if now.adaptive_sync == .Enabled { bloodward.wl.ZWLR_OUTPUT_HEAD_V1_ADAPTIVE_SYNC_STATE_ENABLED } else { bloodward.wl.ZWLR_OUTPUT_HEAD_V1_ADAPTIVE_SYNC_STATE_DISABLED })
+}
+
+fn describe(head: Head, object: HeadObject) needs { bloodward.wl.Shim } {
+    let .Some(me) = object.head else { return }
+    me.send_enabled(if head.active is .Some(_) { 1 } else { 0 })
+    if head.active is .Some(active) { active.send(me, object.modes) }
+}
+
+fn introduce(mut m: Manager, head: Head) needs { bloodward.wl.Shim } {
+    let raw = bloodward.wl.Shim.create(m.raw, bloodward.wl.ZWLR_OUTPUT_HEAD_V1)
+    if raw == 0 { return }
+    let me = bloodward.wl.ZwlrOutputHeadV1 { raw }
+    bloodward.wl.ZwlrOutputManagerV1 { raw: m.raw }.send_head(me)
+    me.send_name(head.name)
+    me.send_description(head.description)
+    if head.physical_mm.0 > 0 && head.physical_mm.1 > 0 { me.send_physical_size(head.physical_mm.0, head.physical_mm.1) }
+    if head.make != "Unknown" { me.send_make(head.make) }
+    if head.model != "Unknown" { me.send_model(head.model) }
+    if head.serial_number is .Some(serial) { me.send_serial_number(serial) }
+    let object = HeadObject { number: head.number, head: .Some(me), modes: [] }
+    for mode in head.modes {
+        let id = bloodward.wl.Shim.create(raw, bloodward.wl.ZWLR_OUTPUT_MODE_V1)
+        if id == 0 { break }
+        let obj = bloodward.wl.ZwlrOutputModeV1 { raw: id }
+        me.send_mode(obj)
+        obj.send_size(mode.timing.width, mode.timing.height)
+        if mode.timing.refresh_mhz > 0 { obj.send_refresh(mode.timing.refresh_mhz) }
+        if mode.preference is .Preferred { obj.send_preferred() }
+        object.modes.push(.{ raw: id, timing: mode.timing })
+    }
+    describe(head, object)
+    m.heads.push(move object)
+}
+
+// ref: wlroots/types/wlr_output_management_v1.c:head_destroy
+fn finish(h: HeadObject) needs { bloodward.wl.Shim } {
+    // Drop tracking, not the resources: even legacy clients still own these IDs.
+    for m in h.modes { bloodward.wl.ZwlrOutputModeV1 { raw: m.raw }.send_finished() }
+    if h.head is .Some(me) { me.send_finished() }
+}
+
+fn same_identity(old: Head, now: Head) -> bool {
+    old.name == now.name && old.description == now.description && old.physical_mm == now.physical_mm &&
+        old.make == now.make && old.model == now.model && old.serial_number == now.serial_number && old.modes == now.modes
+}
+
+/// Publish after topology changes or a successful Apply. Include disabled heads and all modes;
+/// include the current custom timing as a mode when enabled. Only the backend supplies a snapshot.
+pub fn sync(mut s: State, move heads: Vec<Head>) needs { bloodward.wl.Shim } {
+    s.driver = .Configurable
+    publish(mut s, move heads)
+}
+fn publish(mut s: State, move heads: Vec<Head>) needs { bloodward.wl.Shim } {
+    if s.heads == heads { return }
+    let serial = bloodward.wl.Shim.serial()
+    let old = std.mem.take(mut s.heads)
+    s.serial = serial
+    for m in mut s.managers {
+        m.heads.retain { h => reconcile(h, old, heads) }
+        for head in heads {
+            if !same_head(old, head) { introduce(mut m, head) }
+        }
+        bloodward.wl.ZwlrOutputManagerV1 { raw: m.raw }.send_done(serial)
+    }
+    s.heads = move heads
+}
+fn same_head(old: Vec<Head>, head: Head) -> bool {
+    if old.find({ h => h.number == head.number }) is .Some(was) { return same_identity(was, head) }
+    false
+}
+fn reconcile(h: HeadObject, old: Vec<Head>, heads: Vec<Head>) -> bool needs { bloodward.wl.Shim } {
+    let .Some(now) = heads.find({ a => a.number == h.number }) else { finish(h); return false }
+    let .Some(was) = old.find({ a => a.number == h.number }) else { finish(h); return false }
+    if !same_identity(was, now) { finish(h); return false }
+    if was.active != now.active { describe(now, h) }
+    true
+}
+
+pub fn bind(mut s: bloodward.wayland.State, e: bloodward.ffi.Event) needs { bloodward.wl.Shim } {
+    observe(mut s)
+    if s.output_management.serial == 0 { s.output_management.serial = bloodward.wl.Shim.serial() }
+    let m = Manager { raw: e.target, heads: [] }
+    for head in s.output_management.heads { introduce(mut m, head) }
+    s.output_management.managers.push(move m)
+    bloodward.wl.ZwlrOutputManagerV1 { raw: e.target }.send_done(s.output_management.serial)
+}
+
+fn head_number(s: State, raw: u64) -> Option<u64> {
+    for m in s.managers { for h in m.heads { if h.head is .Some(me) && me.raw == raw { return .Some(h.number) } } }
+    .None
+}
+fn mode_timing(s: State, raw: u64, number: u64) -> Option<Timing> {
+    for m in s.managers {
+        for h in m.heads {
+            if h.number != number { continue }
+            for mode in h.modes { if mode.raw == raw { return .Some(mode.timing) } }
+        }
+    }
+    .None
+}
+
+fn finish_children(mut s: State, config: u64) needs { bloodward.wl.Shim } {
+    for raw in s.children.keys_view().to_vec() {
+        if s.children.lookup(raw) is .Some(c) && c.config == config {
+            let _ = s.children.remove(raw)
+            bloodward.wl.Shim.destroy(raw)
+        }
+    }
+}
+fn release(mut s: State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
+    match iface {
+        bloodward.wl.ZWLR_OUTPUT_MANAGER_V1 => {
+            for m in s.managers { if m.raw == raw { for h in m.heads { finish(h) } } }
+            s.managers.retain { m => m.raw != raw }
+        },
+        bloodward.wl.ZWLR_OUTPUT_HEAD_V1 => {
+            // A mode has its own release request; keep tracking it if only the head was released.
+            for m in mut s.managers { for h in mut m.heads { if h.head is .Some(me) && me.raw == raw { h.head = .None } } }
+        },
+        bloodward.wl.ZWLR_OUTPUT_MODE_V1 => { for m in mut s.managers { for h in mut m.heads { h.modes.retain { o => o.raw != raw } } } },
+        bloodward.wl.ZWLR_OUTPUT_CONFIGURATION_V1 => {
+            let _ = s.configurations.remove(raw)
+            s.queue.retain { t => t.config != raw }
+            finish_children(mut s, raw)
+        },
+        bloodward.wl.ZWLR_OUTPUT_CONFIGURATION_HEAD_V1 => { let _ = s.children.remove(raw) },
+        _ => {},
+    }
+}
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
+    release(mut s.output_management, iface, raw)
+}
+
+fn report(mut s: State, raw: u64, outcome: Outcome) needs { bloodward.wl.Shim } {
+    s.configurations.insert(raw, if outcome is .Cancelled { .Cancelled } else { .Used })
+    let me = bloodward.wl.ZwlrOutputConfigurationV1 { raw }
+    match outcome { .Succeeded => me.send_succeeded(), .Failed => me.send_failed(), .Cancelled => me.send_cancelled() }
+}
+
+/// Drain and complete on the same backend turn. Do not apply a stale transaction, and for Test
+/// use a capability check or DRM atomic TEST_ONLY, never a state-changing commit.
+/// Call complete before publishing the changed snapshot (which advances the serial).
+pub fn take_transactions(mut s: State) -> Vec<Transaction> {
+    std.mem.take(mut s.queue)
+}
+pub fn current(s: State, t: Transaction) -> bool {
+    t.serial == s.serial && s.configurations.get_view(t.config) is .Some(.Submitted)
+}
+pub fn complete(mut s: State, t: Transaction, outcome: Outcome) needs { bloodward.wl.Shim } {
+    if !(s.configurations.get_view(t.config) is .Some(.Submitted)) { return }
+    report(mut s, t.config, if current(s, t) { outcome } else { Outcome.Cancelled })
+}
+
+fn store_selection(mut s: State, config: u64, number: u64, selection: Selection) {
+    let .Some(.Collecting { serial, heads }) = move s.configurations.remove(config) else { return }
+    heads.insert(number, selection)
+    s.configurations.insert(config, .Collecting { serial, heads: move heads })
+}
+
+fn pick(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, head: u64, child: Option<u64>) needs { bloodward.wl.Shim } {
+    let number = head_number(s.output_management, head)
+    if child is .Some(raw) { s.output_management.children.insert(raw, Child { config: e.target, number }) }
+    let .Some(config) = s.output_management.configurations.get_view(e.target) else { return }
+    if config is .Cancelled { return }
+    let .Collecting { heads, .. } = config else {
+        bloodward.wayland.reject(mut s, e.client, e.target, bloodward.wl.ZWLR_OUTPUT_CONFIGURATION_V1_ERROR_ALREADY_USED, c"configuration already used")
+        return
+    }
+    let .Some(n) = number else { return }
+    if heads.lookup(n) is .Some(_) {
+        bloodward.wayland.reject(mut s, e.client, e.target, bloodward.wl.ZWLR_OUTPUT_CONFIGURATION_V1_ERROR_ALREADY_CONFIGURED_HEAD, c"head already configured")
+        return
+    }
+    store_selection(mut s.output_management, e.target, n, if child is .Some(_) { .Enable(Edits {}) } else { .Disable })
+}
+
+fn submit(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, operation: Operation) needs { bloodward.wl.Shim } {
+    observe(mut s)
+    let .Some(config) = s.output_management.configurations.get_view(e.target) else { return }
+    if config is .Cancelled { return }
+    let .Collecting { serial, heads } = config else {
+        bloodward.wayland.reject(mut s, e.client, e.target, bloodward.wl.ZWLR_OUTPUT_CONFIGURATION_V1_ERROR_ALREADY_USED, c"configuration already used")
+        return
+    }
+    if serial != s.output_management.serial {
+        finish_children(mut s.output_management, e.target)
+        report(mut s.output_management, e.target, .Cancelled)
+        return
+    }
+    if heads.len() != s.output_management.heads.len() {
+        bloodward.wayland.reject(mut s, e.client, e.target, bloodward.wl.ZWLR_OUTPUT_CONFIGURATION_V1_ERROR_UNCONFIGURED_HEAD, c"every head must be configured")
+        return
+    }
+    let proposals = heads.clone()
+    finish_children(mut s.output_management, e.target)
+    if s.output_management.driver is .Observer { report(mut s.output_management, e.target, .Failed); return }
+    s.output_management.configurations.insert(e.target, .Submitted)
+    s.output_management.queue.push(Transaction { config: e.target, serial, operation, heads: move proposals })
+}
+
+@derive(Copy) enum Fault { AlreadySet, Mode, CustomMode, Transform, Scale, AdaptiveSync }
+fn Fault.code(f: Fault) -> u32 {
+    match f {
+        .AlreadySet => bloodward.wl.ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_ALREADY_SET,
+        .Mode => bloodward.wl.ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_INVALID_MODE,
+        .CustomMode => bloodward.wl.ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_INVALID_CUSTOM_MODE,
+        .Transform => bloodward.wl.ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_INVALID_TRANSFORM,
+        .Scale => bloodward.wl.ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_INVALID_SCALE,
+        .AdaptiveSync => bloodward.wl.ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_INVALID_ADAPTIVE_SYNC_STATE,
+    }
+}
+fn edit(s: State, number: u64, old: Edits, req: bloodward.wl.ZwlrOutputConfigurationHeadV1Request) -> Edits fails { Fault } {
+    let p = old
+    match req {
+        .SetMode { mode } => {
+            if p.mode is .Some(_) { fail .AlreadySet }
+            let .Some(timing) = mode_timing(s, mode.raw, number) else { fail .Mode }
+            p.mode = .Some(.Advertised(timing))
+        },
+        .SetCustomMode { width, height, refresh } => {
+            if p.mode is .Some(_) { fail .AlreadySet }
+            if width <= 0 || height <= 0 || refresh < 0 { fail .CustomMode }
+            p.mode = .Some(.Custom(.{ width, height, refresh_mhz: refresh }))
+        },
+        .SetPosition { x, y } => {
+            if p.position is .Some(_) { fail .AlreadySet }
+            p.position = .Some((x, y))
+        },
+        .SetTransform { transform } => {
+            if p.transform is .Some(_) { fail .AlreadySet }
+            if transform < 0 || transform > 7 { fail .Transform }
+            p.transform = .Some(transform)
+        },
+        .SetScale { scale } => {
+            if p.scale is .Some(_) { fail .AlreadySet }
+            if scale <= 0 { fail .Scale }
+            p.scale = .Some(scale)
+        },
+        .SetAdaptiveSync { state } => {
+            if p.adaptive_sync is .Some(_) { fail .AlreadySet }
+            p.adaptive_sync = .Some(match state {
+                bloodward.wl.ZWLR_OUTPUT_HEAD_V1_ADAPTIVE_SYNC_STATE_DISABLED => AdaptiveSync.Disabled,
+                bloodward.wl.ZWLR_OUTPUT_HEAD_V1_ADAPTIVE_SYNC_STATE_ENABLED => AdaptiveSync.Enabled,
+                _ => { fail .AdaptiveSync },
+            })
+        },
+    }
+    p
+}
+fn set_head(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, req: bloodward.wl.ZwlrOutputConfigurationHeadV1Request) needs { bloodward.wl.Shim } {
+    let .Some(c) = s.output_management.children.lookup(e.target) else { return }
+    let .Some(.Collecting { serial, heads }) = s.output_management.configurations.get_view(c.config) else { return }
+    if serial != s.output_management.serial { return } // submit will cancel the stale configuration
+    let .Some(number) = c.number else { return }
+    let .Some(.Enable(edits)) = heads.lookup(number) else { return }
+    let next = try edit(s.output_management, number, edits, req)
+    match next {
+        .Ok(p) => store_selection(mut s.output_management, c.config, number, .Enable(p)),
+        .Err(f) => bloodward.wayland.reject(mut s, e.client, e.target, f.code(), c"invalid output property"),
+    }
+}
+
 pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs { bloodward.wl.Shim, std.os.Libc } fails { std.Malformed } {
-    bloodward.wayland.unimplemented_request(mut s, e, a)
+    match e.iface {
+        bloodward.wl.ZWLR_OUTPUT_MANAGER_V1 => match bloodward.wl.ZwlrOutputManagerV1.decode(e.op, a, b)? {
+            .CreateConfiguration { id, serial } => {
+                observe(mut s)
+                if serial == s.output_management.serial { s.output_management.configurations.insert(id.raw, .Collecting { serial, heads: Map.new() }) }
+                else { report(mut s.output_management, id.raw, .Cancelled) }
+            },
+            .Stop => {
+                bloodward.wl.ZwlrOutputManagerV1 { raw: e.target }.send_finished()
+                gone(mut s, e.iface, e.target)
+                bloodward.wl.Shim.destroy(e.target)
+            },
+        },
+        bloodward.wl.ZWLR_OUTPUT_CONFIGURATION_V1 => match bloodward.wl.ZwlrOutputConfigurationV1.decode(e.op, a, b)? {
+            .EnableHead { id, head } => pick(mut s, e, head.raw, .Some(id.raw)),
+            .DisableHead { head } => pick(mut s, e, head.raw, .None),
+            .Apply => submit(mut s, e, .Apply),
+            .Test => submit(mut s, e, .Test),
+            .Destroy => { gone(mut s, e.iface, e.target); bloodward.wl.Shim.destroy(e.target) },
+        },
+        bloodward.wl.ZWLR_OUTPUT_CONFIGURATION_HEAD_V1 => set_head(mut s, e, bloodward.wl.ZwlrOutputConfigurationHeadV1.decode(e.op, a, b)?),
+        _ => { gone(mut s, e.iface, e.target); bloodward.wl.Shim.destroy(e.target) },
+    }
+}
+
+test "output management keeps finished v1 and v2 object IDs reserved" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = bloodward.protocols.output_wire.open()?
+        defer bloodward.protocols.output_wire.close(move r)
+        advertise(mut r.s)
+        let global = r.hear()[0].args[0]
+        for version in [1u32, 2] {
+            sync(mut r.s.output_management, [from_output(r.s.outputs.list[0])].to_vec())
+            let manager = r.fresh()
+            let args = [global].to_vec()
+            args.append_move(bloodward.protocols.output_wire.words_of("zwlr_output_manager_v1"))
+            args.push(version); args.push(manager)
+            let initial = r.ask(2, 0, args)
+            let head = initial[0].args[0]
+            let mode = initial.find({ e => e.object == head && e.op == 3 }).get()?.args[0]
+
+            let replacement = from_output(r.s.outputs.list[0])
+            replacement.description = "replacement"
+            sync(mut r.s.output_management, [move replacement].to_vec())
+            let events = r.hear()
+            assert events[0].object == mode && events[0].op == 3
+            assert events[1].object == head && events[1].op == 9
+            let new_head = events.find({ e => e.object == manager && e.op == 0 }).get()?.args[0]
+            let new_mode = events.find({ e => e.object == new_head && e.op == 3 }).get()?.args[0]
+            assert new_head != head && new_head != mode && new_mode != head && new_mode != mode
+            let _ = r.ask(manager, 1, [])
+        }
+    }
+}
+
+test "output management sends v4 modes, cancels stale serials and reports backend test and apply" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = bloodward.protocols.output_wire.open()?
+        defer bloodward.protocols.output_wire.close(move r)
+        advertise(mut r.s)
+        sync(mut r.s.output_management, [from_output(r.s.outputs.list[0])].to_vec())
+        let (manager, initial) = bloodward.protocols.output_wire.wire_bind(mut r, "zwlr_output_manager_v1", 4)
+        let head = initial[0].args[0]
+        let mode = initial.find({ e => e.object == head && e.op == 3 }).get()?.args[0]
+        assert initial.any({ e => e.object == mode && e.op == 0 && e.args == [10u32, 10].to_vec() })
+        assert initial.any({ e => e.object == head && e.op == 13 && e.args[0] == 0 })
+        let done = initial[initial.len() - 1]
+        assert done.object == manager && done.op == 1
+        let serial = done.args[0]
+        let stale = r.fresh()
+        assert bloodward.protocols.output_wire.names(r.ask(manager, 0, [stale, serial + 1])) == "$stale.2"
+
+        let config = r.make(manager, 0, [serial])
+        let child = r.make(config, 0, [head])
+        assert r.ask(child, 0, [mode]).is_empty()
+        assert r.ask(child, 2, [(-5i32).to_u32(), 10]).is_empty()
+        assert r.ask(child, 3, [1]).is_empty() && r.ask(child, 4, [384]).is_empty() && r.ask(child, 5, [1]).is_empty()
+        let result = r.ask(config, 3, [])
+        let tx = take_transactions(mut r.s.output_management)
+        assert tx.len() == 1 && tx[0].operation == .Test && current(r.s.output_management, tx[0])
+        assert tx[0].heads.lookup(1) is .Some(.Enable(p)) && p.mode is .Some(.Advertised(_)) && p.position == .Some((-5, 10)) && p.scale == .Some(384) && p.transform == .Some(1) && p.adaptive_sync == .Some(.Enabled)
+        complete(mut r.s.output_management, tx[0], .Succeeded)
+        result.append_move(r.hear())
+        assert bloodward.protocols.output_wire.names(result) == "1.1 $config.0"
+        assert r.s.output_management.heads[0].active is .Some(s) && s.scale == 512
+
+        let apply = r.make(manager, 0, [serial])
+        assert r.ask(apply, 1, [head]).is_empty()
+        assert r.ask(apply, 2, []).is_empty()
+        let tx = take_transactions(mut r.s.output_management)
+        assert tx.len() == 1 && tx[0].operation == .Apply && tx[0].heads.lookup(1) is .Some(.Disable)
+        complete(mut r.s.output_management, tx[0], .Failed)
+        assert bloodward.protocols.output_wire.names(r.hear()) == "$apply.1"
+
+        let raced = r.make(manager, 0, [serial])
+        let child = r.make(raced, 0, [head])
+        sync(mut r.s.output_management, [])
+        let finished = r.hear()
+        assert bloodward.protocols.output_wire.names(finished) == "$mode.3 $head.9 $manager.1"
+        assert r.ask(child, 0, [mode]).is_empty()
+        let cancelled = r.ask(raced, 2, [])
+        assert cancelled.any({ e => e.object == raced && e.op == 2 })
+        assert take_transactions(mut r.s.output_management).is_empty()
+    }
 }
