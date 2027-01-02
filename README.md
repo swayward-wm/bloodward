@@ -50,3 +50,7 @@ nix profile install github:swayward-wm/bloodward#bloodward-as-sway
 ```
 
 For NixOS session setup, manual/prefix installation, config discovery order, `bloodwardmsg` usage, and development commands, see **[docs/INSTALL.md](docs/INSTALL.md)**.
+
+## License
+
+Licensed under [GPL-3.0-or-later](LICENSE).

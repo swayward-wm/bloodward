@@ -149,6 +149,8 @@
       passthru.providedSessions = ["bloodward"];
       meta = {
         description = "Compact, formally verified, drop-in Sway 1.12 replacement written in Blood";
+        homepage = "https://github.com/swayward-wm/bloodward";
+        license = pkgs.lib.licenses.gpl3Plus;
         mainProgram = "bloodward";
         platforms = systems;
       };
