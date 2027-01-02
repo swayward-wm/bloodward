@@ -2,7 +2,7 @@
 // and the common config, IPC and view-rule executor.
 namespace bloodward.command
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "1.12.0-beta.1"
 
 @derive(Copy) pub enum Action { Run, Validate, Version, SocketPath, LayoutTest, Help }
 pub struct Args { action: Action = .Run, config: Option<str> = .None }

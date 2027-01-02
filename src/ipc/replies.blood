@@ -33,7 +33,7 @@ pub fn query(s: bloodward.command.Session, kind: u32, payload: str) -> Option<st
         GET_BAR_CONFIG => bar_config(s.settings, payload),
         GET_VERSION => std.json.encode(Version {
             human_readable: "bloodward ${bloodward.command.VERSION}", variant: "bloodward"
-            major: 0, minor: 1, patch: 0, loaded_config_file_name: s.config_path.clone()
+            major: 1, minor: 12, patch: 0, loaded_config_file_name: s.config_path.clone()
         }),
         GET_BINDING_MODES => std.json.encode(s.modes),
         GET_CONFIG => std.json.encode(ConfigText { config: s.config_text.clone() }),

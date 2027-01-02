@@ -106,7 +106,7 @@
       deps = runtimeDeps pkgs;
     in pkgs.stdenv.mkDerivation {
       pname = "bloodward";
-      version = "0.1.0";
+      version = "1.12.0-beta.1";
       src = pkgs.lib.fileset.toSource {
         root = ./.;
         fileset = pkgs.lib.fileset.unions [./src ./resources ./package.blood ./package.lock];
