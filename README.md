@@ -39,17 +39,19 @@ Bloodward leans hard on Blood's type system, linear resource tracking, explicit 
 
 See the [full ten-spec table](docs/DESIGN.md#formal-verification) and [compatibility scorecard](docs/DESIGN.md#compatibility-scorecard).
 
-## Quick Start
+## Install
+
+Prebuilt `x86_64` packages are published for **Ubuntu 26.04** (APT), **Arch Linux** (Pacman), **Fedora 44/45** (Copr), **Nix / NixOS**, and as `.deb`/`.rpm`/`.pkg.tar.zst` assets on the [Releases page](https://github.com/swayward-wm/bloodward/releases).
 
 ```sh
-# Install bloodward + bloodwardmsg:
+# Nix (bloodward + bloodwardmsg):
 nix profile install github:swayward-wm/bloodward
 
-# Or as a full drop-in providing `sway` and `swaymsg`:
+# Nix drop-in providing `sway` and `swaymsg`:
 nix profile install github:swayward-wm/bloodward#bloodward-as-sway
 ```
 
-For NixOS session setup, manual/prefix installation, config discovery order, `bloodwardmsg` usage, and development commands, see **[docs/INSTALL.md](docs/INSTALL.md)**.
+See **[docs/INSTALL.md](docs/INSTALL.md)** for APT, Pacman, Copr, NixOS session setup, manual/prefix install, config discovery order, `bloodwardmsg` usage, and development commands.
 
 ## License
 

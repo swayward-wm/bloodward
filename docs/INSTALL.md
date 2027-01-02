@@ -1,5 +1,51 @@
 # Installing & Using Bloodward
 
+Prebuilt `x86_64` packages are published for **Ubuntu 26.04** (APT), **Arch Linux** (Pacman), **Fedora 44/45** (Copr), **Nix / NixOS**, and on the [GitHub Releases](https://github.com/swayward-wm/bloodward/releases) page.
+
+## Ubuntu 26.04 (APT)
+
+Signed APT repository (Ubuntu 26.04, `amd64` — requires Wayland 1.24+):
+
+```sh
+curl -fsSL https://martintrojer.github.io/apt/martintrojer.gpg \
+  | sudo tee /usr/share/keyrings/martintrojer.gpg >/dev/null
+
+cat <<'EOF' | sudo tee /etc/apt/sources.list.d/martintrojer.sources >/dev/null
+Types: deb
+URIs: https://martintrojer.github.io/apt
+Suites: stable
+Components: main
+Signed-By: /usr/share/keyrings/martintrojer.gpg
+EOF
+
+sudo apt update
+sudo apt install bloodward
+```
+
+## Arch Linux (Pacman)
+
+Signed Pacman repository (works natively with `pacman`, `paru`, and `yay`):
+
+```sh
+curl -fsSL https://martintrojer.github.io/arch/martintrojer.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key 93E2ECB818B105C553936FE2D588210C663CD427
+
+cat <<'EOF' | sudo tee -a /etc/pacman.conf >/dev/null
+
+[martintrojer]
+Server = https://martintrojer.github.io/arch/$arch
+EOF
+
+sudo pacman -Syu bloodward
+```
+
+## Fedora 44 / 45 (Copr)
+
+```sh
+sudo dnf copr enable martintrojer/bloodward
+sudo dnf install bloodward
+```
+
 ## Nix / NixOS
 
 Install the compositor and `bloodwardmsg` client into your profile:
