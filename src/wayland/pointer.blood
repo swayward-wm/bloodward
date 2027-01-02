@@ -40,6 +40,7 @@ priv fn Wheel.turn(mut w: Wheel, value120: i32, value: f64) -> Click {
 @derive(Copy, Eq) pub enum Cursor {
     Default
     Hidden
+    Shape(bloodward.protocols.cursor_shape.Shape)
     /// `base` is the surface's offset when the hotspot was set. See `hotspot`.
     Image { surface: bloodward.wl.WlSurface, x: i32, y: i32, base: (i32, i32) }
 }
@@ -48,6 +49,8 @@ pub struct State {
     objects: Vec<bloodward.wayland.seat.Object> = []
     focus: Option<bloodward.wayland.seat.Focus> = .None
     at: (i32, i32) = origin() // in the focus, as last sent
+    /// The serial of the last `enter` that the focus got. The client names it to set a cursor shape.
+    entered: u32 = 0
     held: Vec<Held> = []
     grab: Option<Grab> = .None
     wheels: [Wheel; 2] = [Wheel {}, Wheel {}]
@@ -65,7 +68,8 @@ pub fn create(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlPo
     s.pointer.objects.push(.{ raw: me.raw, client })
     let .Some(f) = focus else { return }
     if f.client != client { return }
-    me.send_enter(s.seat.serial_for(client), f.surface, s.pointer.at.0, s.pointer.at.1)
+    s.pointer.entered = s.seat.serial_for(client)
+    me.send_enter(s.pointer.entered, f.surface, s.pointer.at.0, s.pointer.at.1)
     me.send_frame()
 }
 
@@ -110,11 +114,11 @@ pub fn enter(mut s: bloodward.wayland.State, surface: Option<bloodward.wl.WlSurf
     let .Some(f) = next else { return }
     s.pointer.focus = next
     s.pointer.at = (bloodward.wayland.seat.fixed(x), bloodward.wayland.seat.fixed(y))
-    let serial = s.seat.serial_for(f.client)
+    s.pointer.entered = s.seat.serial_for(f.client)
     for p in s.pointer.objects {
         if p.client != f.client { continue }
         let me = bloodward.wl.WlPointer { raw: p.raw }
-        me.send_enter(serial, f.surface, s.pointer.at.0, s.pointer.at.1)
+        me.send_enter(s.pointer.entered, f.surface, s.pointer.at.0, s.pointer.at.1)
         me.send_frame()
     }
 }

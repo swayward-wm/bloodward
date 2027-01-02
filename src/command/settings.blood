@@ -651,7 +651,6 @@ priv fn SessionConfig.device_command(mut c: SessionConfig, name: str, a: [str], 
     if name == "seat" && a[0] == "-" && reading { return failed("Current seat alias (-) cannot be used in the config") }
     if name == "input" && !reading && one_of(key, "xkb_capslock xkb_numlock") { return failed("Can only be used in config file.") }
     let args = a[2..a.len()]
-    let v = if args.is_empty() { "" } else { std.text.ascii_lower_str(args[0]) }
     let n = args.len()
     let want: CommandArguments = match key {
         "calibration_matrix" => .Exactly(6), "map_to_region" => .Exactly(4), "map_from_region" => .Exactly(2), "tool_mode" | "cursor" => .AtLeast(2)
@@ -659,63 +658,88 @@ priv fn SessionConfig.device_command(mut c: SessionConfig, name: str, a: [str], 
         _ => .AtLeast(1)
     }
     if arity_error(key, want, n) is .Some(why) { return invalid(why) }
-    let valid = if name == "input" {
-        match key {
-            "accel_profile" => n == 1 && one_of(v, "adaptive flat"),
-            "click_method" => n == 1 && one_of(v, "none button_areas clickfinger"),
-            "clickfinger_button_map" | "tap_button_map" => n == 1 && one_of(v, "lrm lmr"),
-            "events" => n >= 1 && (one_of(v, "enabled disabled disabled_on_external_mouse") || (v == "toggle" && !reading)),
-            "drag_lock" => n == 1 && (v == "enabled_sticky" || valid_boolean(v)),
-            "drag" | "dwt" | "dwtp" | "left_handed" | "middle_emulation" | "natural_scroll" | "scroll_button_lock" | "tap" | "xkb_capslock" | "xkb_numlock" => n == 1 && valid_boolean(v),
-            "scroll_method" => n == 1 && one_of(v, "none two_finger edge on_button_down"),
-            "scroll_button" => n == 1 && ((integer(v) ?? -1) >= 0 || one_of(v, "disable none") || args[0].starts_with("BTN_")),
-            "repeat_delay" | "repeat_rate" | "rotation_angle" => n == 1 && (integer(v) ?? -1) >= 0,
-            "calibration_matrix" | "pointer_accel" | "scroll_factor" => {
-                for word in args {
-                    let .Some(f) = (try std.num.parse_f64(word)).ok() else { return invalid("Invalid input $key value") }
-                    if !f.is_finite() || (key == "pointer_accel" && (f < -1.0 || f > 1.0)) || (key == "scroll_factor" && f < 0.0) { return invalid("Invalid input $key value") }
-                }
-                true
-            },
-            "map_from_region" => {
-                let .Some((x1, y1, mm1)) = region_point(args[0]) else { return failed("Invalid top-left coordinates") }
-                let .Some((x2, y2, mm2)) = region_point(args[1]) else { return failed("Invalid bottom-right coordinates") }
-                if x1 > x2 || y1 > y2 { return failed("Invalid rectangle") }
-                if mm1 != mm2 { return failed("Both coordinates must be in the same unit") }
-                true
-            },
-            "map_to_region" => n == 4 && integer(args[0]).is_some() && integer(args[1]).is_some() && (integer(args[2]) ?? 0) > 0 && (integer(args[3]) ?? 0) > 0,
-            "map_to_output" | "xkb_file" | "xkb_layout" | "xkb_model" | "xkb_options" | "xkb_rules" | "xkb_variant" => n == 1,
-            "xkb_switch_layout" => n == 1 && (one_of(v, "next prev") || (integer(v) ?? -1) >= 0),
-            "tool_mode" => n == 2 && one_of(v, "* pen eraser brush pencil airbrush mouse lens tot emr") && one_of(args[1], "absolute relative"),
-            _ => return invalid("Unknown/invalid command '${a[1]}'"),
-        }
-    } else {
-        match key {
-            "attach" => n >= 1,
-            "cursor" => (n == 3 && one_of(v, "move set")) || (n == 2 && one_of(v, "press release")),
-            "fallback" => n == 1 && valid_boolean(v),
-            "hide_cursor" => (n == 1 && integer(v).is_some()) || (n == 2 && v == "when-typing" && valid_boolean(args[1])),
-            "idle_inhibit" | "idle_wake" => {
-                for source in args { if !one_of(std.text.ascii_lower_str(source), "keyboard pointer touch tablet_pad tablet_tool switch") { return invalid("Invalid idle source '$source'") } }
-                n != 0
-            },
-            "keyboard_grouping" => n == 1 && one_of(v, "none smart"),
-            "pointer_constraint" => n == 1 && one_of(v, "enable disable escape"),
-            "shortcuts_inhibitor" => n == 1 && one_of(v, "enable disable deactivate"),
-            "xcursor_theme" => n == 1 || (n == 2 && (integer(args[1]) ?? 0) > 0),
-            _ => return invalid("Unknown/invalid command '${a[1]}'"),
-        }
+    if name == "input" {
+        let i = c.inputs.find_index({ x => x.selector == a[0] }) ?? c.inputs.len()
+        let next = if i < c.inputs.len() { c.inputs[i].clone() } else { InputConfig { selector: a[0].clone() } }
+        next.set_input(a[1], args, reading) catch { why => return refusal(why) }
+        if i < c.inputs.len() { c.inputs[i] = move next } else { c.inputs.push(move next) }
+        return done()
+    }
+    let v = std.text.ascii_lower_str(args[0])
+    let valid = match key {
+        "attach" => n >= 1,
+        "cursor" => (n == 3 && one_of(v, "move set")) || (n == 2 && one_of(v, "press release")),
+        "fallback" => n == 1 && valid_boolean(v),
+        "hide_cursor" => (n == 1 && integer(v).is_some()) || (n == 2 && v == "when-typing" && valid_boolean(args[1])),
+        "idle_inhibit" | "idle_wake" => {
+            for source in args { if !one_of(std.text.ascii_lower_str(source), "keyboard pointer touch tablet_pad tablet_tool switch") { return invalid("Invalid idle source '$source'") } }
+            n != 0
+        },
+        "keyboard_grouping" => n == 1 && one_of(v, "none smart"),
+        "pointer_constraint" => n == 1 && one_of(v, "enable disable escape"),
+        "shortcuts_inhibitor" => n == 1 && one_of(v, "enable disable deactivate"),
+        "xcursor_theme" => n == 1 || (n == 2 && (integer(args[1]) ?? 0) > 0),
+        _ => return invalid("Unknown/invalid command '${a[1]}'"),
     }
     if !valid { return invalid("Invalid $name $key command") }
-    if name == "input" && key == "xkb_switch_layout" { return done() } // no keyboard devices in headless
-    if (name == "input" && key == "events" && v == "toggle") ||
-        (name == "seat" && (key == "cursor" || v == "escape" || v == "deactivate")) {
-        return failed("$name $key requires a live input backend")
-    }
-    let value = join_words(args)
-    if name == "input" { store_device(mut c.inputs, a[0], key, value) } else { store_device(mut c.seats, a[0], key, value) }
+    if key == "cursor" || v == "escape" || v == "deactivate" { return failed("$name $key requires a live input backend") }
+    store_device(mut c.seats, a[0], key, join_words(args))
     done()
+}
+
+priv const INPUT_BOOLEANS: str = "drag dwt dwtp left_handed middle_emulation natural_scroll scroll_button_lock tap xkb_capslock xkb_numlock"
+/// Sets what one `input` command says. A refused one may leave anything in `c`.
+/// ref: sway/commands/input/*.c
+priv fn InputConfig.set_input(mut c: InputConfig, name: str, args: [str], reading: bool) fails { bloodward.tree.Refused } {
+    let key = std.text.ascii_lower_str(name)
+    let bad = bloodward.tree.Refused.Invalid("Invalid input $key command")
+    let (word, v) = (args[0].clone(), std.text.ascii_lower_str(args[0]))
+    if args.len() != 1 && one_of(key, "accel_profile click_method clickfinger_button_map tap_button_map drag_lock scroll_method scroll_button rotation_angle xkb_file xkb_layout xkb_model xkb_options xkb_rules xkb_variant $INPUT_BOOLEANS") { fail bad }
+    if one_of(key, INPUT_BOOLEANS) && !valid_boolean(v) { fail bad }
+    let on = Option.Some(boolean(v, !key.starts_with("xkb_"))) // `toggle` is as if it were on, or a lock off
+    let number = integer(v) ?? -1
+    if one_of(key, "repeat_delay repeat_rate rotation_angle") && number < 0 { fail bad }
+    match key {
+        "events" => c.events = .Some(match v {
+            "enabled" => .Enabled, "disabled" => .Disabled, "disabled_on_external_mouse" => .DisabledOnExternalMouse
+            "toggle" if !reading => fail bloodward.tree.Refused.Failure("input events requires a live input backend"), _ => fail bad
+        }),
+        "tap" => c.tap = on, "drag" => c.drag = on, "natural_scroll" => c.natural_scroll = on, "left_handed" => c.left_handed = on, "middle_emulation" => c.middle_emulation = on,
+        "scroll_button_lock" => c.scroll_button_lock = on, "dwt" => c.dwt = on, "dwtp" => c.dwtp = on, "xkb_capslock" => c.xkb_capslock = on, "xkb_numlock" => c.xkb_numlock = on,
+        "tap_button_map" => c.tap_button_map = .Some(finger_buttons(v) ?? fail bad), "clickfinger_button_map" => c.clickfinger_button_map = .Some(finger_buttons(v) ?? fail bad),
+        "drag_lock" => c.drag_lock = .Some(if v == "enabled_sticky" { .Sticky } else if !valid_boolean(v) { fail bad } else if on == .Some(true) { .Timeout } else { .Off }),
+        "accel_profile" => c.accel_profile = .Some(match v { "flat" => .Flat, "adaptive" => .Adaptive, _ => fail bad }),
+        "click_method" => c.click_method = .Some(match v { "none" => .None, "button_areas" => .ButtonAreas, "clickfinger" => .Clickfinger, _ => fail bad }),
+        "scroll_method" => c.scroll_method = .Some(match v { "none" => .None, "two_finger" => .TwoFinger, "edge" => .Edge, "on_button_down" => .OnButtonDown, _ => fail bad }),
+        "scroll_button" => {
+            let button = if one_of(v, "disable none") { 0u32 } else { button_by_name(word)? ?? button_by_code(word)? }
+            if button >= 768 && button <= 771 { fail .Invalid("X11 axis buttons are not supported for scroll_button") }
+            c.scroll_button = .Some(button)
+        },
+        "pointer_accel" => c.pointer_accel = .Some(decimal(key, word, -1.0, 1.0)?), "scroll_factor" => c.scroll_factor = .Some(decimal(key, word, 0.0, std.f64.MAX)?),
+        "repeat_delay" => c.repeat_delay = .Some(number), "repeat_rate" => c.repeat_rate = .Some(number), "rotation_angle" => c.rotation_angle = .Some(number.cast_unsigned()),
+        "map_to_output" => c.mapped_to = .Some(if word == "*" { .Layout } else { .Output(word) }),
+        "xkb_file" => c.xkb_file = .Some(word), "xkb_rules" => c.xkb_rules = .Some(word), "xkb_model" => c.xkb_model = .Some(word),
+        "xkb_layout" => c.xkb_layout = .Some(word), "xkb_variant" => c.xkb_variant = .Some(word), "xkb_options" => c.xkb_options = .Some(word),
+        // The rest is checked, but has no effect yet, so nothing keeps it.
+        "calibration_matrix" => for each in args { let _ = decimal(key, each, std.f64.MIN, std.f64.MAX)? },
+        "map_from_region" => {
+            let .Some((x1, y1, mm1)) = region_point(args[0]) else { fail .Failure("Invalid top-left coordinates") }
+            let .Some((x2, y2, mm2)) = region_point(args[1]) else { fail .Failure("Invalid bottom-right coordinates") }
+            if x1 > x2 || y1 > y2 { fail .Failure("Invalid rectangle") }
+            if mm1 != mm2 { fail .Failure("Both coordinates must be in the same unit") }
+        },
+        "map_to_region" => if integer(args[0]) is .None || integer(args[1]) is .None || (integer(args[2]) ?? 0) <= 0 || (integer(args[3]) ?? 0) <= 0 { fail bad },
+        "xkb_switch_layout" => if !one_of(v, "next prev") && number < 0 { fail bad },
+        "tool_mode" => if args.len() != 2 || !one_of(v, "* pen eraser brush pencil airbrush mouse lens tot emr") || !one_of(args[1], "absolute relative") { fail bad },
+        _ => fail bloodward.tree.Refused.Invalid("Unknown/invalid command '$name'"),
+    }
+}
+priv fn finger_buttons(value: str) -> Option<FingerButtons> { match value { "lrm" => .Some(.LeftRightMiddle), "lmr" => .Some(.LeftMiddleRight), _ => .None } }
+priv fn decimal(key: str, word: str, low: f64, high: f64) -> f64 fails { bloodward.tree.Refused } {
+    let f = std.num.parse_f64(word) catch { _ => fail bloodward.tree.Refused.Invalid("Invalid input $key value") }
+    if !(f >= low && f <= high) { fail bloodward.tree.Refused.Invalid("Invalid input $key value") } // nor is NaN
+    f
 }
 priv fn region_point(word: str) -> Option<(f64, f64, bool)> {
     let mm = word.ends_with("mm")
@@ -737,7 +761,7 @@ priv fn store_device(mut configs: Vec<DeviceConfig>, selector: str, key: str, va
     let i = configs.len()
     for k in 0..configs.len() { if configs[k].selector == selector { i = k; break } }
     if i == configs.len() { configs.push(DeviceConfig { selector: selector.clone() }) }
-    if key == "attach" || key == "tool_mode" { configs[i].settings.push((key.clone(), value.clone())) }
+    if key == "attach" { configs[i].settings.push((key.clone(), value.clone())) }
     else { put_setting(mut configs[i].settings, key, value) }
 }
 
@@ -778,6 +802,39 @@ test "command settings parse into typed options, and a refused one changes nothi
     }
     assert c.options.tiling_drag_threshold == std.i32.MAX && c.options.urgent_timeout == std.i32.MAX && c.options.floating_maximum == .{ width: std.i32.MAX, height: std.i32.MIN }
     assert c.options.mouse_warping is .Container && c.options.colors.focused == ClientColors {}.focused && c.gaps_outer == .{}
+}
+
+test "command input settings parse into typed fields, and a refused one changes nothing" {
+    let (c, bar) = (SessionConfig {}, Option<u64>.None)
+    let want = InputConfig {
+        selector: "*", events: .Some(.DisabledOnExternalMouse), tap: .Some(true), tap_button_map: .Some(.LeftMiddleRight), drag: .Some(false), drag_lock: .Some(.Sticky), pointer_accel: .Some(-0.5)
+        accel_profile: .Some(.Flat), natural_scroll: .Some(true), left_handed: .Some(false), middle_emulation: .Some(true), click_method: .Some(.Clickfinger), clickfinger_button_map: .Some(.LeftRightMiddle)
+        scroll_method: .Some(.OnButtonDown), scroll_button: .Some(275), scroll_button_lock: .Some(true), scroll_factor: .Some(1.5), dwt: .Some(false), dwtp: .Some(true), rotation_angle: .Some(90)
+        mapped_to: .Some(.Output("DP-1")), repeat_rate: .Some(0), repeat_delay: .Some(200), xkb_file: .Some("/K"), xkb_rules: .Some("evdev"), xkb_model: .Some("pc105"), xkb_layout: .Some("us,de"), xkb_variant: .Some(",nodeadkeys")
+        xkb_options: .Some("srvrkeys:none"), xkb_capslock: .Some(false), xkb_numlock: .Some(true)
+    }
+    for line in [
+        "events Disabled_on_external_mouse", "TAP enabled", "tap_button_map lmr", "drag toggle", "drag_lock enabled_sticky", "pointer_accel -0.5", "accel_profile flat", "natural_scroll yes", "left_handed off"
+        "middle_emulation on", "click_method clickfinger", "clickfinger_button_map LRM", "scroll_method on_button_down", "scroll_button BTN_SIDE", "scroll_button_lock 1", "scroll_factor 1.5", "dwt false", "dwtp true"
+        "rotation_angle 90", "map_to_output DP-1", "repeat_rate 0", "repeat_delay 200", "xkb_file /K", "xkb_rules evdev", "xkb_model pc105", "xkb_layout us,de", "xkb_variant ,nodeadkeys"
+        "xkb_options srvrkeys:none", "xkb_capslock no", "xkb_numlock toggle"
+        // Fine, but without effect.
+        "calibration_matrix 1 0 0 0 1 0", "map_to_region 0 0 10 10", "map_from_region 0x0 1x1", "tool_mode pen relative", "xkb_switch_layout next"
+    ] { assert c.configure_setting("input", raw_words("* $line"), mut bar, true).success }
+    assert c.inputs.len() == 1 && c.inputs[0] == want
+    for (line, why) in [
+        ("tap maybe", "!Invalid input tap command"), ("dwt on off", "!Invalid input dwt command"), ("events sometimes", "!Invalid input events command"), ("events toggle", "input events requires a live input backend")
+        ("drag_lock sticky", "!Invalid input drag_lock command"), ("accel_profile fast", "!Invalid input accel_profile command"), ("click_method tap", "!Invalid input click_method command"), ("scroll_method wheel", "!Invalid input scroll_method command")
+        ("tap_button_map rlm", "!Invalid input tap_button_map command"), ("pointer_accel 1.5", "!Invalid input pointer_accel value"), ("scroll_factor -1", "!Invalid input scroll_factor value"), ("scroll_factor inf", "!Invalid input scroll_factor value")
+        ("calibration_matrix 1 0 0 0 1 nan", "!Invalid input calibration_matrix value"), ("repeat_rate -1", "!Invalid input repeat_rate command"), ("rotation_angle x", "!Invalid input rotation_angle command")
+        ("scroll_button BTN_NONE", "!Unknown event BTN_NONE"), ("scroll_button button4", "!X11 axis buttons are not supported for scroll_button"), ("map_from_region 1x1 0x0", "Invalid rectangle")
+        ("xkb_switch_layout -1", "!Invalid input xkb_switch_layout command"), ("tool_mode pen sideways", "!Invalid input tool_mode command"), ("Warp on", "!Unknown/invalid command 'Warp'"), ("xkb_numlock on", "Can only be used in config file.")
+    ] {
+        let r = c.configure_setting("input", raw_words("* $line"), mut bar, false)
+        assert "${if r.parse_error == .Some(true) { "!" } else { "" }}${r.error ?? ""}" == why
+    }
+    assert c.inputs.len() == 1 && c.inputs[0] == want
+    assert c.configure_setting("input", ["*", "map_to_output", "*"], mut bar, false).success && c.inputs[0].mapped_to == .Some(.Layout)
 }
 
 test "command output settings parse into typed fields, and a refused one keeps none" {

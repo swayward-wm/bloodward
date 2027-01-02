@@ -135,7 +135,7 @@ test "mapped popup trees overlay windows at their xdg geometry offsets" {
         bloodward.wayland.subcompositor.on_subsurface(mut s, 1, .{ raw: 10 }, .SetPosition { x: 4, y: 5 })
         bloodward.wayland.compositor.on_surface(mut s, 1, .{ raw: 14 }, .Commit)
         let view = bloodward.tree.Rect { width: output.width, height: output.height }
-        let pass = compose(s, session, barrier, 1, output.name, 1, view, .Unavailable)
+        let pass = compose(s, session, barrier, 1, output.name, 1, view, .{ arrow: .Unavailable })
         let rendered: Vec<(u64, i32, i32)> = []
         for item in pass.draws { if item is .Surface(r, img) { rendered.push((img.surface, r.x, r.y)) } }
         assert rendered.len() == 5

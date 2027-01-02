@@ -9,14 +9,28 @@ enum CursorImage {
     Software { tex: Texture, width: i32, height: i32, hot: Hotspot }
 }
 
+/// The arrow, and every shape that a client asked for so far.
+struct CursorTheme { arrow: CursorImage, shapes: Map<bloodward.protocols.cursor_shape.Shape, CursorImage> = Map.new() }
+fn CursorTheme.open() -> CursorTheme needs { bloodward.ffi.Xcursor, bloodward.ffi.Gles2, std.Unsafe, std.sys.Env } { .{ arrow: load_cursor(c"left_ptr") } }
+
+fn CursorTheme.missing(t: CursorTheme, cursor: bloodward.wayland.pointer.Cursor) -> Option<bloodward.protocols.cursor_shape.Shape> {
+    if cursor is .Shape(shape) && !t.shapes.contains(shape) { .Some(shape) } else { .None }
+}
+/// Uploads a texture, so the painter's context has to be current. A shape that the theme lacks is the arrow.
+fn CursorTheme.load(mut t: CursorTheme, shape: bloodward.protocols.cursor_shape.Shape) needs { bloodward.ffi.Xcursor, bloodward.ffi.Gles2, std.Unsafe, std.sys.Env } {
+    let image = load_cursor(shape.name())
+    if image is .Unavailable && shape.legacy_name() is .Some(old) { image = load_cursor(old) }
+    t.shapes.insert(shape, if image is .Unavailable { t.arrow } else { image })
+}
+
 /// Use one software image on all drivers; no cursor-plane state can survive a lock transition.
-fn load_cursor() -> CursorImage needs { bloodward.ffi.Xcursor, bloodward.ffi.Gles2, std.Unsafe, std.sys.Env } {
+fn load_cursor(shape: std.ffi.CStr) -> CursorImage needs { bloodward.ffi.Xcursor, bloodward.ffi.Gles2, std.Unsafe, std.sys.Env } {
     let theme = std.sys.Env.var_non_empty("XCURSOR_THEME")
     let size = std.sys.Env.var_non_empty("XCURSOR_SIZE")
     let n = if size is .Some(s) { std.num.parse_i32(s) ?? 24 } else { 24 }
     provide { std.mem.Arena } {
         let name: Option<std.ffi.CStr> = if theme is .Some(text) { (try std.ffi.CStr.from_str(text)).ok() } else { .None }
-        let .Some(image) = bloodward.ffi.Xcursor.load_image(c"left_ptr", name, std.num.max(1, std.num.min(n, 256))) else { return .Unavailable }
+        let .Some(image) = bloodward.ffi.Xcursor.load_image(shape, name, std.num.max(1, std.num.min(n, 256))) else { return .Unavailable }
         defer bloodward.ffi.Xcursor.destroy_image(image)
         let c = image.read()
         if c.width == 0 || c.height == 0 || c.width > 1024 || c.height > 1024 || c.xhot >= c.width || c.yhot >= c.height { return .Unavailable }
@@ -30,10 +44,11 @@ fn cursor_rect(x: i32, y: i32, hot: Hotspot, width: i32, height: i32) -> bloodwa
     .{ x: x.saturating_sub(hot.x), y: y.saturating_sub(hot.y), width, height }
 }
 
-fn cursor_items(mut pass: ScenePass, image: CursorImage, s: bloodward.wayland.State, position: (f64, f64), screen: Screen) {
+fn cursor_items(mut pass: ScenePass, theme: CursorTheme, s: bloodward.wayland.State, position: (f64, f64), screen: Screen) {
     match s.pointer.cursor {
         .Hidden => (),
-        .Default => {
+        .Default | .Shape(_) => {
+            let image = if s.pointer.cursor is .Shape(shape) { theme.shapes.lookup(shape) ?? theme.arrow } else { theme.arrow }
             let .Software { tex, width, height, hot } = image else { return }
             let p = cursor_rect(position.0.to_i32(), position.1.to_i32(), hot, width, height)
             pass.add(.Cursor(screen.rect(float_rect(p)), tex), screen.clip)

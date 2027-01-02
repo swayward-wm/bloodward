@@ -600,10 +600,14 @@ priv fn apply_seat_events(mut seat: bloodward.backend.seat.Seat, batch: bloodwar
     last
 }
 
-pub fn Drm.dispatch_seat(mut d: Drm, mut gate: bloodward.wayland.LockGate) needs { bloodward.ffi.Libseat } fails { DrmError } {
+pub fn Drm.dispatch_seat(mut d: Drm, mut gate: bloodward.wayland.LockGate, mut input: bloodward.backend.input.Input) needs { bloodward.ffi.Libseat, bloodward.ffi.Libinput, std.sys.Stdio } fails { DrmError } {
     if d.seat.dispatch(0) < 0 { fail DrmError.SeatDispatch }
     d.batch = bloodward.ffi.queue_swap(d.queue, move d.batch)
+    // The acknowledgement gives the seat away, so its input devices have to be closed by then.
+    // ref: wlroots/backend/session/session.c:handle_disable_seat
+    if d.batch.events.any({ e => e.kind == bloodward.ffi.EV_SEAT_DISABLE }) { input.suspend() }
     if apply_seat_events(mut d.seat, d.batch, mut gate)? is .Some(.Enable) {
+        input.resume()
         d.probe = .Resume
         d.deferred = .None
     }

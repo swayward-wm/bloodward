@@ -1,0 +1,1041 @@
+// Physical input. `Input` owns libinput and turns its events into typed signals. `Router` turns
+// signals into Sway bindings and into events for the client that should have them. Everything that
+// a session lock restricts passes through three places: `Router.run` for bindings, `look` for the
+// pointer and touch, and `wanted` for the keyboard.
+namespace bloodward.backend.input
+
+@repr(transparent) @derive(Copy) pub struct GestureEvent { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct SwitchEvent { priv raw: u64 }
+
+/// What this file needs of libinput beyond src/ffi/libinput.blood.
+pub extern service Knobs {
+    fn gesture(event: bloodward.ffi.InputEvent) -> Option<GestureEvent> = "libinput_event_get_gesture_event"
+    fn gesture_time(event: GestureEvent) -> u64 = "libinput_event_gesture_get_time_usec"
+    fn fingers(event: GestureEvent) -> i32 = "libinput_event_gesture_get_finger_count"
+    fn cancelled(event: GestureEvent) -> i32 = "libinput_event_gesture_get_cancelled"
+    fn gesture_dx(event: GestureEvent) -> f64 = "libinput_event_gesture_get_dx"
+    fn gesture_dy(event: GestureEvent) -> f64 = "libinput_event_gesture_get_dy"
+    fn scale(event: GestureEvent) -> f64 = "libinput_event_gesture_get_scale"
+    fn turned(event: GestureEvent) -> f64 = "libinput_event_gesture_get_angle_delta"
+    fn switched(event: bloodward.ffi.InputEvent) -> Option<SwitchEvent> = "libinput_event_get_switch_event"
+    fn switch_kind(event: SwitchEvent) -> u32 = "libinput_event_switch_get_switch"
+    fn switch_state(event: SwitchEvent) -> u32 = "libinput_event_switch_get_switch_state"
+    fn leds(dev: bloodward.ffi.InputDevice, leds: u32) = "libinput_device_led_update"
+    fn natural_scroll(dev: bloodward.ffi.InputDevice) -> i32 = "libinput_device_config_scroll_get_natural_scroll_enabled"
+    fn set_tap_map(dev: bloodward.ffi.InputDevice, map: u32) -> u32 = "libinput_device_config_tap_set_button_map"
+    fn set_drag(dev: bloodward.ffi.InputDevice, state: u32) -> u32 = "libinput_device_config_tap_set_drag_enabled"
+    fn set_drag_lock(dev: bloodward.ffi.InputDevice, state: u32) -> u32 = "libinput_device_config_tap_set_drag_lock_enabled"
+    fn set_finger_map(dev: bloodward.ffi.InputDevice, map: u32) -> u32 = "libinput_device_config_click_set_clickfinger_button_map"
+    fn set_scroll_method(dev: bloodward.ffi.InputDevice, method: u32) -> u32 = "libinput_device_config_scroll_set_method"
+    fn set_scroll_button(dev: bloodward.ffi.InputDevice, button: u32) -> u32 = "libinput_device_config_scroll_set_button"
+    fn set_button_lock(dev: bloodward.ffi.InputDevice, state: u32) -> u32 = "libinput_device_config_scroll_set_button_lock"
+    fn set_dwt(dev: bloodward.ffi.InputDevice, state: u32) -> u32 = "libinput_device_config_dwt_set_enabled"
+    fn set_dwtp(dev: bloodward.ffi.InputDevice, state: u32) -> u32 = "libinput_device_config_dwtp_set_enabled"
+    fn set_rotation(dev: bloodward.ffi.InputDevice, degrees: u32) -> u32 = "libinput_device_config_rotation_set_angle"
+    fn events_default(dev: bloodward.ffi.InputDevice) -> u32 = "libinput_device_config_send_events_get_default_mode"
+    fn tap_default(dev: bloodward.ffi.InputDevice) -> u32 = "libinput_device_config_tap_get_default_enabled"
+    fn tap_map_default(dev: bloodward.ffi.InputDevice) -> u32 = "libinput_device_config_tap_get_default_button_map"
+    fn drag_default(dev: bloodward.ffi.InputDevice) -> u32 = "libinput_device_config_tap_get_default_drag_enabled"
+    fn drag_lock_default(dev: bloodward.ffi.InputDevice) -> u32 = "libinput_device_config_tap_get_default_drag_lock_enabled"
+    fn speed_default(dev: bloodward.ffi.InputDevice) -> f64 = "libinput_device_config_accel_get_default_speed"
+    fn profile_default(dev: bloodward.ffi.InputDevice) -> u32 = "libinput_device_config_accel_get_default_profile"
+    fn natural_default(dev: bloodward.ffi.InputDevice) -> i32 = "libinput_device_config_scroll_get_default_natural_scroll_enabled"
+    fn left_default(dev: bloodward.ffi.InputDevice) -> i32 = "libinput_device_config_left_handed_get_default"
+    fn middle_default(dev: bloodward.ffi.InputDevice) -> u32 = "libinput_device_config_middle_emulation_get_default_enabled"
+    fn click_default(dev: bloodward.ffi.InputDevice) -> u32 = "libinput_device_config_click_get_default_method"
+    fn finger_map_default(dev: bloodward.ffi.InputDevice) -> u32 = "libinput_device_config_click_get_default_clickfinger_button_map"
+    fn scroll_default(dev: bloodward.ffi.InputDevice) -> u32 = "libinput_device_config_scroll_get_default_method"
+    fn scroll_button_default(dev: bloodward.ffi.InputDevice) -> u32 = "libinput_device_config_scroll_get_default_button"
+    fn button_lock_default(dev: bloodward.ffi.InputDevice) -> u32 = "libinput_device_config_scroll_get_default_button_lock"
+    fn dwt_default(dev: bloodward.ffi.InputDevice) -> u32 = "libinput_device_config_dwt_get_default_enabled"
+    fn dwtp_default(dev: bloodward.ffi.InputDevice) -> u32 = "libinput_device_config_dwtp_get_default_enabled"
+}
+
+/// `struct xkb_rule_names`: C strings, where 0 stands for the XKB_DEFAULT_* variable.
+@repr(C) @derive(Copy) pub struct RuleNames { rules: u64, model: u64, layout: u64, variant: u64, options: u64 }
+
+/// A keyboard's state. `syms` and `level_syms` lend an array of keysyms and return its length.
+pub extern service XkbState {
+    fn compile(ctx: std.ffi.Ptr<u8>, names: RuleNames, flags: i32) -> Option<std.ffi.Ptr<u8>> = "xkb_keymap_new_from_names"
+    fn parse(ctx: std.ffi.Ptr<u8>, text: std.ffi.CStr, format: i32, flags: i32) -> Option<std.ffi.Ptr<u8>> = "xkb_keymap_new_from_string"
+    fn new(map: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "xkb_state_new"
+    fn unref(state: std.ffi.Ptr<u8>) = "xkb_state_unref"
+    fn update(state: std.ffi.Ptr<u8>, key: u32, press: u32) -> u32 = "xkb_state_update_key"
+    fn set(state: std.ffi.Ptr<u8>, depressed: u32, latched: u32, locked: u32, group: u32, latched_group: u32, locked_group: u32) -> u32 = "xkb_state_update_mask"
+    fn mods(state: std.ffi.Ptr<u8>, part: u32) -> u32 = "xkb_state_serialize_mods"
+    fn group(state: std.ffi.Ptr<u8>, part: u32) -> u32 = "xkb_state_serialize_layout"
+    fn consumed(state: std.ffi.Ptr<u8>, key: u32, mode: i32) -> u32 = "xkb_state_key_get_consumed_mods2"
+    fn key_group(state: std.ffi.Ptr<u8>, key: u32) -> u32 = "xkb_state_key_get_layout"
+    fn syms(state: std.ffi.Ptr<u8>, key: u32, mut out: u64) -> i32 = "xkb_state_key_get_syms"
+    fn level_syms(map: std.ffi.Ptr<u8>, key: u32, group: u32, level: u32, mut out: u64) -> i32 = "xkb_keymap_key_get_syms_by_level"
+    fn led(state: std.ffi.Ptr<u8>, name: std.ffi.CStr) -> i32 = "xkb_state_led_name_is_active"
+    fn sym_name(sym: u32, mut name: [u8]) -> i32 = "xkb_keysym_get_name"
+}
+const MODS_DEPRESSED: u32 = 1
+const MODS_LATCHED: u32 = 2
+const MODS_LOCKED: u32 = 4
+const GROUP_EFFECTIVE: u32 = 128
+
+/// What running a command takes, and with it what delivering input takes.
+pub layer Deliver = { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, XkbState, std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango }
+
+// ---- rules
+
+/// ref: sway/input/input-manager.c:input_device_get_type
+@derive(Copy, Eq) pub enum Kind { Keyboard, Pointer, Touchpad, Touch, TabletTool, TabletPad, Switch }
+priv fn Kind.selector(k: Kind) -> str {
+    match k { .Keyboard => "type:keyboard", .Pointer => "type:pointer", .Touchpad => "type:touchpad", .Touch => "type:touch", .TabletTool => "type:tablet_tool", .TabletPad => "type:tablet_pad", .Switch => "type:switch" }
+}
+
+/// What a keyboard's keymap is made from, and how it repeats and starts. Keyboards that agree on all
+/// of it act as one. ref: sway/input/keyboard.c:sway_keyboard_group_add
+@derive(Eq) pub struct Keys {
+    file: Option<str> = .None, rules: Option<str> = .None, model: Option<str> = .None, layout: Option<str> = .None, variant: Option<str> = .None, options: Option<str> = .None
+    repeat: bloodward.wayland.seat.Repeat = .{}
+    /// Modifiers that are locked from the start.
+    locks: u32 = 0
+}
+fn Keys.of(c: bloodward.command.InputConfig) -> Keys {
+    let usual = bloodward.wayland.seat.Repeat {}
+    .{
+        file: c.xkb_file.clone(), rules: c.xkb_rules.clone(), model: c.xkb_model.clone(), layout: c.xkb_layout.clone(), variant: c.xkb_variant.clone(), options: c.xkb_options.clone()
+        repeat: .{ rate: c.repeat_rate ?? usual.rate, delay: c.repeat_delay ?? usual.delay }
+        locks: (if c.xkb_capslock == .Some(true) { 2 } else { 0 }) | if c.xkb_numlock == .Some(true) { 16 } else { 0 } // Lock and Mod2
+    }
+}
+
+/// The most specific selector wins: the identifier, then the type, then `*`.
+priv fn rules_for(configs: [bloodward.command.InputConfig], id: str, kinds: [Kind]) -> bloodward.command.InputConfig {
+    let selectors: Vec<str> = ["*"]
+    for k in kinds { selectors.push(k.selector()) }
+    selectors.push(id.clone())
+    let r = bloodward.command.InputConfig { selector: id.clone() }
+    for name in selectors { for c in configs { if c.selector == name { r.merge_input(c) } } }
+    r
+}
+
+priv fn bit(on: Option<bool>) -> Option<u32> { if on is .Some(yes) { .Some(if yes { 1 } else { 0 }) } else { .None } }
+priv fn finger_map(map: Option<bloodward.command.FingerButtons>) -> Option<u32> { if map is .Some(m) { .Some(match m { .LeftRightMiddle => 0, .LeftMiddleRight => 1 }) } else { .None } }
+
+/// Sets every knob, to its default if no rule names it, so that this also undoes older rules. A
+/// device refuses what it does not have (status 1), which is fine.
+/// ref: sway/input/libinput.c:sway_input_configure_libinput_device, sway_input_reset_libinput_device
+priv fn apply(r: bloodward.command.InputConfig, d: bloodward.ffi.InputDevice, id: str) needs { bloodward.ffi.Libinput, Knobs, std.sys.Stdio } {
+    let events = match r.events { .Some(.Enabled) => 0, .Some(.Disabled) => 1, .Some(.DisabledOnExternalMouse) => 2, .None => Knobs.events_default(d) }
+    let drag_lock = match r.drag_lock { .Some(.Off) => 0, .Some(.Timeout) => 1, .Some(.Sticky) => 2, .None => Knobs.drag_lock_default(d) }
+    let profile = match r.accel_profile { .Some(.Flat) => 1, .Some(.Adaptive) => 2, .None => Knobs.profile_default(d) }
+    let click = match r.click_method { .Some(.None) => 0, .Some(.ButtonAreas) => 1, .Some(.Clickfinger) => 2, .None => Knobs.click_default(d) }
+    let scroll = match r.scroll_method { .Some(.None) => 0, .Some(.TwoFinger) => 1, .Some(.Edge) => 2, .Some(.OnButtonDown) => 4, .None => Knobs.scroll_default(d) }
+    let results = [
+        ("events", bloodward.ffi.Libinput.set_send_events(d, events))
+        ("tap", bloodward.ffi.Libinput.set_tap(d, bit(r.tap) ?? Knobs.tap_default(d)))
+        ("tap_button_map", Knobs.set_tap_map(d, finger_map(r.tap_button_map) ?? Knobs.tap_map_default(d)))
+        ("drag", Knobs.set_drag(d, bit(r.drag) ?? Knobs.drag_default(d)))
+        ("drag_lock", Knobs.set_drag_lock(d, drag_lock))
+        ("pointer_accel", bloodward.ffi.Libinput.set_accel_speed(d, r.pointer_accel ?? Knobs.speed_default(d)))
+        ("accel_profile", if profile == 0 { 0 } else { bloodward.ffi.Libinput.set_accel_profile(d, profile) }) // 0: it has none
+        ("natural_scroll", bloodward.ffi.Libinput.set_natural_scroll(d, if bit(r.natural_scroll) is .Some(on) { on.to_i32() } else { Knobs.natural_default(d) }))
+        ("left_handed", bloodward.ffi.Libinput.set_left_handed(d, if bit(r.left_handed) is .Some(on) { on.to_i32() } else { Knobs.left_default(d) }))
+        ("middle_emulation", bloodward.ffi.Libinput.set_middle_emulation(d, bit(r.middle_emulation) ?? Knobs.middle_default(d)))
+        ("click_method", bloodward.ffi.Libinput.set_click_method(d, click))
+        ("clickfinger_button_map", Knobs.set_finger_map(d, finger_map(r.clickfinger_button_map) ?? Knobs.finger_map_default(d)))
+        ("scroll_method", Knobs.set_scroll_method(d, scroll))
+        ("scroll_button", Knobs.set_scroll_button(d, r.scroll_button ?? Knobs.scroll_button_default(d)))
+        ("scroll_button_lock", Knobs.set_button_lock(d, bit(r.scroll_button_lock) ?? Knobs.button_lock_default(d)))
+        ("dwt", Knobs.set_dwt(d, bit(r.dwt) ?? Knobs.dwt_default(d)))
+        ("dwtp", Knobs.set_dwtp(d, bit(r.dwtp) ?? Knobs.dwtp_default(d)))
+        ("rotation_angle", Knobs.set_rotation(d, r.rotation_angle ?? 0))
+    ]
+    for (name, status) in results { if status == STATUS_INVALID { std.sys.Stdio.eprintln("bloodward: input $id: cannot set $name") } }
+}
+const STATUS_INVALID: u32 = 2
+
+// ---- keyboards
+
+/// Sway's model of which keys are down. A modifier that went down alone does not count as one of them.
+/// ref: sway/input/keyboard.c:update_shortcut_state
+struct Chord { held: Vec<Held> = [], current: Option<u32> = .None, last: Option<u32> = .None, mods: u32 = 0 }
+@derive(Copy) struct Held { sym: u32, code: u32 }
+priv fn Chord.track(mut c: Chord, code: u32, press: bloodward.wayland.seat.Press, syms: [u32], mods: u32) {
+    let stale: Option<u32> = if c.mods != mods { c.last } else { .None }
+    c.mods = mods
+    if stale is .Some(last) { c.release(last) }
+    if press == .Released { c.release(code); return }
+    c.last = .Some(code)
+    for sym in syms {
+        let _ = (try c.held.insert(c.held.find_index({ h => h.sym >= sym }) ?? c.held.len(), Held { sym, code })).ok()
+        c.current = .Some(sym)
+    }
+}
+priv fn Chord.release(mut c: Chord, code: u32) { c.held.retain { h => h.code != code }; c.current = .None }
+/// A binding for one key also matches the newest of several.
+priv fn Chord.is(c: Chord, keys: Vec<u32>) -> bool {
+    if c.held.len() != keys.len() { return keys.len() == 1 && c.current == .Some(keys[0]) }
+    for i in 0..keys.len() { if c.held[i].sym != keys[i] { return false } }
+    true
+}
+
+/// The ways to name a key. Sway tries them in this order.
+@derive(Copy, Eq) enum Naming {
+    Code // `bindcode`
+    Plain // the keysym that it has without modifiers
+    Shifted // the keysym that the modifiers make of it, which uses those up
+    FirstGroup // `--to-code`: the keysym of its first layout, whatever the layout is now
+}
+priv fn Naming.covers(n: Naming, kind: bloodward.command.BindingKind) -> bool {
+    match kind { .Keycode(_) => n == .Code, .Keysym(k) => if k.flags.to_code { n == .FirstGroup } else { n == .Plain || n == .Shifted }, _ => false }
+}
+struct Facet { naming: Naming, chord: Chord = Chord {}, mods: u32 = 0 }
+
+/// All keyboards with the same `Keys`, as one.
+struct Board {
+    id: u64, keys: Keys, map: std.ffi.Ptr<u8>, state: std.ffi.Ptr<u8>
+    /// How many of the keyboards hold each key down.
+    down: Map<u32, u32> = Map.new<u32, u32>()
+    /// The keys that clients saw go down because of this board.
+    sent: Vec<u32> = []
+    /// A `--release` binding whose keys are down. It runs when they no longer are.
+    held: Option<bloodward.command.Binding> = .None
+    facets: [Facet; 4] = [Facet { naming: .Code }, Facet { naming: .Plain }, Facet { naming: .Shifted }, Facet { naming: .FirstGroup }]
+}
+
+priv fn address(text: Option<str>) -> u64 needs { std.mem.Arena } {
+    let .Some(t) = text else { return 0 }
+    if (try std.ffi.CStr.from_str(t)) is .Ok(c) { c.as_ptr() } else { 0 }
+}
+/// ref: sway/input/keyboard.c:sway_keyboard_compile_keymap
+priv fn compile(k: Keys) -> Option<std.ffi.Ptr<u8>> needs { bloodward.wayland.xkb.Xkb, XkbState, std.sys.Fs } {
+    let .Some(ctx) = bloodward.wayland.xkb.Xkb.context_new(0) else { return .None }
+    defer bloodward.wayland.xkb.Xkb.context_unref(ctx)
+    provide { std.mem.Arena } {
+        let .Some(path) = k.file else { return XkbState.compile(ctx, .{ rules: address(k.rules), model: address(k.model), layout: address(k.layout), variant: address(k.variant), options: address(k.options) }, 0) }
+        let text = std.sys.Fs.read_text(path) ?? ""
+        let .Ok(source) = try std.ffi.CStr.from_str(text) else { return .None }
+        XkbState.parse(ctx, source, 1, 0)
+    }
+}
+/// Falls back to the default keymap if that of `keys` is invalid, as Sway does.
+priv fn Board.open(id: u64, keys: Keys) -> Option<Board> needs { bloodward.wayland.xkb.Xkb, XkbState, std.sys.Fs, std.sys.Stdio } {
+    let own = compile(keys)
+    if own is .None { std.sys.Stdio.eprintln("bloodward: cannot compile the configured keymap; using the default") }
+    let .Some(map) = (if own is .Some(_) { own } else { compile(Keys {}) }) else { return .None }
+    let .Some(state) = XkbState.new(map) else { bloodward.wayland.xkb.Xkb.keymap_unref(map); return .None }
+    if keys.locks != 0 { let _ = XkbState.set(state, 0, 0, keys.locks, 0, 0, 0) }
+    .Some(Board { id, keys: keys.clone(), map, state })
+}
+fn Board.close(b: Board) needs { bloodward.wayland.xkb.Xkb, XkbState } { XkbState.unref(b.state); bloodward.wayland.xkb.Xkb.keymap_unref(b.map) }
+
+fn Board.modifiers(b: Board) -> bloodward.wayland.seat.Modifiers needs { XkbState } {
+    .{ depressed: XkbState.mods(b.state, MODS_DEPRESSED), latched: XkbState.mods(b.state, MODS_LATCHED), locked: XkbState.mods(b.state, MODS_LOCKED), group: XkbState.group(b.state, GROUP_EFFECTIVE) }
+}
+/// The modifiers that bindings see. Caps Lock and Num Lock do not count.
+/// ref: wlroots/types/wlr_keyboard.c:wlr_keyboard_get_modifiers
+priv fn Board.held_mods(b: Board) -> u32 needs { XkbState } { XkbState.mods(b.state, MODS_DEPRESSED | MODS_LATCHED) }
+/// In libinput's order.
+fn Board.leds(b: Board) -> u32 needs { XkbState } {
+    let leds = 0u32
+    for (bit, name) in [(1u32, c"Num Lock"), (2, c"Caps Lock"), (4, c"Scroll Lock")] { if XkbState.led(b.state, name) > 0 { leds = leds | bit } }
+    leds
+}
+
+/// Counts the keyboards that hold a key. True if this press is the first or this release the last.
+/// ref: wlroots/types/wlr_keyboard_group.c:process_key
+priv fn Board.count(mut b: Board, code: u32, press: bloodward.wayland.seat.Press) -> bool {
+    let n = b.down.remove(code) ?? 0
+    let left = match press { .Pressed => n + 1, .Released => n.saturating_sub(1) }
+    if left > 0 { b.down.insert(code, left) }
+    match press { .Pressed => n == 0, .Released => n == 1 }
+}
+
+priv fn borrowed(at: u64, n: i32) -> Vec<u32> needs { std.Unsafe } {
+    let (out, syms) = (Vec.new<u32>(), std.ffi.Ptr.from_raw<u32>(at))
+    for i in 0..std.num.max(n, 0).to_u64() { out.push(syms.read_at(i)) }
+    out
+}
+
+/// Notes a key in every naming, as the modifiers were before it. Answers the virtual terminal that
+/// it asks for, if any. Most keymaps turn `Ctrl+Alt+F1` and so on into a keysym of its own. Those
+/// with `srvrkeys:none` do not, and there the keys themselves count, so that no keymap locks the
+/// user in. Sway knows the keysyms only.
+/// ref: sway/input/keyboard.c:update_keyboard_state, keyboard_execute_compositor_binding
+priv fn Board.strike(mut b: Board, code: u32, press: bloodward.wayland.seat.Press) -> Option<i32> needs { XkbState, std.Unsafe } {
+    let (key, mods, at) = (code + KEYCODE_OFFSET, b.held_mods(), 0u64)
+    let n = XkbState.level_syms(b.map, key, XkbState.key_group(b.state, key), 0, mut at)
+    let plain = borrowed(at, n)
+    n = XkbState.syms(b.state, key, mut at)
+    let shifted = borrowed(at, n)
+    n = XkbState.level_syms(b.map, key, 0, 0, mut at)
+    let first = borrowed(at, n)
+    let consumed = XkbState.consumed(b.state, key, 0)
+    let own = [key]
+    for f in mut b.facets {
+        f.chord.track(code, press, match f.naming { .Code => own[0..1], .Plain => plain.view_of(), .Shifted => shifted.view_of(), .FirstGroup => first.view_of() }, mods)
+        f.mods = if f.naming == .Shifted { mods & ~consumed } else { mods }
+    }
+    if press == .Released { return .None }
+    for list in [shifted, plain] { for sym in list { if sym >= VT_1 && sym < VT_1 + 12 { return .Some((sym - VT_1 + 1).to_i32()) } } }
+    if mods & 77 == 12 { F_KEYS.find_index({ k => k == code }).map({ move i => i.to_i32() + 1 }) } else { .None } // of Shift, Control, Mod1 and Mod4, the middle two
+}
+const F_KEYS: [u32; 12] = [59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88] // KEY_F1 to KEY_F12
+const KEYCODE_OFFSET: u32 = 8 // from an evdev to an XKB keycode
+const VT_1: u32 = 0x1008fe01 // XKB_KEY_XF86Switch_VT_1
+
+// ---- bindings
+
+/// The bindings of the mode that is on.
+priv fn bindings(session: bloodward.command.Session) -> [bloodward.command.Binding] {
+    let modes = session.settings.modes
+    for i in 0..modes.len() { if modes[i].name == session.mode { return modes[i].parsed.view_of() } }
+    modes[0].parsed.view_of()
+}
+priv fn mask_of(mods: Vec<bloodward.command.Modifier>) -> u32 {
+    let mask = 0u32 // XKB's real modifiers, which every keymap has in this order
+    for m in mods { mask = mask | match m { .Shift => 1, .Lock => 2, .Control => 4, .Mod1 => 8, .Mod2 => 16, .Mod3 => 32, .Mod4 => 64, .Mod5 => 128 } }
+    mask
+}
+/// Whether a binding also works while the session is locked. A gesture cannot say so.
+priv fn survives_lock(kind: bloodward.command.BindingKind) -> bool {
+    match kind { .Keysym(k) | .Keycode(k) => k.flags.locked, .Switch(w) => w.locked, .Gesture(_) => false }
+}
+priv fn permits(gate: bloodward.wayland.LockGate, b: bloodward.command.Binding) -> bool { gate.allows_normal() || survives_lock(b.kind) }
+
+/// The key binding that fits best: one for this device, then for this layout, then for this state of the lock.
+/// The first of several equals wins.
+/// ref: sway/input/keyboard.c:get_active_binding
+priv fn Board.pick(b: Board, all: [bloodward.command.Binding], press: bloodward.wayland.seat.Press, gate: bloodward.wayland.LockGate, device: str) -> Option<bloodward.command.Binding> needs { XkbState } {
+    let group = XkbState.group(b.state, GROUP_EFFECTIVE)
+    let best = Option<(u32, bloodward.command.Binding)>.None
+    for f in b.facets {
+        for candidate in all {
+            let (.Keysym(k) | .Keycode(k)) = candidate.kind else { continue }
+            if !(k.target is .Keyboard) || !f.naming.covers(candidate.kind) || !permits(gate, candidate) { continue }
+            if k.flags.release != (press == .Released) || mask_of(k.modifiers) != f.mods || !(k.device == "*" || k.device == device) { continue }
+            if k.group is .Some(g) && g.to_u32() != group + 1 { continue }
+            if !f.chord.is(k.keys) { continue }
+            let rank = (if k.device == device { 4u32 } else { 0 }) + (if k.group.is_some() { 2 } else { 0 }) + (if k.flags.locked != gate.allows_normal() { 1 } else { 0 })
+            if best is .Some((r, _)) && r >= rank { continue }
+            best = .Some((rank, candidate.clone()))
+        }
+    }
+    if best is .Some((_, found)) { .Some(found) } else { .None }
+}
+
+/// The binding for the buttons that are down. Its keys are sorted, and so are `buttons`.
+/// ref: sway/input/seatop_default.c:get_active_mouse_binding
+priv fn pick_button(all: [bloodward.command.Binding], buttons: Vec<u32>, press: bloodward.wayland.seat.Press, mods: u32, under: Under, device: str) -> Option<bloodward.command.Binding> {
+    let found = Option<bloodward.command.Binding>.None
+    for candidate in all {
+        let (.Keysym(k) | .Keycode(k)) = candidate.kind else { continue }
+        let .Pointer { titlebar, body } = k.target else { continue }
+        let here = match under {
+            .Nothing | .Lock(_) => false
+            .Workspace(_) => titlebar && body == .Window
+            .Window { part, .. } => match part { .Titlebar => titlebar, .Border => body != .None, .Contents => body == .Window }
+        }
+        if !here || k.flags.release != (press == .Released) || mask_of(k.modifiers) != mods || k.keys != buttons { continue }
+        if k.device == device { return .Some(candidate.clone()) }
+        if k.device == "*" && found is .None { found = .Some(candidate.clone()) }
+    }
+    found
+}
+
+/// ref: sway/input/switch.c:execute_binding
+priv fn pick_switch(all: [bloodward.command.Binding], device: bloodward.command.SwitchDevice, state: bloodward.command.SwitchState, gate: bloodward.wayland.LockGate) -> Option<bloodward.command.Binding> {
+    let found = Option<bloodward.command.Binding>.None
+    for candidate in all {
+        let .Switch(w) = candidate.kind else { continue }
+        if w.device != device || !(w.state == .Toggle || w.state == state) || !permits(gate, candidate) { continue }
+        found = .Some(candidate.clone())
+        if w.locked != gate.allows_normal() { break }
+    }
+    found
+}
+
+/// The gesture that was made, with every direction that it went in.
+/// ref: sway/common/gesture.c:gesture_tracker_end
+fn Track.finish(t: Track) -> bloodward.command.GestureBinding {
+    let directions: Vec<bloodward.command.GestureDirection> = []
+    if t.shape != .Hold { directions.push(if t.dx.abs() > t.dy.abs() { if t.dx > 0.0 { .Right } else { .Left } } else if t.dy > 0.0 { .Down } else { .Up }) }
+    if t.shape == .Pinch {
+        if t.scale < 0.9 { directions.push(.Inward) } else if t.scale > 1.1 { directions.push(.Outward) }
+        if t.turned > 5.0 { directions.push(.Clockwise) } else if t.turned < -5.0 { directions.push(.Counterclockwise) }
+    }
+    .{ shape: t.shape, fingers: t.fingers, directions } // sorted, as the binding's are
+}
+/// The gesture binding that fits best: one for this device, then an exact one, then the one that names the most directions. The last of several equals wins.
+/// ref: sway/input/seatop_default.c:gesture_binding_match
+priv fn pick_gesture(all: [bloodward.command.Binding], made: bloodward.command.GestureBinding, device: str) -> Option<bloodward.command.Binding> {
+    let best = Option<(u64, bloodward.command.Binding)>.None
+    for candidate in all {
+        let .Gesture(g) = candidate.kind else { continue }
+        if g.shape != made.shape || !(g.fingers == 0 || g.fingers == made.fingers) || !(g.device == "*" || g.device == device) { continue }
+        if g.exact && g.directions != made.directions || !g.directions.all({ d => made.directions.contains(d) }) { continue }
+        let rank = (if g.device == device { 32u64 } else { 0 }) + (if g.exact { 16 } else { 0 }) + g.directions.len()
+        if best is .Some((r, _)) && r > rank { continue }
+        best = .Some((rank, candidate.clone()))
+    }
+    if best is .Some((_, found)) { .Some(found) } else { .None }
+}
+
+/// Gesture and switch bindings have no event in Sway either.
+/// ref: sway/ipc-server.c:ipc_event_binding
+priv fn announce(mut session: bloodward.command.Session, b: bloodward.command.Binding) needs { XkbState } {
+    let (.Keysym(k) | .Keycode(k)) = b.kind else { return }
+    let names: Vec<str> = []
+    for key in k.keys {
+        let text = [0u8; 64]
+        let n = if key >= BTN_LEFT && key <= BTN_LEFT + 8 { names.push("button${key - BTN_LEFT + 1}"); 0 } else { XkbState.sym_name(key, mut text) }
+        if n > 0 { names.push(std.text.from_utf8_lossy(text[0..n.to_u64()])) }
+    }
+    let input: bloodward.ipc.BindingInput = match (k.target, b.kind) { (.Pointer { .. }, _) => .MouseButtons(names), (_, .Keycode(_)) => .KeyCodes(k.keys.clone()), _ => .KeySyms(names) }
+    let modifiers: Vec<bloodward.ipc.Modifier> = []
+    for m in k.modifiers { modifiers.push(match m { .Shift => .Shift, .Lock => .Caps, .Control => .Control, .Mod1 => .Mod1, .Mod2 => .Mod2, .Mod3 => .Mod3, .Mod4 => .Mod4, .Mod5 => .Mod5 }) }
+    bloodward.ipc.capture_event(mut session.tree, .Binding(.{ command: b.command.clone(), modifiers, input }))
+}
+
+// ---- what is under a point
+
+@derive(Copy, Eq) enum Part { Titlebar, Border, Contents }
+/// A surface, and a point within it.
+@derive(Copy) struct Spot { surface: bloodward.wl.WlSurface, x: f64, y: f64 }
+@derive(Copy) enum Under {
+    Nothing
+    /// While the session is locked there is only this, or nothing.
+    Lock(Spot)
+    Workspace(std.SlotMap.Key<bloodward.tree.Workspace>)
+    Window { container: std.SlotMap.Key<bloodward.tree.Container>, part: Part, spot: Option<Spot> }
+}
+priv fn Under.spot(u: Under) -> Option<Spot> { match u { .Lock(spot) => .Some(spot), .Window { spot, .. } => spot, .Workspace(_) | .Nothing => .None } }
+priv fn Under.window(u: Under) -> Option<std.SlotMap.Key<bloodward.tree.Container>> { if u is .Window { container, .. } { .Some(container) } else { .None } }
+
+priv fn inside(r: bloodward.tree.FRect, p: bloodward.command.Pointer) -> bool { p.x >= r.x && p.y >= r.y && p.x < r.x + r.width && p.y < r.y + r.height }
+priv fn floats(r: bloodward.tree.Rect) -> bloodward.tree.FRect { .{ x: r.x.to_f64(), y: r.y.to_f64(), width: r.width.to_f64(), height: r.height.to_f64() } }
+
+/// What the last frame shows at a point, in the order that the renderer stacks it.
+/// ref: sway/input/cursor.c:node_at_coords
+priv fn look(s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, p: bloodward.command.Pointer) -> Under {
+    for o in session.physical_outputs {
+        let .Some(k) = session.tree.output_find_by_name(o.name) else { continue }
+        let .Some(shown) = barrier.outputs.get_view(k) else { continue }
+        let area = floats(shown.rect)
+        if !inside(area, p) { continue }
+        if !s.lock_gate.allows_normal() { return if s.lock_gate.surfaces.lookup(o.number) is .Some(surface) { .Lock(.{ surface, x: p.x - area.x, y: p.y - area.y }) } else { .Nothing } }
+        if popup_under(s, session, barrier, p) is .Some(hit) { return hit }
+        if barrier.fullscreen_global is .Some(root) { return window_under(s, session, barrier, root, p) ?? .Nothing }
+        let .Some(key) = shown.active_workspace else { return .Nothing }
+        let .Some(ws) = session.tree.workspaces_map.get_view(key) else { return .Nothing }
+        if ws.current.fullscreen is .Some(root) { return window_under(s, session, barrier, root, p) ?? .Workspace(key) }
+        for i in 0..ws.current.floating.len() { if window_under(s, session, barrier, ws.current.floating[ws.current.floating.len() - 1 - i], p) is .Some(hit) { return hit } }
+        return child_under(s, session, barrier, .Workspace(key), ws.current.layout, floats(ws.current.rect), ws.current.tiling, p) ?? .Workspace(key)
+    }
+    .Nothing
+}
+
+priv fn child_under(s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, parent: bloodward.tree.NodeRef, layout: bloodward.tree.Layout, box: bloodward.tree.FRect, kids: Vec<std.SlotMap.Key<bloodward.tree.Container>>, p: bloodward.command.Pointer) -> Option<Under> {
+    if kids.is_empty() { return .None }
+    if !(layout == .Tabbed || layout == .Stacked) || (kids.len() == 1 && session.arranger.hide_lone_tab) {
+        for k in kids { if window_under(s, session, barrier, k, p) is .Some(hit) { return .Some(hit) } }
+        return .None
+    }
+    let (w, h) = (box.width / kids.len().to_f64(), session.arranger.titlebar_height.to_f64())
+    for i in 0..kids.len() {
+        let n = i.to_f64()
+        let tab: bloodward.tree.FRect = if layout == .Tabbed { .{ x: box.x + w * n, y: box.y, width: w, height: h } } else { .{ x: box.x, y: box.y + h * n, width: box.width, height: h } }
+        if inside(tab, p) { return .Some(.Window { container: kids[i], part: .Titlebar, spot: .None }) }
+    }
+    window_under(s, session, barrier, barrier.active_children.lookup(parent) ?? kids[0], p)
+}
+
+priv fn window_under(s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, k: std.SlotMap.Key<bloodward.tree.Container>, p: bloodward.command.Pointer) -> Option<Under> {
+    let .Some(c) = session.tree.containers_map.get_view(k) else { return .None }
+    let cur = c.current
+    let .Some(view) = c.view_id else { return child_under(s, session, barrier, .Container(k), cur.layout, cur.geom, cur.children, p) }
+    if !inside(cur.geom, p) { return .None }
+    let .Some((root, left, top)) = bloodward.protocols.xdg_shell.render_origin(s.shell, view) else { return .None }
+    let spot: Option<Spot> = if inside(cur.content, p) { spot_in(s, root, p.x - cur.content.x + left.to_f64(), p.y - cur.content.y + top.to_f64()) } else { .None }
+    // ref: sway/input/seatop_default.c:find_edge
+    let (g, t) = (cur.geom, cur.border_thickness.to_f64())
+    let framed = cur.fullscreen_mode == .None && (cur.border == .Normal || cur.border == .Pixel) && (spot ?? Spot { surface: .{ raw: root }, x: 0.0, y: 0.0 }).surface.raw == root
+    let part: Part = if framed && !inside(.{ x: g.x + t, y: g.y + t, width: g.width - 2.0 * t, height: g.height - 2.0 * t }, p) { .Border } else if spot.is_some() { .Contents } else { .Titlebar }
+    .Some(.Window { container: k, part, spot })
+}
+priv fn spot_in(s: bloodward.wayland.State, root: u64, x: f64, y: f64) -> Option<Spot> {
+    if bloodward.wayland.subcompositor.surface_at(s, root, x, y) is .Some((surface, sx, sy)) { .Some(.{ surface, x: sx, y: sy }) } else { .None }
+}
+
+/// Popups are above every window, and only those of windows on screen show.
+priv fn popup_under(s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, p: bloodward.command.Pointer) -> Option<Under> {
+    let children = bloodward.protocols.xdg_shell.popup_children(s.shell)
+    for view in children.keys_view() {
+        let .Some(container) = session.views.lookup(view) else { continue } // the parent is a popup itself
+        let .Some(c) = session.tree.containers_map.get_view(container) else { continue }
+        if !barrier.shows(session.tree, container) { continue }
+        if popup_spot(s, children, view, p.x - c.current.content.x, p.y - c.current.content.y) is .Some(spot) { return .Some(.Window { container, part: .Contents, spot: .Some(spot) }) }
+    }
+    .None
+}
+/// `x` and `y` are within the parent's window geometry. The newest popup and the deepest is on top.
+priv fn popup_spot(s: bloodward.wayland.State, children: Map<u64, Vec<bloodward.protocols.xdg_shell.PopupSurface>>, parent: u64, x: f64, y: f64) -> Option<Spot> {
+    let .Some(list) = children.get_view(parent) else { return .None }
+    for i in 0..list.len() {
+        let q = list[list.len() - 1 - i]
+        let (px, py) = (x - q.x.to_f64(), y - q.y.to_f64())
+        if popup_spot(s, children, q.view, px, py) is .Some(spot) { return .Some(spot) }
+        if spot_in(s, q.wl, px + q.left.to_f64(), py + q.top.to_f64()) is .Some(spot) { return .Some(spot) }
+    }
+    .None
+}
+
+/// Who should have the keyboard: the focused window, or a lock surface while the session is locked.
+priv fn wanted(s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier) -> Option<bloodward.wl.WlSurface> {
+    if s.lock_gate.allows_normal() {
+        let .Some(.Container(k)) = session.tree.seat_focus(session.tree.default_seat) else { return .None }
+        let .Some(c) = session.tree.containers_map.get_view(k) else { return .None }
+        return if c.view_id is .Some(view) && bloodward.protocols.xdg_shell.render_origin(s.shell, view) is .Some((raw, _, _)) { .Some(.{ raw }) } else { .None }
+    }
+    if s.seat.focus is .Some(f) && s.lock_gate.accepts_focus(f.surface) { return .Some(f.surface) }
+    if look(s, session, barrier, session.pointer) is .Lock(spot) { return .Some(spot.surface) }
+    let all = s.lock_gate.surfaces.values_view()
+    if all.is_empty() { .None } else { .Some(all[0]) }
+}
+
+// ---- the router
+
+/// What a device did. Positions are in the layout.
+@derive(Copy) pub enum Signal {
+    Key { code: u32, press: bloodward.wayland.seat.Press }
+    Move { dx: f64, dy: f64 }
+    Place { x: f64, y: f64 }
+    Button { code: u32, press: bloodward.wayland.seat.Press }
+    Scroll(bloodward.wayland.pointer.Scroll)
+    FingerDown { slot: i32, x: f64, y: f64 }
+    FingerMove { slot: i32, x: f64, y: f64 }
+    FingerUp { slot: i32 }
+    FingerCancel { slot: i32 }
+    FingerFrame
+    Switch { device: bloodward.command.SwitchDevice, state: bloodward.command.SwitchState }
+    GestureBegin { shape: bloodward.command.GestureShape, fingers: u8 }
+    GestureUpdate { dx: f64, dy: f64, scale: f64, turned: f64 }
+    GestureEnd
+    GestureCancel
+}
+/// When: on the clients' clock in ms, and on the event loop's in ns.
+@derive(Copy) pub struct Moment { ms: u32, ns: u64 }
+/// Where a signal came from. `board` is the `Board` of a keyboard.
+pub struct Source { id: str, kinds: Vec<Kind>, scroll_factor: f64 = 1.0, mapped_to: bloodward.command.MappedTo = .Layout, board: Option<u64> = .None }
+/// What is left for the caller to do.
+@derive(Copy, Eq) pub enum Outcome { Handled, SwitchTerminal(i32) }
+
+/// A key binding that runs again while its key stays down. `focus` is where its last run left the
+/// focus, and `lock` the generation of the lock gate when it began.
+struct Repeat { binding: bloodward.command.Binding, due: u64, period: u64, focus: Option<bloodward.tree.NodeRef>, lock: u64 }
+/// Whether it has to end: something else moved the focus, or a lock came, even one that is gone
+/// again. Sway lets it go on. What the binding itself does to the focus is fine, or holding
+/// `focus right` would take one step.
+priv fn Repeat.stale(p: Repeat, session: bloodward.command.Session, gate: bloodward.wayland.LockGate) -> bool {
+    p.focus != focus_of(session) || !survives_lock(p.binding.kind) && (!gate.allows_normal() || gate.lock_gen != p.lock)
+}
+priv fn focus_of(session: bloodward.command.Session) -> Option<bloodward.tree.NodeRef> { session.tree.seat_focus(session.tree.default_seat) }
+/// A press on a surface holds the pointer there until every button is up. The origin is the surface's.
+/// ref: sway/input/seatop_down.c
+@derive(Copy) enum Grab { Hover, Down { surface: bloodward.wl.WlSurface, x: f64, y: f64 } }
+/// A finger on a surface, whose origin it keeps, or one that moves the pointer since its surface takes no touch.
+@derive(Copy) enum Finger { Touching { slot: i32, x: f64, y: f64 }, Pointing { slot: i32 } }
+priv fn Finger.slot(f: Finger) -> i32 { match f { .Touching { slot, .. } | .Pointing { slot } => slot } }
+@derive(Copy) struct Track { shape: bloodward.command.GestureShape, fingers: u8, dx: f64 = 0.0, dy: f64 = 0.0, scale: f64 = 1.0, turned: f64 = 0.0 }
+@derive(Copy) enum Gesture { Idle, Tracking(Track) }
+
+pub struct Router {
+    boards: Vec<Board> = []
+    next_board: u64 = 1
+    /// The board that the clients' keymap and modifiers come from.
+    active: Option<u64> = .None
+    repeat: Option<Repeat> = .None
+    grab: Grab = .Hover
+    buttons: Vec<u32> = []
+    fingers: Vec<Finger> = []
+    gesture: Gesture = .Idle
+    /// The surface that `follow` last gave the keyboard.
+    followed: Option<bloodward.wl.WlSurface> = .None
+}
+
+const BTN_LEFT: u32 = 272
+/// Scrolling up, down, left and right, as bindings name it. ref: include/sway/input/cursor.h:SWAY_SCROLL_UP
+const SCROLL_UP: u32 = 768
+
+pub fn Router.route(mut r: Router, mut s: bloodward.wayland.State, mut session: bloodward.command.Session, barrier: bloodward.tree.Barrier, from: Source, at: Moment, signal: Signal) -> Outcome needs { Deliver, std.Unsafe } {
+    match signal {
+        .Key { code, press } => return r.key(mut s, mut session, from, at, code, press),
+        .Move { dx, dy } => r.travel(mut s, mut session, barrier, at, .{ x: session.pointer.x + dx, y: session.pointer.y + dy }),
+        .Place { x, y } => r.travel(mut s, mut session, barrier, at, .{ x, y }),
+        .Button { code, press } => r.button(mut s, mut session, barrier, from, at, code, press),
+        .Scroll(e) => r.scroll(mut s, mut session, barrier, from, at, e),
+        .FingerDown { slot, x, y } => r.finger_down(mut s, mut session, barrier, at, slot, .{ x, y }),
+        .FingerMove { slot, x, y } => r.finger_move(mut s, mut session, barrier, at, slot, .{ x, y }),
+        .FingerUp { slot } => r.finger_up(mut s, mut session, barrier, at, slot),
+        .FingerCancel { slot } => { bloodward.wayland.touch.cancel(mut s, slot); r.finger_up(mut s, mut session, barrier, at, slot) },
+        .FingerFrame => bloodward.wayland.touch.frame(mut s),
+        .Switch { device, state } => if pick_switch(bindings(session), device, state, s.lock_gate) is .Some(b) { run(mut session, s.lock_gate, b, .None) },
+        .GestureBegin { shape, fingers } => r.gesture = .Tracking(.{ shape, fingers }),
+        .GestureUpdate { dx, dy, scale, turned } => if r.gesture is .Tracking(t) { r.gesture = .Tracking(.{ dx: t.dx + dx, dy: t.dy + dy, scale, turned: t.turned + turned, ..t }) },
+        .GestureEnd => if std.mem.replace(mut r.gesture, .Idle) is .Tracking(t) && pick_gesture(bindings(session), t.finish(), from.id) is .Some(b) { run(mut session, s.lock_gate, b, .None) },
+        .GestureCancel => r.gesture = .Idle,
+    }
+    .Handled
+}
+
+/// The only way that a binding runs, so the only place that has to keep one from running while the
+/// session is locked: a release or a repeat may have begun before the lock.
+/// ref: sway/commands/bind.c:seat_execute_command
+priv fn run(mut session: bloodward.command.Session, gate: bloodward.wayland.LockGate, b: bloodward.command.Binding, at: Option<std.SlotMap.Key<bloodward.tree.Container>>) needs { Deliver } {
+    if !permits(gate, b) { return }
+    let results = session.run_bound(b.command, at)
+    for r in results { if r.error is .Some(why) { std.sys.Stdio.eprintln("bloodward: binding '${b.command}': $why") } }
+    if results.all({ r => r.success }) { announce(mut session, b) }
+}
+
+/// Makes a board's keymap and modifiers the seat's.
+priv fn Router.activate(mut r: Router, mut s: bloodward.wayland.State, i: u64) needs { Deliver } {
+    let b = r.boards[i]
+    if r.active == .Some(b.id) { return }
+    r.active = .Some(b.id)
+    if bloodward.wayland.xkb.seal(b.map) is .Some(keymap) { bloodward.wayland.seat.set_keyboard(mut s, keymap, b.keys.repeat) }
+    bloodward.wayland.seat.set_modifiers(mut s, b.modifiers())
+}
+
+/// ref: sway/input/keyboard.c:handle_key_event
+priv fn Router.key(mut r: Router, mut s: bloodward.wayland.State, mut session: bloodward.command.Session, from: Source, at: Moment, code: u32, press: bloodward.wayland.seat.Press) -> Outcome needs { Deliver, std.Unsafe } {
+    let .Some(i) = r.boards.find_index({ b => from.board == .Some(b.id) }) else { return .Handled }
+    r.activate(mut s, i)
+    if !r.boards[i].count(code, press) { return .Handled }
+    // Bindings see the modifiers from before this key, and clients hear of it before its modifiers.
+    let terminal = r.boards[i].strike(code, press)
+    // Before any binding and whatever the lock: this is the way out of a broken session.
+    if terminal is .None { r.type_key(mut s, mut session, i, from, at, code, press) } else { r.rest() }
+    let _ = XkbState.update(r.boards[i].state, code + KEYCODE_OFFSET, press.code())
+    bloodward.wayland.seat.set_modifiers(mut s, r.boards[i].modifiers())
+    if terminal is .Some(n) { .SwitchTerminal(n) } else { .Handled }
+}
+
+/// Runs the bindings of a key, or else sends it to the focus.
+priv fn Router.type_key(mut r: Router, mut s: bloodward.wayland.State, mut session: bloodward.command.Session, i: u64, from: Source, at: Moment, code: u32, press: bloodward.wayland.seat.Press) needs { Deliver } {
+    let releasable = r.boards[i].pick(bindings(session), .Released, s.lock_gate, from.id)
+    let same = releasable is .Some(a) && r.boards[i].held is .Some(b) && a.kind == b.kind
+    let old = std.mem.replace(mut r.boards[i].held, if press == .Pressed || same { releasable } else { .None })
+    let released: Option<bloodward.command.Binding> = if press == .Released && !same { old } else { .None }
+    let pressed: Option<bloodward.command.Binding> = if press == .Pressed { r.boards[i].pick(bindings(session), .Pressed, s.lock_gate, from.id) } else { .None }
+    if released is .Some(b) { run(mut session, s.lock_gate, b, .None) }
+    if pressed is .Some(b) { run(mut session, s.lock_gate, b, .None) }
+    let rate = r.boards[i].keys.repeat
+    r.repeat = if pressed is .Some(b) && !once(b.kind) && rate.rate > 0 && rate.delay > 0 {
+        .Some(.{ binding: b.clone(), due: at.ns + rate.delay.to_u64() * 1_000_000, period: 1_000_000_000 / rate.rate.to_u64(), focus: focus_of(session), lock: s.lock_gate.lock_gen })
+    } else { .None }
+    if press == .Released || pressed is .None { r.send(mut s, i, at.ms, code, press) }
+}
+/// Clients see one keyboard. A key goes down with the first board that sends it, and up with the
+/// last. A board that sent a key down also sends it up, whatever that sets off, and no other does.
+priv fn Router.send(mut r: Router, mut s: bloodward.wayland.State, i: u64, ms: u32, code: u32, press: bloodward.wayland.seat.Press) needs { bloodward.wl.Shim } {
+    if press == .Released && !r.boards[i].sent.contains(code) { return }
+    r.boards[i].sent.retain { k => k != code }
+    let elsewhere = r.boards.any({ b => b.sent.contains(code) })
+    if press == .Pressed { r.boards[i].sent.push(code) }
+    if !elsewhere { bloodward.wayland.seat.key(mut s, ms, code, press) }
+}
+/// A keyboard leaves its board with this key down. That runs nothing.
+/// ref: wlroots/types/wlr_keyboard_group.c:refresh_state
+fn Router.lift(mut r: Router, mut s: bloodward.wayland.State, board: u64, ms: u32, code: u32) needs { bloodward.wl.Shim, XkbState } {
+    let .Some(i) = r.boards.find_index({ b => b.id == board }) else { return }
+    if !r.boards[i].count(code, .Released) { return }
+    for f in mut r.boards[i].facets { f.chord.release(code) }
+    r.boards[i].held = .None
+    r.repeat = .None
+    r.send(mut s, i, ms, code, .Released)
+    let _ = XkbState.update(r.boards[i].state, code + KEYCODE_OFFSET, 0)
+    if r.active == .Some(board) { bloodward.wayland.seat.set_modifiers(mut s, r.boards[i].modifiers()) }
+}
+priv fn once(kind: bloodward.command.BindingKind) -> bool { match kind { .Keysym(k) | .Keycode(k) => k.flags.no_repeat, _ => true } }
+
+pub fn Router.deadline(r: Router) -> Option<u64> { if r.repeat is .Some(p) { .Some(p.due) } else { .None } }
+/// ref: sway/input/keyboard.c:handle_keyboard_repeat
+pub fn Router.repeat_due(mut r: Router, mut session: bloodward.command.Session, gate: bloodward.wayland.LockGate, now: u64) needs { Deliver } {
+    r.end_stale(session, gate)
+    let .Some(p) = r.repeat else { return }
+    if now < p.due { return }
+    let binding = p.binding.clone()
+    run(mut session, gate, binding, .None)
+    r.repeat = .Some(.{ due: now + p.period, focus: focus_of(session), binding, period: p.period, lock: p.lock })
+}
+priv fn Router.end_stale(mut r: Router, session: bloodward.command.Session, gate: bloodward.wayland.LockGate) { if r.repeat is .Some(p) && p.stale(session, gate) { r.repeat = .None } }
+
+/// Forgets what waits for a device to go on.
+priv fn Router.rest(mut r: Router) { for b in mut r.boards { b.held = .None }; r.repeat = .None; r.grab = .Hover; r.gesture = .Idle }
+
+priv fn Router.travel(mut r: Router, mut s: bloodward.wayland.State, mut session: bloodward.command.Session, barrier: bloodward.tree.Barrier, at: Moment, to: bloodward.command.Pointer) needs { Deliver } {
+    session.pointer = to
+    session.keep_pointer_on_output()
+    r.hover(mut s, session, barrier, at.ms)
+}
+
+/// Tells the clients where the pointer is. Also for a pointer that stays while the windows move.
+/// ref: sway/input/seatop_default.c:handle_pointer_motion, handle_rebase, sway/input/seatop_down.c:handle_pointer_motion
+fn Router.hover(mut r: Router, mut s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, ms: u32) needs { bloodward.wl.Shim } {
+    let p = session.pointer
+    if r.grab is .Down { surface, x, y } && s.data.drag is .None && s.lock_gate.accepts_focus(surface) && s.pointer.focus is .Some(f) && f.surface == surface {
+        bloodward.wayland.pointer.motion(mut s, ms, p.x - x, p.y - y)
+        return
+    }
+    r.grab = .Hover
+    let .Some(spot) = look(s, session, barrier, p).spot() else { bloodward.wayland.pointer.enter(mut s, .None, 0.0, 0.0); return }
+    bloodward.wayland.pointer.enter(mut s, .Some(spot.surface), spot.x, spot.y)
+    bloodward.wayland.pointer.motion(mut s, ms, spot.x, spot.y)
+}
+
+/// ref: sway/input/seatop_default.c:handle_button
+priv fn Router.button(mut r: Router, mut s: bloodward.wayland.State, mut session: bloodward.command.Session, barrier: bloodward.tree.Barrier, from: Source, at: Moment, code: u32, press: bloodward.wayland.seat.Press) needs { Deliver } {
+    let under = look(s, session, barrier, session.pointer)
+    let bound = r.chord(session, under, from.id, code, press)
+    if bound is .Some(b) { run(mut session, s.lock_gate, b, under.window()) }
+    // As with keys, a client that saw the button go down also sees it come up.
+    if bound is .None || press == .Released { r.click(mut s, mut session, barrier, at, code, press) }
+}
+/// Adds a button to those that are down, or takes it away, and finds the binding for that.
+priv fn Router.chord(mut r: Router, session: bloodward.command.Session, under: Under, device: str, code: u32, press: bloodward.wayland.seat.Press) -> Option<bloodward.command.Binding> needs { XkbState } {
+    if press == .Pressed { r.buttons.push(code); r.buttons.sort() }
+    let mods = if r.boards.find({ b => r.active == .Some(b.id) }) is .Some(b) { b.held_mods() } else { 0 }
+    let found = pick_button(bindings(session), r.buttons, press, mods, under, device)
+    if press == .Released { r.buttons.retain { b => b != code } }
+    found
+}
+/// A button for the clients. A press also focuses what is there.
+priv fn Router.click(mut r: Router, mut s: bloodward.wayland.State, mut session: bloodward.command.Session, barrier: bloodward.tree.Barrier, at: Moment, code: u32, press: bloodward.wayland.seat.Press) needs { Deliver } {
+    if press == .Pressed {
+        let under = look(s, session, barrier, session.pointer)
+        focus_under(mut session, under)
+        if r.grab is .Hover && under.spot() is .Some(spot) { r.grab = .Down { surface: spot.surface, x: session.pointer.x - spot.x, y: session.pointer.y - spot.y } }
+    }
+    bloodward.wayland.pointer.button(mut s, at.ms, code, press)
+    if press == .Released && s.pointer.held.is_empty() { r.grab = .Hover; r.hover(mut s, session, barrier, at.ms) }
+}
+/// A click on a group's tab focuses what had the focus in the group last.
+priv fn focus_under(mut session: bloodward.command.Session, under: Under) needs { std.sys.Stdio } {
+    let node: bloodward.tree.NodeRef = match under {
+        .Nothing | .Lock(_) => return
+        .Workspace(k) => .Workspace(k)
+        .Window { container, .. } => {
+            let .Some(seat) = session.tree.seats_map.get_view(session.tree.default_seat) else { return }
+            seat.focus_stack.find({ n => n is .Container(k) && session.tree.has_ancestor(k, container) }) ?? .Container(container)
+        }
+    }
+    session.tree.set_focus(mut session.arranger, session.tree.default_seat, node) catch { e => std.sys.Stdio.eprintln("bloodward: cannot focus: $e") }
+}
+
+/// Each step also counts as a press and a release of one of the buttons that stand for scrolling.
+/// ref: sway/input/seatop_default.c:handle_pointer_axis
+priv fn Router.scroll(mut r: Router, mut s: bloodward.wayland.State, mut session: bloodward.command.Session, barrier: bloodward.tree.Barrier, from: Source, at: Moment, e: bloodward.wayland.pointer.Scroll) needs { Deliver } {
+    let taken: Vec<bloodward.command.Binding> = []
+    let under = look(s, session, barrier, session.pointer)
+    if e.value != 0.0 {
+        let button = SCROLL_UP + 2 * e.axis.code() + if e.value < 0.0 { 0 } else { 1 }
+        for press in [bloodward.wayland.seat.Press.Pressed, .Released] { if r.chord(session, under, from.id, button, press) is .Some(b) { taken.push(b) } }
+    }
+    for b in taken { run(mut session, s.lock_gate, b, under.window()) }
+    let factor = from.scroll_factor
+    if taken.is_empty() && factor != 0.0 { bloodward.wayland.pointer.axis(mut s, at.ms, .{ value: e.value * factor, value120: (e.value120.to_f64() * factor).round().to_i32_sat(), ..e }) }
+}
+
+/// ref: sway/input/seatop_default.c:handle_touch_down, sway/input/seatop_down.c:seatop_begin_touch_down
+priv fn Router.finger_down(mut r: Router, mut s: bloodward.wayland.State, mut session: bloodward.command.Session, barrier: bloodward.tree.Barrier, at: Moment, slot: i32, p: bloodward.command.Pointer) needs { Deliver } {
+    let under = look(s, session, barrier, p)
+    if under.spot() is .Some(spot) && bloodward.wayland.touch.down(mut s, at.ms, slot, spot.surface, spot.x, spot.y) {
+        r.fingers.push(.Touching { slot, x: p.x - spot.x, y: p.y - spot.y })
+        focus_under(mut session, under)
+        return
+    }
+    if r.fingers.any({ f => f is .Pointing { .. } }) { return } // one finger is enough to point
+    r.fingers.push(.Pointing { slot })
+    r.travel(mut s, mut session, barrier, at, p)
+    r.click(mut s, mut session, barrier, at, BTN_LEFT, .Pressed)
+}
+priv fn Router.finger_move(mut r: Router, mut s: bloodward.wayland.State, mut session: bloodward.command.Session, barrier: bloodward.tree.Barrier, at: Moment, slot: i32, p: bloodward.command.Pointer) needs { Deliver } {
+    match r.fingers.find({ f => f.slot() == slot }) {
+        .Some(.Pointing { .. }) => r.travel(mut s, mut session, barrier, at, p),
+        .Some(.Touching { x, y, .. }) => {
+            if !(s.data.drag is .Some(d) && d.grip == .Finger(slot)) { bloodward.wayland.touch.motion(mut s, at.ms, slot, p.x - x, p.y - y); return }
+            let spot = look(s, session, barrier, p).spot()
+            if spot is .Some(q) { bloodward.wayland.data_device.hover(mut s, .Some(q.surface), q.x, q.y); bloodward.wayland.touch.motion(mut s, at.ms, slot, q.x, q.y) }
+            else { bloodward.wayland.data_device.hover(mut s, .None, 0.0, 0.0) }
+        },
+        .None => (),
+    }
+}
+/// For a finger that was cancelled, `touch.up` finds nothing left to end.
+priv fn Router.finger_up(mut r: Router, mut s: bloodward.wayland.State, mut session: bloodward.command.Session, barrier: bloodward.tree.Barrier, at: Moment, slot: i32) needs { Deliver } {
+    let .Some(i) = r.fingers.find_index({ f => f.slot() == slot }) else { return }
+    match r.fingers.try_remove(i) {
+        .Some(.Pointing { .. }) => r.click(mut s, mut session, barrier, at, BTN_LEFT, .Released),
+        _ => bloodward.wayland.touch.up(mut s, at.ms, slot),
+    }
+}
+
+/// Gives the keyboard to the window that has the focus, when that changes or when nobody has it. In
+/// between, whoever took it through `seat.focus` keeps it.
+fn Router.follow(mut r: Router, mut s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier) needs { bloodward.wl.Shim } {
+    r.end_stale(session, s.lock_gate)
+    let _ = bloodward.wayland.seat.heard(mut s) // drops a focus from before a lock
+    if s.seat.now & bloodward.wl.WL_SEAT_CAPABILITY_KEYBOARD == 0 { r.followed = .None; return }
+    let want = wanted(s, session, barrier)
+    if want == r.followed && (want is .None || s.seat.focus.is_some()) { return }
+    r.followed = want
+    let _ = bloodward.wayland.seat.focus(mut s, want)
+}
+
+/// The board for these keys, made if no keyboard had them yet.
+fn Router.board_for(mut r: Router, keys: Keys) -> Option<u64> needs { Deliver } {
+    if r.boards.find({ b => b.keys == keys }) is .Some(b) { return .Some(b.id) }
+    let .Some(b) = Board.open(r.next_board, keys) else { return .None }
+    r.next_board += 1
+    r.boards.push(move b)
+    .Some(r.next_board - 1)
+}
+fn Router.drop_boards(mut r: Router, used: |u64| -> bool) needs { Deliver } {
+    for b in r.boards {
+        if used(b.id) { continue }
+        b.close()
+        if r.active == .Some(b.id) { r.active = .None; r.repeat = .None }
+    }
+    r.boards.retain { b => used(b.id) }
+}
+
+// ---- libinput
+
+@derive(Copy, Eq, Show) pub enum InputError { Udev, Context, Seat }
+@derive(Copy) struct Link { handle: bloodward.ffi.InputHandle, cookie: u64, udev: bloodward.ffi.UdevContext }
+/// A headless session has no devices. A suspended one gave them back, because another session has the seat.
+@derive(Copy) enum Context { Headless, Running(Link), Suspended(Link) }
+priv fn Context.link(c: Context) -> Option<Link> { match c { .Running(l) | .Suspended(l) => .Some(l), .Headless => .None } }
+/// `down` is the keys that it holds.
+struct Device { handle: bloodward.ffi.InputDevice, source: Source, down: Vec<u32> = [] }
+
+pub struct Input { context: Context = .Headless, devices: Vec<Device> = [], router: Router = Router {}, applied: Vec<bloodward.command.InputConfig> = [] }
+pub fn Input.headless() -> Input { Input {} }
+
+/// libinput opens and closes devices through the seat, which has to outlive this.
+/// ref: wlroots/backend/libinput/backend.c:backend_start
+pub fn Input.open(seat: bloodward.backend.seat.Seat) -> Input needs { bloodward.ffi.Udev, bloodward.ffi.Libinput, bloodward.ffi.Libseat } fails { InputError } {
+    let udev = bloodward.ffi.Udev.create() ?? fail InputError.Udev
+    errdefer { let _ = bloodward.ffi.Udev.unref(udev) }
+    let cookie = bloodward.ffi.input_devices_new(seat.handle)
+    errdefer bloodward.ffi.input_devices_drop(cookie)
+    let handle = bloodward.ffi.Libinput.create(udev, cookie) ?? fail InputError.Context
+    errdefer { let _ = bloodward.ffi.Libinput.unref(handle) }
+    provide { std.mem.Arena } {
+        let .Ok(name) = try std.ffi.CStr.from_str(seat.name()) else { fail InputError.Seat }
+        if bloodward.ffi.Libinput.assign_seat(handle, name) != 0 { fail InputError.Seat }
+    }
+    Input { context: .Running(.{ handle, cookie, udev }) }
+}
+pub fn Input.close(move i: Input) needs { bloodward.ffi.Udev, bloodward.ffi.Libinput, bloodward.wayland.xkb.Xkb, XkbState } {
+    for b in i.router.boards { b.close() }
+    for d in i.devices { let _ = bloodward.ffi.Libinput.unref_device(d.handle) }
+    let .Some(link) = i.context.link() else { return }
+    let _ = bloodward.ffi.Libinput.unref(link.handle)
+    bloodward.ffi.input_devices_drop(link.cookie)
+    let _ = bloodward.ffi.Udev.unref(link.udev)
+}
+pub fn Input.fd(i: Input) -> Option<i32> needs { bloodward.ffi.Libinput } { if i.context.link() is .Some(l) { .Some(bloodward.ffi.Libinput.fd(l.handle)) } else { .None } }
+
+/// Both leave events behind, which `dispatch` has to take at once: the fd does not tell of them.
+pub fn Input.suspend(mut i: Input) needs { bloodward.ffi.Libinput } {
+    let .Running(link) = i.context else { return }
+    bloodward.ffi.Libinput.suspend(link.handle)
+    i.router.rest()
+    i.context = .Suspended(link)
+}
+pub fn Input.resume(mut i: Input) needs { bloodward.ffi.Libinput, std.sys.Stdio } {
+    let .Suspended(link) = i.context else { return }
+    i.context = link.resumed(bloodward.ffi.Libinput.resume(link.handle))
+    if i.context is .Suspended(_) { std.sys.Stdio.eprintln("bloodward: the input devices did not come back; trying again when the seat next does") }
+}
+/// A failed resume leaves libinput suspended, so the next time that the seat comes back tries again.
+/// ref: libinput/src/udev-seat.c:udev_input_enable
+fn Link.resumed(link: Link, status: i32) -> Context { if status == 0 { .Running(link) } else { .Suspended(link) } }
+
+/// Takes every event that libinput has.
+pub fn Input.dispatch(mut i: Input, mut s: bloodward.wayland.State, mut session: bloodward.command.Session, barrier: bloodward.tree.Barrier, seat: bloodward.backend.seat.Seat, now: u64) needs { Deliver, bloodward.ffi.Libinput, Knobs, bloodward.ffi.Libseat, std.Unsafe } {
+    let .Some(link) = i.context.link() else { return }
+    if bloodward.ffi.Libinput.dispatch(link.handle) != 0 { std.sys.Stdio.eprintln("bloodward: libinput dispatch failed") }
+    while bloodward.ffi.Libinput.event(link.handle) is .Some(event) {
+        defer bloodward.ffi.Libinput.destroy_event(event)
+        let handle = bloodward.ffi.Libinput.device(event)
+        match bloodward.ffi.Libinput.kind(event) {
+            bloodward.ffi.INPUT_DEVICE_ADDED => i.added(mut s, session.settings.inputs, handle),
+            bloodward.ffi.INPUT_DEVICE_REMOVED => i.removed(mut s, handle),
+            kind => {
+                let .Some(d) = i.devices.find_index({ d => d.handle == handle }) else { continue }
+                let (ms, signals) = read(event, kind, handle, i.devices[d].source.mapped_to, session)
+                for signal in signals {
+                    if signal is .Key { code, press } {
+                        let was = i.devices[d].down.contains(code)
+                        i.devices[d].down.retain { k => k != code }
+                        if press == .Pressed { i.devices[d].down.push(code) } else if !was { continue }
+                    }
+                    if i.router.route(mut s, mut session, barrier, i.devices[d].source, .{ ms, ns: now }, signal) is .SwitchTerminal(n) && !seat.switch_session(n) {
+                        std.sys.Stdio.eprintln("bloodward: cannot switch to virtual terminal $n")
+                    }
+                }
+                bloodward.wayland.pointer.frame(mut s)
+                if kind == bloodward.ffi.INPUT_KEYBOARD_KEY { i.light(i.devices[d].source.board) }
+            },
+        }
+    }
+}
+
+/// Call after each batch of changes: applies new `input` rules, and has the keyboard and the pointer
+/// follow the windows.
+pub fn Input.refresh(mut i: Input, mut s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, ms: u32) needs { Deliver, bloodward.ffi.Libinput, Knobs } {
+    if i.context is .Headless { return }
+    let inputs = session.settings.inputs
+    if i.applied != inputs {
+        i.applied = inputs.clone()
+        for d in 0..i.devices.len() { i.configure(mut s, d, inputs, ms) }
+        i.settle(mut s)
+    }
+    i.router.follow(mut s, session, barrier)
+    // A drag hears of every motion, even one that goes nowhere, and would answer each turn with another.
+    if s.seat.now & bloodward.wl.WL_SEAT_CAPABILITY_POINTER == 0 || s.data.drag.is_some() { return }
+    i.router.hover(mut s, session, barrier, ms)
+    bloodward.wayland.pointer.frame(mut s)
+}
+
+priv fn Input.configure(mut i: Input, mut s: bloodward.wayland.State, d: u64, inputs: [bloodward.command.InputConfig], ms: u32) needs { Deliver, bloodward.ffi.Libinput, Knobs } {
+    let (id, kinds, old) = (i.devices[d].source.id.clone(), i.devices[d].source.kinds.clone(), i.devices[d].source.board)
+    let rules = rules_for(inputs, id, kinds)
+    apply(rules, i.devices[d].handle, id)
+    let board: Option<u64> = if kinds.contains(.Keyboard) { i.router.board_for(Keys.of(rules)) } else { .None }
+    // The new board never saw these go down, so it would not let them come up.
+    if old is .Some(was) && board != old { for code in std.mem.take(mut i.devices[d].down) { i.router.lift(mut s, was, ms, code) } }
+    i.devices[d].source = .{ id, kinds, scroll_factor: rules.scroll_factor ?? 1.0, mapped_to: rules.mapped_to ?? .Layout, board }
+}
+/// The devices or their rules changed: drops boards that no keyboard has, and tells the clients.
+priv fn Input.settle(mut i: Input, mut s: bloodward.wayland.State) needs { Deliver, bloodward.ffi.Libinput, Knobs } {
+    let used = i.devices.map { d => d.source.board }
+    i.router.drop_boards { id => used.contains(.Some(id)) }
+    if i.router.active is .None && !i.router.boards.is_empty() { i.router.activate(mut s, 0) }
+    for b in i.router.boards { i.light(.Some(b.id)) }
+    let now = 0u32
+    for d in i.devices { for k in d.source.kinds { now = now | match k { .Keyboard => bloodward.wl.WL_SEAT_CAPABILITY_KEYBOARD, .Pointer | .Touchpad => bloodward.wl.WL_SEAT_CAPABILITY_POINTER, .Touch => bloodward.wl.WL_SEAT_CAPABILITY_TOUCH, _ => 0 } } }
+    // A finger can point, where a client takes no touch. ref: sway/input/seat.c:seat_update_capabilities
+    if now & bloodward.wl.WL_SEAT_CAPABILITY_TOUCH != 0 { now = now | bloodward.wl.WL_SEAT_CAPABILITY_POINTER }
+    if s.seat.keymap is .None { now = now & ~bloodward.wl.WL_SEAT_CAPABILITY_KEYBOARD }
+    bloodward.wayland.seat.set_capabilities(mut s, now)
+}
+priv fn Input.light(i: Input, board: Option<u64>) needs { XkbState, Knobs } {
+    let .Some(b) = i.router.boards.find({ b => board == .Some(b.id) }) else { return }
+    let leds = b.leds()
+    for d in i.devices { if d.source.board == board { Knobs.leds(d.handle, leds) } }
+}
+
+priv fn Input.added(mut i: Input, mut s: bloodward.wayland.State, inputs: [bloodward.command.InputConfig], handle: bloodward.ffi.InputDevice) needs { Deliver, bloodward.ffi.Libinput, Knobs } {
+    let kinds: Vec<Kind> = []
+    let pointer: Kind = if bloodward.ffi.Libinput.tap_fingers(handle) > 0 { .Touchpad } else { .Pointer }
+    for (capability, kind) in [(0u32, Kind.Keyboard), (1, pointer), (2, .Touch), (3, .TabletTool), (4, .TabletPad), (6, .Switch)] {
+        if bloodward.ffi.Libinput.has_capability(handle, capability) != 0 { kinds.push(kind) }
+    }
+    let id = identifier(bloodward.ffi.Libinput.vendor(handle), bloodward.ffi.Libinput.product(handle), bloodward.ffi.Libinput.device_name(handle).to_str() ?? "")
+    i.devices.push(.{ handle: bloodward.ffi.Libinput.ref_device(handle), source: .{ id, kinds } })
+    i.configure(mut s, i.devices.len() - 1, inputs, 0) // it holds no keys yet
+    i.settle(mut s)
+}
+/// libinput let go of its keys, buttons and fingers before this.
+priv fn Input.removed(mut i: Input, mut s: bloodward.wayland.State, handle: bloodward.ffi.InputDevice) needs { Deliver, bloodward.ffi.Libinput, Knobs } {
+    let .Some(n) = i.devices.find_index({ d => d.handle == handle }) else { return }
+    let _ = i.devices.try_remove(n)
+    let _ = bloodward.ffi.Libinput.unref_device(handle)
+    i.settle(mut s)
+}
+
+/// ref: sway/input/input-manager.c:input_device_get_identifier
+priv fn identifier(vendor: u32, product: u32, name: str) -> str {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(std.text.trim(name)) { out.push(if c > 32 && c < 127 { c } else { '_' }) }
+    "$vendor:$product:${std.text.from_utf8_lossy(out)}"
+}
+
+const SWIPE_BEGIN: u32 = 800
+const SWIPE_UPDATE: u32 = 801
+const SWIPE_END: u32 = 802
+const PINCH_BEGIN: u32 = 803
+const PINCH_UPDATE: u32 = 804
+const PINCH_END: u32 = 805
+const HOLD_BEGIN: u32 = 806
+const HOLD_END: u32 = 807
+const SWITCH_TOGGLE: u32 = 900
+
+priv fn press_of(state: u32) -> bloodward.wayland.seat.Press { if state == 0 { .Released } else { .Pressed } }
+priv fn ms_of(usec: u64) -> u32 { (usec / 1000 & 0xffff_ffff).to_u32() }
+
+/// The time of an event, and what it says. Events that nothing here uses say nothing.
+/// ref: wlroots/backend/libinput/{keyboard,pointer,touch,switch}.c
+priv fn read(event: bloodward.ffi.InputEvent, kind: u32, device: bloodward.ffi.InputDevice, mapped_to: bloodward.command.MappedTo, session: bloodward.command.Session) -> (u32, Vec<Signal>) needs { bloodward.ffi.Libinput, Knobs } {
+    if kind == bloodward.ffi.INPUT_KEYBOARD_KEY && bloodward.ffi.Libinput.keyboard(event) is .Some(e) {
+        return (ms_of(bloodward.ffi.Libinput.key_time(e)), [.Key { code: bloodward.ffi.Libinput.key(e), press: press_of(bloodward.ffi.Libinput.key_state(e)) }])
+    }
+    if kind >= SWIPE_BEGIN && kind <= HOLD_END && Knobs.gesture(event) is .Some(e) { return (ms_of(Knobs.gesture_time(e)), read_gesture(e, kind)) }
+    if kind == SWITCH_TOGGLE && Knobs.switched(event) is .Some(e) {
+        let state: bloodward.command.SwitchState = if Knobs.switch_state(e) == 0 { .Off } else { .On }
+        return (0, match Knobs.switch_kind(e) { 1 => [.Switch { device: .Lid, state }], 2 => [.Switch { device: .Tablet, state }], _ => [] })
+    }
+    let area = span(session, mapped_to)
+    let (w, h) = (std.num.max(area.width, 0).to_u32(), std.num.max(area.height, 0).to_u32())
+    if kind >= bloodward.ffi.INPUT_TOUCH_DOWN && kind <= bloodward.ffi.INPUT_TOUCH_FRAME && bloodward.ffi.Libinput.touch(event) is .Some(e) {
+        let slot = if kind == bloodward.ffi.INPUT_TOUCH_FRAME { 0 } else { bloodward.ffi.Libinput.touch_slot(e) }
+        let placed = kind == bloodward.ffi.INPUT_TOUCH_DOWN || kind == bloodward.ffi.INPUT_TOUCH_MOTION
+        let (x, y) = if placed { (area.x.to_f64() + bloodward.ffi.Libinput.touch_x(e, w), area.y.to_f64() + bloodward.ffi.Libinput.touch_y(e, h)) } else { (0.0f64, 0.0f64) }
+        return (ms_of(bloodward.ffi.Libinput.touch_time(e)), match kind {
+            bloodward.ffi.INPUT_TOUCH_DOWN => [.FingerDown { slot, x, y }], bloodward.ffi.INPUT_TOUCH_MOTION => [.FingerMove { slot, x, y }]
+            bloodward.ffi.INPUT_TOUCH_UP => [.FingerUp { slot }], bloodward.ffi.INPUT_TOUCH_CANCEL => [.FingerCancel { slot }], _ => [.FingerFrame]
+        })
+    }
+    if kind < bloodward.ffi.INPUT_POINTER_MOTION || kind > bloodward.ffi.INPUT_POINTER_SCROLL_CONTINUOUS { return (0, []) }
+    let .Some(e) = bloodward.ffi.Libinput.pointer(event) else { return (0, []) }
+    (ms_of(bloodward.ffi.Libinput.pointer_time(e)), match kind {
+        bloodward.ffi.INPUT_POINTER_MOTION => [.Move { dx: bloodward.ffi.Libinput.dx(e), dy: bloodward.ffi.Libinput.dy(e) }]
+        bloodward.ffi.INPUT_POINTER_MOTION_ABSOLUTE => [.Place { x: area.x.to_f64() + bloodward.ffi.Libinput.abs_x(e, w), y: area.y.to_f64() + bloodward.ffi.Libinput.abs_y(e, h) }]
+        bloodward.ffi.INPUT_POINTER_BUTTON => [.Button { code: bloodward.ffi.Libinput.button(e), press: press_of(bloodward.ffi.Libinput.button_state(e)) }]
+        bloodward.ffi.INPUT_POINTER_SCROLL_WHEEL => read_scroll(e, .Wheel, device), bloodward.ffi.INPUT_POINTER_SCROLL_FINGER => read_scroll(e, .Finger, device)
+        bloodward.ffi.INPUT_POINTER_SCROLL_CONTINUOUS => read_scroll(e, .Continuous, device)
+        _ => [] // the older axis event, which repeats the others
+    })
+}
+priv fn read_scroll(e: bloodward.ffi.InputPointer, source: bloodward.wayland.pointer.AxisSource, device: bloodward.ffi.InputDevice) -> Vec<Signal> needs { bloodward.ffi.Libinput, Knobs } {
+    let out: Vec<Signal> = []
+    let direction: bloodward.wayland.pointer.Direction = if Knobs.natural_scroll(device) != 0 { .Inverted } else { .Identical }
+    for axis in [bloodward.wayland.pointer.Axis.Vertical, .Horizontal] {
+        if bloodward.ffi.Libinput.has_axis(e, axis.code()) == 0 { continue } // the wire and libinput number them alike
+        let value120 = if source == .Wheel { bloodward.ffi.Libinput.scroll_v120(e, axis.code()).round().to_i32_sat() } else { 0 }
+        out.push(.Scroll(.{ axis, value: bloodward.ffi.Libinput.scroll(e, axis.code()), value120, source, direction }))
+    }
+    out
+}
+priv fn read_gesture(e: GestureEvent, kind: u32) -> Vec<Signal> needs { Knobs } {
+    let fingers = Knobs.fingers(e).to_u8()
+    match kind {
+        SWIPE_BEGIN => [.GestureBegin { shape: .Swipe, fingers }], PINCH_BEGIN => [.GestureBegin { shape: .Pinch, fingers }], HOLD_BEGIN => [.GestureBegin { shape: .Hold, fingers }]
+        SWIPE_UPDATE => [.GestureUpdate { dx: Knobs.gesture_dx(e), dy: Knobs.gesture_dy(e), scale: 1.0, turned: 0.0 }]
+        PINCH_UPDATE => [.GestureUpdate { dx: Knobs.gesture_dx(e), dy: Knobs.gesture_dy(e), scale: Knobs.scale(e), turned: Knobs.turned(e) }]
+        _ => if Knobs.cancelled(e) != 0 { [.GestureCancel] } else { [.GestureEnd] }
+    }
+}
+
+/// The box that absolute positions spread over: one output, or the whole layout.
+priv fn span(session: bloodward.command.Session, mapped_to: bloodward.command.MappedTo) -> bloodward.tree.Rect {
+    if mapped_to is .Output(n) && session.tree.output_find_by_name(n) is .Some(k) && session.tree.outputs_map.get_view(k) is .Some(o) { return o.rect }
+    let all = Option<bloodward.tree.Rect>.None
+    for k in session.tree.outputs {
+        let .Some(o) = session.tree.outputs_map.get_view(k) else { continue }
+        let (a, b) = (all ?? o.rect, o.rect)
+        let (x, y) = (std.num.min(a.x, b.x), std.num.min(a.y, b.y))
+        all = .Some(.{ x, y, width: std.num.max(a.x + a.width, b.x + b.width) - x, height: std.num.max(a.y + a.height, b.y + b.height) - y })
+    }
+    all ?? .{}
+}

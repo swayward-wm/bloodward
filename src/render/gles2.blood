@@ -118,7 +118,7 @@ fn Program.make(fragment: std.ffi.CStr) -> Program needs { bloodward.ffi.Gles2 }
 pub struct Painter {
     priv solid: Program, priv rgba: Program, priv external: Option<Program>, priv quad: u32, priv upload: PixelUpload,
     priv images: Map<u64, CachedImage> = Map.new(), priv titles: Map<u64, CachedTitle> = Map.new(),
-    priv cursor: CursorImage,
+    priv cursor: CursorTheme,
 }
 
 fn Painter.open() -> Painter needs { bloodward.ffi.Gles2, bloodward.ffi.Xcursor, std.Unsafe, std.sys.Env } fails { RenderError } {
@@ -136,7 +136,7 @@ fn Painter.open() -> Painter needs { bloodward.ffi.Gles2, bloodward.ffi.Xcursor,
     bloodward.ffi.Gles2.bind_buffer(bloodward.ffi.GL_ARRAY_BUFFER, quad)
     bloodward.ffi.Gles2.buffer_data(bloodward.ffi.GL_ARRAY_BUFFER, 32, [0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0], bloodward.ffi.GL_STATIC_DRAW)
     if bloodward.ffi.Gles2.error() != 0 { fail RenderError.Shader }
-    .{ solid, rgba, external, quad, upload: pixel_upload(ext), cursor: load_cursor() }
+    .{ solid, rgba, external, quad, upload: pixel_upload(ext), cursor: CursorTheme.open() }
 }
 
 fn projection(view: bloodward.tree.Rect, r: bloodward.tree.Rect) -> [f32; 9] {
@@ -299,7 +299,7 @@ fn PopupLayer.queue(p: PopupLayer, mut todo: Vec<(bloodward.protocols.xdg_shell.
 }
 
 // ref: sway/sway/desktop/output.c:output_configure_scene
-fn compose(s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, out: u64, name: str, scale: i32, clip: bloodward.tree.Rect, cursor: CursorImage) -> ScenePass {
+fn compose(s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, out: u64, name: str, scale: i32, clip: bloodward.tree.Rect, cursor: CursorTheme) -> ScenePass {
     match select_pass(s.lock_gate, out) {
         .Lock(gen, surface) => {
             let pass = ScenePass { tag: .Lock(gen), color: 0x000000ff }
@@ -628,6 +628,7 @@ fn Target.render_impl(mut t: Target, mut r: Renderer, mut s: bloodward.wayland.S
     }
     let .Some(g) = std.mem.replace(mut r.painter, .None) else { fail RenderError.Context }
     let result = try {
+        if g.cursor.missing(s.pointer.cursor) is .Some(shape) { t.swapchain.bind(r.egl)?; g.cursor.load(shape) }
         let pass = compose(s, session, barrier, o.number, o.name, o.scale, t.clip, g.cursor)
         let delta = pass.damage(t.previous, t.clip)
         if delta.empty() {

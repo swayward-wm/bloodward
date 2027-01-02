@@ -137,6 +137,21 @@ EGL buffer age; KMS damage clips are not yet submitted.
   // ref: owl/src/input.c:handle_pointer_motion
   // ref: owl/src/cursor_shape.c:owl_set_cursor_theme
 
+- **As built (`p3-input`):** the repeat timer is a `TimerHeap` slot, not an fd of its own.
+  VT switching is checked before bindings, so that no binding can shadow it (Sway checks it after).
+  `Ctrl+Alt` with the keys F1 to F12 also counts where the keymap has no `XF86Switch_VT` keysyms, as
+  with `xkb_options srvrkeys:none` (Sway then does not switch). A repeating binding stops when
+  anything but itself moves the focus, and a normal one at a lock (Sway lets both go on). Keyboards
+  of different groups share no `--release` binding, and a client sees a key that two of them hold
+  come up once the last lets go. A cursor shape needs the serial of the last `wl_pointer.enter`.
+  If `libinput_resume` fails, input stays suspended until the seat is next enabled.
+  `input` settings that are checked and then dropped, as they have no effect yet:
+  `calibration_matrix`, `map_to_region`, `map_from_region`, `tool_mode`, `events toggle` and
+  `xkb_switch_layout`. `GET_INPUTS` still answers `[]`, and there are
+  no `input` events. Relative motion and constraints come with `pointer_constraints`, the
+  `--inhibited` rule with `shortcuts_inhibit`, and drags, resizes and `focus_follows_mouse` with
+  `p3-seat-ops`. Layer surfaces have to be added to `input.look` to get the pointer and touch.
+
 ### 1.5 Titlebars & Borders (`cairo` + `pangocairo` Texture Cache)
 
 - **Shared font metrics (from Phase 1):** `font_height` and baseline are computed via `pangocairo` so `deco_rect.height` in `GET_TREE` is identical between headless (Phase 1–2) and bare-metal (Phase 3).

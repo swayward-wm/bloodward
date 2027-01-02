@@ -49,6 +49,52 @@ pub fn Transform.is_sideways(t: Transform) -> bool { match t { .Turn90 | .Turn27
     // Sway resolves the connector at runtime and supersedes matching identifier fields.
     live_name: bool = false
 }
+@derive(Copy, Eq) pub enum SendEvents { Enabled, Disabled, DisabledOnExternalMouse }
+/// The buttons that one, two and three fingers stand for.
+@derive(Copy, Eq) pub enum FingerButtons { LeftRightMiddle, LeftMiddleRight }
+@derive(Copy, Eq) pub enum DragLock { Off, Timeout, Sticky }
+@derive(Copy, Eq) pub enum AccelProfile { Flat, Adaptive }
+@derive(Copy, Eq) pub enum ClickMethod { None, ButtonAreas, Clickfinger }
+@derive(Copy, Eq) pub enum ScrollMethod { None, TwoFinger, Edge, OnButtonDown }
+/// Where absolute positions are: over the whole layout, or on one output.
+@derive(Eq) pub enum MappedTo { Layout, Output(str) }
+/// What `input` commands say. `.None` leaves the choice to less specific rules, and then to the device.
+/// ref: include/sway/config.h:input_config
+@derive(Eq) pub struct InputConfig {
+    pub selector: str
+    pub events: Option<SendEvents> = .None
+    pub tap: Option<bool> = .None
+    pub tap_button_map: Option<FingerButtons> = .None
+    pub drag: Option<bool> = .None
+    pub drag_lock: Option<DragLock> = .None
+    pub pointer_accel: Option<f64> = .None
+    pub accel_profile: Option<AccelProfile> = .None
+    pub natural_scroll: Option<bool> = .None
+    pub left_handed: Option<bool> = .None
+    pub middle_emulation: Option<bool> = .None
+    pub click_method: Option<ClickMethod> = .None
+    pub clickfinger_button_map: Option<FingerButtons> = .None
+    pub scroll_method: Option<ScrollMethod> = .None
+    /// An event code; 0 is none.
+    pub scroll_button: Option<u32> = .None
+    pub scroll_button_lock: Option<bool> = .None
+    pub scroll_factor: Option<f64> = .None
+    pub dwt: Option<bool> = .None
+    pub dwtp: Option<bool> = .None
+    /// In degrees.
+    pub rotation_angle: Option<u32> = .None
+    pub mapped_to: Option<MappedTo> = .None
+    pub repeat_rate: Option<i32> = .None
+    pub repeat_delay: Option<i32> = .None
+    pub xkb_file: Option<str> = .None
+    pub xkb_rules: Option<str> = .None
+    pub xkb_model: Option<str> = .None
+    pub xkb_layout: Option<str> = .None
+    pub xkb_variant: Option<str> = .None
+    pub xkb_options: Option<str> = .None
+    pub xkb_capslock: Option<bool> = .None
+    pub xkb_numlock: Option<bool> = .None
+}
 priv const GAP_UNSET: i32 = std.i32.MIN
 priv fn unset_outer() -> bloodward.tree.SideGaps { .{ top: GAP_UNSET, bottom: GAP_UNSET, left: GAP_UNSET, right: GAP_UNSET } }
 priv struct WorkspaceConfig {
@@ -114,7 +160,7 @@ pub struct SessionConfig {
     pub title_padding: (i32, i32) = default_padding()
     pub title_border: i32 = 1
     pub options: Options = .{}
-    pub inputs: Vec<DeviceConfig> = []
+    pub inputs: Vec<InputConfig> = []
     pub seats: Vec<DeviceConfig> = []
     pub rules: Vec<WindowRule> = []
     pub deferred: Vec<str> = []
@@ -154,6 +200,39 @@ priv fn OutputConfig.merge_output(mut dest: OutputConfig, src: OutputConfig, cle
     merge(mut dest.adaptive_sync, src.adaptive_sync, clear)
     merge(mut dest.allow_tearing, src.allow_tearing, clear)
     merge(mut dest.hdr, src.hdr, clear)
+}
+/// Takes over what `src`, a more specific rule, says.
+pub fn InputConfig.merge_input(mut dest: InputConfig, src: InputConfig) {
+    merge(mut dest.events, src.events, false)
+    merge(mut dest.tap, src.tap, false)
+    merge(mut dest.tap_button_map, src.tap_button_map, false)
+    merge(mut dest.drag, src.drag, false)
+    merge(mut dest.drag_lock, src.drag_lock, false)
+    merge(mut dest.pointer_accel, src.pointer_accel, false)
+    merge(mut dest.accel_profile, src.accel_profile, false)
+    merge(mut dest.natural_scroll, src.natural_scroll, false)
+    merge(mut dest.left_handed, src.left_handed, false)
+    merge(mut dest.middle_emulation, src.middle_emulation, false)
+    merge(mut dest.click_method, src.click_method, false)
+    merge(mut dest.clickfinger_button_map, src.clickfinger_button_map, false)
+    merge(mut dest.scroll_method, src.scroll_method, false)
+    merge(mut dest.scroll_button, src.scroll_button, false)
+    merge(mut dest.scroll_button_lock, src.scroll_button_lock, false)
+    merge(mut dest.scroll_factor, src.scroll_factor, false)
+    merge(mut dest.dwt, src.dwt, false)
+    merge(mut dest.dwtp, src.dwtp, false)
+    merge(mut dest.rotation_angle, src.rotation_angle, false)
+    merge(mut dest.mapped_to, src.mapped_to, false)
+    merge(mut dest.repeat_rate, src.repeat_rate, false)
+    merge(mut dest.repeat_delay, src.repeat_delay, false)
+    merge(mut dest.xkb_file, src.xkb_file, false)
+    merge(mut dest.xkb_rules, src.xkb_rules, false)
+    merge(mut dest.xkb_model, src.xkb_model, false)
+    merge(mut dest.xkb_layout, src.xkb_layout, false)
+    merge(mut dest.xkb_variant, src.xkb_variant, false)
+    merge(mut dest.xkb_options, src.xkb_options, false)
+    merge(mut dest.xkb_capslock, src.xkb_capslock, false)
+    merge(mut dest.xkb_numlock, src.xkb_numlock, false)
 }
 priv fn merge<T: std.Clone>(mut dest: Option<T>, src: Option<T>, clear: bool) { if src is .Some(_) { dest = if clear { .None } else { src.clone() } } }
 // wl_output carries an integer buffer scale; layout keeps the fractional scale.

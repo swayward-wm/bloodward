@@ -1,12 +1,97 @@
+// wp_cursor_shape_manager_v1: a client names its cursor, and the renderer draws the theme's image.
+// ref: wlroots/types/wlr_cursor_shape_v1.c, sway/sway/input/cursor.c:handle_request_set_cursor_shape
 namespace bloodward.protocols.cursor_shape
 
-pub struct State {}
+const VERSION: i32 = 2
+
+/// The shapes in the order of their wire values, which start at 1. The last two came with version 2.
+@derive(Copy, Eq, Hash, Show) pub enum Shape {
+    Default, ContextMenu, Help, Pointer, Progress, Wait, Cell, Crosshair, Text, VerticalText, Alias, Copy, Move, NoDrop, NotAllowed, Grab, Grabbing
+    EResize, NResize, NeResize, NwResize, SResize, SeResize, SwResize, WResize, EwResize, NsResize, NeswResize, NwseResize, ColResize, RowResize
+    AllScroll, ZoomIn, ZoomOut, DndAsk, AllResize
+}
+const SHAPES: [Shape; 36] = [
+    .Default, .ContextMenu, .Help, .Pointer, .Progress, .Wait, .Cell, .Crosshair, .Text, .VerticalText, .Alias, .Copy, .Move, .NoDrop, .NotAllowed, .Grab, .Grabbing
+    .EResize, .NResize, .NeResize, .NwResize, .SResize, .SeResize, .SwResize, .WResize, .EwResize, .NsResize, .NeswResize, .NwseResize, .ColResize, .RowResize
+    .AllScroll, .ZoomIn, .ZoomOut, .DndAsk, .AllResize
+]
+/// ref: wayland-protocols cursor-shape-v1: wp_cursor_shape_device_v1_shape_is_valid
+fn Shape.from_wire(value: u32, version: i32) -> Option<Shape> {
+    let known = if version >= 2 { SHAPES.len() } else { SHAPES.len() - 2 }
+    if value >= 1 && value.to_u64() <= known { .Some(SHAPES[value.to_u64() - 1]) } else { .None }
+}
+
+/// The shape's name in an XCursor theme, which is its CSS name if it has one.
+pub fn Shape.name(s: Shape) -> std.ffi.CStr {
+    match s {
+        .Default => c"default", .ContextMenu => c"context-menu", .Help => c"help", .Pointer => c"pointer", .Progress => c"progress", .Wait => c"wait"
+        .Cell => c"cell", .Crosshair => c"crosshair", .Text => c"text", .VerticalText => c"vertical-text", .Alias => c"alias", .Copy => c"copy", .Move => c"move"
+        .NoDrop => c"no-drop", .NotAllowed => c"not-allowed", .Grab => c"grab", .Grabbing => c"grabbing"
+        .EResize => c"e-resize", .NResize => c"n-resize", .NeResize => c"ne-resize", .NwResize => c"nw-resize", .SResize => c"s-resize", .SeResize => c"se-resize"
+        .SwResize => c"sw-resize", .WResize => c"w-resize", .EwResize => c"ew-resize", .NsResize => c"ns-resize", .NeswResize => c"nesw-resize", .NwseResize => c"nwse-resize"
+        .ColResize => c"col-resize", .RowResize => c"row-resize", .AllScroll => c"all-scroll", .ZoomIn => c"zoom-in", .ZoomOut => c"zoom-out"
+        .DndAsk => c"dnd-ask", .AllResize => c"all-resize"
+    }
+}
+/// What themes from before the CSS names call it.
+/// ref: wlroots/xcursor/wlr_xcursor.c:wlr_xcursor_theme_get_cursor
+pub fn Shape.legacy_name(s: Shape) -> Option<std.ffi.CStr> {
+    match s {
+        .Default => .Some(c"left_ptr"), .Text => .Some(c"xterm"), .Pointer => .Some(c"hand1"), .Wait => .Some(c"watch"), .AllScroll => .Some(c"grabbing")
+        .SwResize => .Some(c"bottom_left_corner"), .SeResize => .Some(c"bottom_right_corner"), .SResize => .Some(c"bottom_side"), .WResize => .Some(c"left_side")
+        .EResize => .Some(c"right_side"), .NwResize => .Some(c"top_left_corner"), .NeResize => .Some(c"top_right_corner"), .NResize => .Some(c"top_side"), _ => .None
+    }
+}
+
+/// What a `wp_cursor_shape_device_v1` sets the cursor of.
+@derive(Copy) enum Device {
+    Pointer(bloodward.wl.WlPointer)
+    /// Inert: the seat has no tablets.
+    TabletTool
+}
+pub struct State { devices: Map<u64, Device> = Map.new<u64, Device>() }
 pub fn State.new() -> State { State {} }
 
-// Register this global only once the handlers are implemented.
-pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {}
-pub fn bind(mut s: bloodward.wayland.State, e: bloodward.ffi.Event) needs { bloodward.wl.Shim } {}
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } { let _ = bloodward.wl.Shim.global(bloodward.wl.WP_CURSOR_SHAPE_MANAGER_V1, VERSION, 0) }
+pub fn bind(mut s: bloodward.wayland.State, e: bloodward.ffi.Event) needs { bloodward.wl.Shim } {} // the manager has no events
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } { let _ = s.cursor_shape.devices.remove(raw) }
+
 pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs { bloodward.wl.Shim, std.os.Libc } fails { std.Malformed } {
-    bloodward.wayland.unimplemented_request(mut s, e, a)
+    if e.iface == bloodward.wl.WP_CURSOR_SHAPE_MANAGER_V1 {
+        match bloodward.wl.WpCursorShapeManagerV1.decode(e.op, a, b)? {
+            .Destroy => bloodward.wl.Shim.destroy(e.target),
+            .GetPointer { cursor_shape_device, pointer } => s.cursor_shape.devices.insert(cursor_shape_device.raw, .Pointer(pointer)),
+            .GetTabletToolV2 { cursor_shape_device, .. } => s.cursor_shape.devices.insert(cursor_shape_device.raw, .TabletTool),
+        }
+        return
+    }
+    match bloodward.wl.WpCursorShapeDeviceV1.decode(e.op, a, b)? {
+        .Destroy => bloodward.wl.Shim.destroy(e.target),
+        .SetShape { serial, shape } => {
+            let .Some(named) = Shape.from_wire(shape, bloodward.wl.Shim.version(e.target)) else {
+                bloodward.wayland.reject(mut s, e.client, e.target, bloodward.wl.WP_CURSOR_SHAPE_DEVICE_V1_ERROR_INVALID_SHAPE, c"invalid cursor shape")
+                return
+            }
+            if may_set(s, e.client, e.target, serial) { s.pointer.cursor = .Shape(named) }
+        },
+    }
+}
+
+/// Only the client under the pointer may, with the serial of the `wl_pointer.enter` that it got last
+/// and a `wl_pointer` that is still there. The rest is ignored, as the protocol says. Sway does not
+/// check the serial.
+priv fn may_set(s: bloodward.wayland.State, client: u64, device: u64, serial: u32) -> bool {
+    let (.Some(.Pointer(pointer)), .Some(f)) = (s.cursor_shape.devices.lookup(device), s.pointer.focus) else { return false }
+    f.client == client && s.lock_gate.accepts_focus(f.surface) && s.pointer.entered == serial && s.pointer.objects.any({ p => p.raw == pointer.raw })
+}
+
+test "cursor_shape maps every wire value to its name in the theme" {
+    let want = "default context-menu help pointer progress wait cell crosshair text vertical-text alias copy move no-drop not-allowed grab grabbing e-resize n-resize ne-resize nw-resize s-resize se-resize sw-resize w-resize ew-resize ns-resize nesw-resize nwse-resize col-resize row-resize all-scroll zoom-in zoom-out dnd-ask all-resize"
+    let got: Vec<str> = []
+    for value in 1..37u32 { if Shape.from_wire(value, 2) is .Some(s) { got.push(s.name().to_str()?) } }
+    assert std.text.join(got, " ") == want
+    assert Shape.from_wire(bloodward.wl.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ZOOM_OUT, 1) == .Some(.ZoomOut)
+    assert Shape.from_wire(bloodward.wl.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE, 1) == .Some(.NsResize)
+    assert Shape.from_wire(bloodward.wl.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_RESIZE, 2) == .Some(.AllResize)
+    for (bad, version) in [(0u32, 2i32), (bloodward.wl.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DND_ASK, 1), (bloodward.wl.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALL_RESIZE, 1), (37, 2), (std.u32.MAX, 2)] { assert Shape.from_wire(bad, version) is .None }
 }

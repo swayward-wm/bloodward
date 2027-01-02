@@ -9,7 +9,9 @@ const REGISTRY: u32 = 2
 struct Event { object: u32, op: u32, args: Vec<u32> }
 
 /// The server, and one client of it. `at` is the newest object ID that the client used.
-struct Rig { q: u64, s: bloodward.wayland.State, fd: i32, at: u32 = REGISTRY, globals: Vec<(u32, str)> = [] }
+struct Rig { q: u64, s: bloodward.wayland.State, socket: i32, fd: i32, at: u32 = REGISTRY, globals: Vec<(u32, str)> = [] }
+/// Another client of the same server. `Rig.trade` makes it the one that the rig speaks for.
+struct Guest { fd: i32, at: u32, globals: Vec<(u32, str)> }
 
 /// `again` is for a test that had a server before: the shim fills its protocol tables once per process.
 fn open(again: bool = false) -> Rig needs { bloodward.wl.Shim, std.os.Libc, std.sys.Env, std.sys.Stdio } fails { std.os.Errno, std.Malformed } {
@@ -25,16 +27,36 @@ fn open(again: bool = false) -> Rig needs { bloodward.wl.Shim, std.os.Libc, std.
     bloodward.wayland.output.advertise(mut s, .{ number: 1, name: "A", description: "a", width: 10, height: 10, refresh_mhz: 1, scale: 2 })
     let n = bloodward.wl.Shim.socket()
     assert n > 0 // needs a writable XDG_RUNTIME_DIR
-    let fd = std.os.into_raw(std.os.unix_connect("${std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""}/wayland-$n")?)
+    let r = Rig { q, s: move s, socket: n, fd: dial(n)? }
+    r.greet()?
+    move r
+}
+priv fn dial(socket: i32) -> i32 needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    let fd = std.os.into_raw(std.os.unix_connect("${std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""}/wayland-$socket")?)
     std.os.fcntl_nonblocking(fd, true)?
-    let r = Rig { q, s: move s, fd }
+    fd
+}
+/// Asks for the registry, and notes the globals.
+priv fn Rig.greet(mut r: Rig) needs { bloodward.wl.Shim, std.os.Libc, std.sys.Stdio } fails { std.Malformed } {
     for e in r.ask(1, 1, [REGISTRY]) {
         let bytes: Vec<u8> = []
         for w in e.args[2..e.args.len() - 1] { bytes.push_u32_le(w) }
         r.globals.push((e.args[0], std.text.from_utf8_slice(bytes[0..e.args[1].to_u64() - 1])?))
     }
-    move r
 }
+/// The rig now speaks for a new client. What it spoke for before is the guest.
+fn Rig.join(mut r: Rig) -> Guest needs { bloodward.wl.Shim, std.os.Libc, std.sys.Env, std.sys.Stdio } fails { std.os.Errno, std.Malformed } {
+    let g = Guest { fd: dial(r.socket)?, at: REGISTRY, globals: [] }
+    r.trade(mut g)
+    r.greet()?
+    move g
+}
+fn Rig.trade(mut r: Rig, mut g: Guest) {
+    std.mem.swap(mut r.fd, mut g.fd)
+    std.mem.swap(mut r.at, mut g.at)
+    std.mem.swap(mut r.globals, mut g.globals)
+}
+fn Guest.close(move g: Guest) needs { std.os.Libc } { std.os.close_quiet(std.os.from_raw(g.fd)) }
 fn close(move r: Rig) needs { bloodward.wl.Shim, std.os.Libc } {
     std.os.close_quiet(std.os.from_raw(r.fd))
     bloodward.wl.Shim.close()

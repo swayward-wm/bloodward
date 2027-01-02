@@ -36,6 +36,11 @@ pub fn default_keymap() -> Option<Keymap> needs { Xkb, std.os.Libc } {
     defer Xkb.context_unref(ctx)
     let .Some(map) = Xkb.keymap_from_names(ctx, .None, 0) else { return .None }
     defer Xkb.keymap_unref(map)
+    seal(map)
+}
+
+/// The text of a compiled keymap, for clients. The caller owns the fd.
+pub fn seal(map: std.ffi.Ptr<u8>) -> Option<Keymap> needs { Xkb, std.os.Libc } {
     let .Some(text) = Xkb.keymap_string(map, TEXT_V1) else { return .None }
     defer Xkb.free(text.as_ptr())
     let data = std.bytes.Bytes.new()

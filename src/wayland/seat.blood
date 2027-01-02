@@ -17,10 +17,14 @@ pub fn Press.code(p: Press) -> u32 { match p { .Released => 0, .Pressed => 1 } }
 @derive(Copy) struct Run { first: u32, last: u32 }
 const MAX_RUNS: u64 = 128 // ref: wlroots/include/wlr/types/wlr_seat.h:WLR_SERIAL_RINGSET_SIZE
 
+/// How clients repeat a held key: `rate` times a second, once it was down for `delay` ms.
+@derive(Copy, Eq) pub struct Repeat { pub rate: i32 = 25, pub delay: i32 = 600 } // ref: sway/sway/input/keyboard.c:sway_keyboard_configure
+
 pub struct State {
-    /// Lives as long as the process, because any later client may ask for a keyboard.
+    /// The seat owns this fd until `set_keyboard` replaces it: any later client may ask for a keyboard.
     /// `.None` if libxkbcommon failed; the seat then has no keyboard.
     keymap: Option<bloodward.wayland.xkb.Keymap> = .None
+    repeat: Repeat = .{}
     /// `wl_seat.capability` bits: what the seat has now, and all it ever had.
     now: u32 = bloodward.wl.WL_SEAT_CAPABILITY_POINTER
     ever: u32 = bloodward.wl.WL_SEAT_CAPABILITY_POINTER
@@ -86,10 +90,24 @@ pub fn on_seat(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlS
 priv fn create_keyboard(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlKeyboard) needs { bloodward.wl.Shim } {
     let .Some(k) = s.seat.keymap else { return }
     me.send_keymap(bloodward.wl.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, k.fd, k.size)
-    me.send_repeat_info(25, 600) // ref: sway/sway/input/keyboard.c:sway_keyboard_configure
+    me.send_repeat_info(s.seat.repeat.rate, s.seat.repeat.delay)
     let focus = heard(mut s) // before the new keyboard could get a `leave`
     s.seat.keyboards.push(.{ raw: me.raw, client })
     if focus is .Some(f) && f.client == client { let serial = s.seat.serial_for(client); s.seat.enter(me, f.surface, serial) }
+}
+
+/// Keys come from another kind of keyboard now. The seat takes over the keymap's fd; clients have their own duplicates.
+/// ref: wlroots/types/seat/wlr_seat_keyboard.c:wlr_seat_set_keyboard
+pub fn set_keyboard(mut s: bloodward.wayland.State, keymap: bloodward.wayland.xkb.Keymap, repeat: Repeat) needs { bloodward.wl.Shim, std.os.Libc } {
+    let old = s.seat.keymap
+    s.seat.keymap = .Some(keymap)
+    s.seat.repeat = repeat
+    for k in s.seat.keyboards {
+        let me = bloodward.wl.WlKeyboard { raw: k.raw }
+        me.send_keymap(bloodward.wl.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, keymap.fd, keymap.size)
+        me.send_repeat_info(repeat.rate, repeat.delay)
+    }
+    if old is .Some(k) { std.os.close_quiet(std.os.from_raw(k.fd)) }
 }
 
 pub fn on_keyboard(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlKeyboard, move req: bloodward.wl.WlKeyboardRequest) needs { bloodward.wl.Shim } {

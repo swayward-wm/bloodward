@@ -1,0 +1,535 @@
+namespace bloodward.backend.input
+
+// A router with real keymaps, one window and one lock surface, but no libinput.
+
+const WINDOW: u64 = 20 // the xdg_surface
+const META: u32 = 125
+const CTRL: u32 = 29
+const ALT: u32 = 56
+const SHIFT: u32 = 42
+const KEY_A: u32 = 30
+const KEY_B: u32 = 48
+const KEY_C: u32 = 46
+const KEY_F3: u32 = 61
+
+linear struct Desk { s: bloodward.wayland.State, session: bloodward.command.Session, barrier: bloodward.tree.Barrier, router: Router, from: Source, ns: u64 = 0 }
+
+/// `surface` becomes the only window of a 1920x1080 output. Every surface gets a large buffer.
+priv fn desk(move s: bloodward.wayland.State, surface: bloodward.wl.WlSurface) -> Desk needs { Deliver } fails { std.sys.IoError, std.Malformed, bloodward.tree.TreeError } {
+    let outputs: Vec<bloodward.wayland.output.Output> = [bloodward.backend.drm.create_headless(1)]
+    let session = bloodward.command.Session.open(.None, mut outputs)?
+    s.shell.surfaces = [.{ raw: WINDOW, wl: surface.raw, base: 2, state: .Mapped(.Idle) }]
+    s.shm.buffers.insert(4, .{ pool: 0, offset: 0, layout: .{ width: 4000, height: 4000, stride: 16000, format: .Xrgb8888 }, object: .Alive })
+    for raw in s.surfaces.objects.keys_view().to_vec() {
+        let client = bloodward.wayland.compositor.client_of(s.surfaces, raw) ?? 0
+        bloodward.wayland.compositor.on_surface(mut s, client, .{ raw }, .Attach { buffer: .Some(.{ raw: 4 }), x: 0, y: 0 })
+        bloodward.wayland.compositor.on_surface(mut s, client, .{ raw }, .Commit)
+    }
+    let router = Router {}
+    let from = Source { id: "1:1:kbd", kinds: [.Keyboard, .Pointer], board: router.board_for(Keys { layout: .Some("us") }) }
+    let d = Desk { s: move s, session: move session, barrier: bloodward.tree.Barrier.new(), router: move router, from: move from }
+    let ws = d.session.tree.focused_workspace() ?? d.session.tree.workspaces_map.keys_view()[0]
+    let k = d.session.tree.create_view(WINDOW, "window", "test") catch { e => { d.close(); fail e } }
+    d.session.views.insert(WINDOW, k)
+    let _ = d.session.tree.add_tiling(ws, k, 0) catch { e => { d.close(); fail e } }
+    d.session.tree.set_focus(mut d.session.arranger, d.session.tree.default_seat, .Container(k)) catch { e => { d.close(); fail e } }
+    d.settle()
+    move d
+}
+priv fn Desk.settle(mut d: Desk) {
+    d.session.tree.arrange_root(mut d.session.arranger)
+    d.barrier.commit_dirty(mut d.session.tree, 0, true)
+    d.barrier.expire(mut d.session.tree, bloodward.tree.TXN_TIMEOUT_NS)
+}
+/// Without a client there is a surface 1 of client 7, and a lock surface 2 of client 8.
+priv fn offline() -> Desk needs { Deliver } fails { std.sys.IoError, std.Malformed, bloodward.tree.TreeError } {
+    let s = bloodward.wayland.State.new(false)
+    for (raw, client) in [(1u64, 7u64), (2, 8)] { bloodward.wayland.compositor.on_compositor(mut s, client, .{ raw: 3 }, .CreateSurface { id: .{ raw } }) }
+    s.lock_gate.surfaces.insert(1, .{ raw: 2 })
+    desk(move s, .{ raw: 1 })?
+}
+priv fn Desk.close(move d: Desk) needs { bloodward.wayland.xkb.Xkb, XkbState, std.os.Libc } {
+    let Desk { s, session, barrier, router, .. } = move d
+    for b in router.boards { b.close() }
+    if s.seat.keymap is .Some(k) { std.os.close_quiet(std.os.from_raw(k.fd)) }
+    bloodward.tree.Barrier.close(move barrier, mut session.tree)
+}
+priv fn Desk.feed(mut d: Desk, signal: Signal) -> Outcome needs { Deliver, std.Unsafe } { d.router.route(mut d.s, mut d.session, d.barrier, d.from, .{ ms: 9, ns: d.ns }, signal) }
+/// One of everything that a client can hear of.
+priv fn Desk.use_all(mut d: Desk) needs { Deliver, std.Unsafe } {
+    d.router.follow(mut d.s, d.session, d.barrier)
+    let _ = d.strike([KEY_A])
+    for signal in [
+        Signal.Place { x: 800.0, y: 600.0 }, .Move { dx: 3.0, dy: 4.0 }, .Button { code: BTN_LEFT, press: .Pressed }, .Move { dx: 1.0, dy: 0.0 }, .Button { code: BTN_LEFT, press: .Released }
+        .Scroll(.{ axis: .Vertical, value: 15.0, value120: 120, source: .Wheel, direction: .Identical })
+        .FingerDown { slot: 0, x: 700.0, y: 500.0 }, .FingerMove { slot: 0, x: 701.0, y: 500.0 }, .FingerUp { slot: 0 }, .FingerFrame
+    ] { let _ = d.feed(signal); bloodward.wayland.pointer.frame(mut d.s) }
+}
+/// Presses keys in this order, and lets go of them in the opposite one. The last press decides the answer.
+priv fn Desk.strike(mut d: Desk, codes: [u32]) -> Outcome needs { Deliver, std.Unsafe } {
+    let last = Outcome.Handled
+    for code in codes { last = d.feed(.Key { code, press: .Pressed }) }
+    for i in 0..codes.len() { let _ = d.feed(.Key { code: codes[codes.len() - 1 - i], press: .Released }) }
+    last
+}
+/// The keys that something else does go through here: another keyboard than the desk's own.
+priv fn Desk.type_on(mut d: Desk, mut other: Source, code: u32, press: bloodward.wayland.seat.Press) needs { Deliver, std.Unsafe } {
+    std.mem.swap(mut d.from, mut other)
+    let _ = d.feed(.Key { code, press })
+    std.mem.swap(mut d.from, mut other)
+}
+/// Whether a container has this mark. `mark --toggle` shows each run of a binding, and leaves the focus alone.
+priv fn Desk.marked(d: Desk, mark: str) -> bool { d.session.tree.container_by_mark(mark).is_some() }
+/// The workspace that the last binding went to. Goes back to the window's.
+priv fn Desk.ran(mut d: Desk) -> str needs { Deliver } {
+    let name = d.place()
+    let _ = d.session.run("workspace 1")
+    d.settle()
+    if name == "1" { "" } else { name }
+}
+priv fn Desk.place(d: Desk) -> str { if d.session.tree.focused_workspace() is .Some(k) && d.session.tree.workspaces_map.get_view(k) is .Some(w) { w.name.clone() } else { "?" } }
+
+/// The surfaces that `enter` and `down` name to a keyboard, a pointer and a touch, and the kinds of event that carry input.
+priv fn heard(events: Vec<bloodward.wayland.wire_tests.Event>, ids: [u32; 3]) -> (Vec<u32>, str) {
+    let (surfaces, kinds, keyboard, pointer, touch) = (Vec.new<u32>(), Vec.new<str>(), ids[0], ids[1], ids[2])
+    for e in events {
+        let (surface, kind) = match (e.object, e.op) {
+            (k, 1) if k == keyboard => (e.args[1], ""), (k, 3) if k == keyboard => (0u32, "key")
+            (p, 0) if p == pointer => (e.args[1], ""), (p, 2) if p == pointer => (0u32, "motion"), (p, 3) if p == pointer => (0u32, "button"), (p, 4) if p == pointer => (0u32, "axis")
+            (t, 0) if t == touch => (e.args[2], "touch"), (t, 1) if t == touch => (0u32, "touch"), (t, 2) if t == touch => (0u32, "touch")
+            _ => (0u32, "")
+        }
+        if surface != 0 { surfaces.push(surface) }
+        if kind != "" && !kinds.contains(kind) { kinds.push(kind) }
+    }
+    (surfaces, std.text.join(kinds, " "))
+}
+
+const PHASES: [bloodward.wayland.LockPhase; 4] = [.Open, .Arming, .Locked, .Abandoned]
+
+test "lock_input runs only --locked bindings, and switches terminals in any phase" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, XkbState, std.os.Libc, std.sys.Host, bloodward.ffi.Pango, std.Unsafe } {
+        let q = bloodward.ffi.queue_new()
+        defer std.hot.box_drop<bloodward.ffi.Batch>(q)
+        assert bloodward.wl.Shim.open(q) >= 0
+        defer bloodward.wl.Shim.close()
+        let d = offline()?
+        defer d.close()
+        assert !d.session.run("bindsym Mod4+a workspace plain; bindsym --locked Mod4+b workspace locked; bindsym --release Mod4+c workspace late; bindsym --locked Ctrl+Mod1+F3 workspace shadow; bindsym --locked XF86Switch_VT_3 workspace shadow").contains("false")
+        assert !d.session.run("bindswitch lid:on workspace lid; bindswitch --locked tablet:on workspace tablet; bindgesture swipe:3:right workspace swipe; bindsym --locked --whole-window button2 workspace button").contains("false")
+        for phase in PHASES {
+            let open = phase == .Open
+            d.s.lock_gate.phase = phase
+            assert d.strike([META, KEY_A]) == .Handled && d.ran() == (if open { "plain" } else { "" })
+            assert d.strike([META, KEY_B]) == .Handled && d.ran() == "locked"
+            assert d.strike([META, KEY_C]) == .Handled && d.ran() == (if open { "late" } else { "" })
+            // Not even a --locked binding for the same keys gets in the way.
+            assert d.strike([CTRL, ALT, KEY_F3]) == .SwitchTerminal(3) && d.ran() == "" && d.router.deadline() is .None
+            let _ = d.feed(.Switch { device: .Lid, state: .On })
+            assert d.ran() == (if open { "lid" } else { "" })
+            let _ = d.feed(.Switch { device: .Tablet, state: .On })
+            assert d.ran() == "tablet"
+            let _ = d.feed(.GestureBegin { shape: .Swipe, fingers: 3 }); let _ = d.feed(.GestureUpdate { dx: 9.0, dy: 1.0, scale: 1.0, turned: 0.0 }); let _ = d.feed(.GestureEnd)
+            assert d.ran() == (if open { "swipe" } else { "" })
+            // As in Sway, a button binding needs a window under the pointer, and a lock leaves none.
+            let _ = d.feed(.Button { code: 274, press: .Pressed }); let _ = d.feed(.Button { code: 274, press: .Released })
+            assert d.ran() == (if open { "button" } else { "" })
+        }
+    }
+}
+
+test "lock_input switches terminals with every keymap" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, XkbState, std.os.Libc, std.sys.Host, bloodward.ffi.Pango, std.Unsafe } {
+        let q = bloodward.ffi.queue_new()
+        defer std.hot.box_drop<bloodward.ffi.Batch>(q)
+        assert bloodward.wl.Shim.open(q) >= 0
+        defer bloodward.wl.Shim.close()
+        let d = offline()?
+        defer d.close()
+        assert !d.session.run("bindsym --locked Ctrl+Mod1+F3 workspace shadow; bindsym Ctrl+F3 workspace near; bindsym Ctrl+Mod1+a workspace near").contains("false")
+        // `srvrkeys:none` takes the XF86Switch_VT keysyms out of the keymap.
+        for options in ["", "srvrkeys:none"] {
+            d.from.board = d.router.board_for(Keys { layout: .Some("us"), options: .Some(options.clone()) })
+            for phase in PHASES {
+                d.s.lock_gate.phase = phase
+                for i in 0..F_KEYS.len() {
+                    assert d.strike([CTRL, ALT, F_KEYS[i]]) == .SwitchTerminal(i.to_i32() + 1)
+                    assert d.strike([F_KEYS[i]]) == .Handled && d.strike([CTRL, F_KEYS[i]]) == .Handled && d.strike([ALT, F_KEYS[i]]) == .Handled
+                    let near = d.ran()
+                    assert near == (if phase == .Open && F_KEYS[i] == KEY_F3 { "near" } else { "" })
+                }
+                assert d.strike([CTRL, ALT, KEY_A]) == .Handled && d.ran() == (if phase == .Open { "near" } else { "" })
+            }
+        }
+    }
+}
+
+test "lock_input stops a release and a repeat that began before the lock" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, XkbState, std.os.Libc, std.sys.Host, bloodward.ffi.Pango, std.Unsafe } {
+        let q = bloodward.ffi.queue_new()
+        defer std.hot.box_drop<bloodward.ffi.Batch>(q)
+        assert bloodward.wl.Shim.open(q) >= 0
+        defer bloodward.wl.Shim.close()
+        let d = offline()?
+        defer d.close()
+        assert !d.session.run("bindsym Mod4+a mark --toggle plain; bindsym --locked Mod4+b mark --toggle locked; bindsym --release Mod4+c workspace late").contains("false")
+        let (first, later) = (600_000_000u64, 640_000_000u64) // the delay, then 25 a second
+        for (code, name) in [(KEY_A, "plain"), (KEY_B, "locked")] {
+            for phase in PHASES {
+                // `brief`: the session is open again by the time that the repeat is due. `seen`: the router follows in between.
+                for (brief, seen) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let goes_on = phase == .Open || code == KEY_B
+                    let _ = d.feed(.Key { code: META, press: .Pressed }); let _ = d.feed(.Key { code, press: .Pressed })
+                    assert d.marked(name) && d.router.deadline() == .Some(first)
+                    d.router.repeat_due(mut d.session, d.s.lock_gate, first - 1)
+                    assert d.marked(name)
+                    d.s.lock_gate.phase = phase
+                    if phase != .Open { d.s.lock_gate.lock_gen += 1 }
+                    if seen { d.router.follow(mut d.s, d.session, d.barrier); assert d.router.deadline().is_some() == goes_on }
+                    if brief { d.s.lock_gate.phase = .Open }
+                    d.router.repeat_due(mut d.session, d.s.lock_gate, first)
+                    assert d.marked(name) != goes_on && d.router.deadline() == (if goes_on { .Some(later) } else { .None })
+                    let _ = d.feed(.Key { code, press: .Released }); let _ = d.feed(.Key { code: META, press: .Released })
+                    assert d.router.deadline() is .None && d.marked(name) != goes_on
+                    d.s.lock_gate.phase = .Open
+                    let _ = d.session.run("unmark")
+                }
+            }
+        }
+        for phase in PHASES {
+            d.s.lock_gate.phase = .Open
+            let _ = d.feed(.Key { code: META, press: .Pressed }); let _ = d.feed(.Key { code: KEY_C, press: .Pressed })
+            assert d.ran() == ""
+            d.s.lock_gate.phase = phase
+            let _ = d.feed(.Key { code: KEY_C, press: .Released }); let _ = d.feed(.Key { code: META, press: .Released })
+            assert d.ran() == (if phase == .Open { "late" } else { "" })
+        }
+    }
+}
+
+test "input a repeat ends when something else moves the focus" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, XkbState, std.os.Libc, std.sys.Host, bloodward.ffi.Pango, std.Unsafe } {
+        let q = bloodward.ffi.queue_new()
+        defer std.hot.box_drop<bloodward.ffi.Batch>(q)
+        assert bloodward.wl.Shim.open(q) >= 0
+        defer bloodward.wl.Shim.close()
+        let d = offline()?
+        defer d.close()
+        assert !d.session.run("bindsym Mod4+a workspace back_and_forth; bindsym --locked Mod4+b mark --toggle locked; workspace 2; workspace 1").contains("false")
+        d.settle()
+        bloodward.wayland.seat.set_capabilities(mut d.s, 3)
+        let (first, later) = (600_000_000u64, 640_000_000u64)
+        // The binding itself moves the focus each time, and goes on.
+        let _ = d.feed(.Key { code: META, press: .Pressed }); let _ = d.feed(.Key { code: KEY_A, press: .Pressed })
+        d.settle(); d.router.follow(mut d.s, d.session, d.barrier)
+        assert d.place() == "2" && d.router.deadline() == .Some(first)
+        d.router.repeat_due(mut d.session, d.s.lock_gate, first)
+        d.settle(); d.router.follow(mut d.s, d.session, d.barrier)
+        assert d.place() == "1" && d.s.seat.focus.is_some() && d.router.deadline() == .Some(later)
+        // Anything else that moves it ends the repeat, even if the router only hears of it when it is due.
+        let _ = d.session.run("workspace 2")
+        d.settle(); d.router.follow(mut d.s, d.session, d.barrier)
+        assert d.router.deadline() is .None
+        let _ = d.feed(.Key { code: KEY_A, press: .Released })
+        let _ = d.session.run("workspace 1")
+        let _ = d.feed(.Key { code: KEY_B, press: .Pressed })
+        assert d.marked("locked") && d.router.deadline() == .Some(first)
+        let _ = d.session.run("workspace 2")
+        d.router.repeat_due(mut d.session, d.s.lock_gate, first)
+        assert d.marked("locked") && d.router.deadline() is .None
+    }
+}
+
+test "input a failed resume leaves the devices suspended, and the next one brings them back" {
+    provide { bloodward.ffi.Udev, bloodward.ffi.Libinput, std.sys.Host } {
+        let .Some(udev) = bloodward.ffi.Udev.create() else { assert false; return }
+        defer { let _ = bloodward.ffi.Udev.unref(udev) }
+        let .Some(handle) = bloodward.ffi.Libinput.create(udev, 0) else { assert false; return } // without a seat it opens nothing
+        defer { let _ = bloodward.ffi.Libinput.unref(handle) }
+        let link = Link { handle, cookie: 0, udev }
+        let i = Input { context: .Running(link) }
+        i.suspend()
+        assert i.context is .Suspended(_)
+        i.context = link.resumed(-1)
+        assert i.context is .Suspended(_)
+        i.resume()
+        assert i.context is .Running(_)
+    }
+}
+
+/// A client's `wl_seat` objects: the keyboard, the pointer and the touch, as `heard` takes them, and a surface.
+priv fn sit(mut r: bloodward.wayland.wire_tests.Rig) -> ([u32; 3], u32, bloodward.wl.WlSurface) needs { bloodward.wl.Shim, std.os.Libc, std.sys.Stdio } {
+    let (comp, seat) = (r.bind("wl_compositor", 6), r.bind("wl_seat", 9))
+    let (pointer, keyboard, touch) = (r.make(seat, 0), r.make(seat, 1), r.make(seat, 2))
+    let surface = r.make(comp, 0)
+    ([keyboard, pointer, touch], surface, r.surface())
+}
+
+test "lock_input delivers keys, pointer and touch to the lock client only" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, XkbState, std.os.Libc, std.sys.Host, bloodward.ffi.Pango, std.Unsafe } {
+        let r = bloodward.wayland.wire_tests.open()?
+        r.s.seat.keymap = bloodward.wayland.xkb.default_keymap()
+        bloodward.wayland.seat.set_capabilities(mut r.s, 7)
+        let (ids, window, window_handle) = sit(mut r)
+        let guest = r.join()?
+        let (lock_ids, lock, lock_handle) = sit(mut r)
+        r.trade(mut guest)
+        // From here the rig speaks for the window's client, and the guest is the one that locks.
+        let clients = r.s.surfaces.objects.values_view().map { o => o.client }
+        assert clients.len() == 2 && clients[0] != clients[1]
+        let d = desk(std.mem.replace(mut r.s, bloodward.wayland.State.new(false)), window_handle)?
+        d.router.follow(mut d.s, d.session, d.barrier)
+        let _ = d.strike([KEY_A]) // both clients now have the router's keymap
+        let _ = r.hear()
+        r.trade(mut guest); let _ = r.hear(); r.trade(mut guest)
+        for phase in PHASES[1..4] {
+            d.use_all()
+            let (surfaces, kinds) = heard(r.hear(), ids)
+            assert surfaces.len() > 0 && surfaces.all({ x => x == window }) && kinds == "key motion button axis touch"
+            r.trade(mut guest); assert r.hear().is_empty(); r.trade(mut guest)
+            // Locked with a button and a finger down on the window, which then hears of no more than their end.
+            let _ = d.feed(.Button { code: BTN_LEFT, press: .Pressed }); let _ = d.feed(.FingerDown { slot: 5, x: 700.0, y: 500.0 })
+            let _ = r.hear()
+            d.s.lock_gate.phase = phase
+            let _ = d.feed(.Move { dx: 9.0, dy: 9.0 }); let _ = d.feed(.FingerMove { slot: 5, x: 720.0, y: 500.0 })
+            let _ = d.feed(.Button { code: BTN_LEFT, press: .Released }); let _ = d.feed(.FingerUp { slot: 5 })
+            d.use_all()
+            let (none, quiet) = heard(r.hear(), ids)
+            assert none.is_empty() && quiet == ""
+            assert d.s.seat.focus is .None && d.s.pointer.focus is .None && d.s.touch.points.is_empty()
+            r.trade(mut guest); assert r.hear().is_empty(); r.trade(mut guest) // it has no lock surface yet
+            // The lock client gets all of it, and the other nothing whatsoever.
+            d.s.lock_gate.surfaces.insert(1, lock_handle)
+            d.use_all()
+            assert r.hear().is_empty()
+            r.trade(mut guest)
+            let (locked, all) = heard(r.hear(), lock_ids)
+            assert locked == [lock, lock, lock] && all == "key motion button axis touch"
+            // Unlocked, it hears of no more than the end of its focus.
+            d.s.lock_gate.surfaces.clear()
+            d.s.lock_gate.phase = .Open
+            d.router.follow(mut d.s, d.session, d.barrier)
+            d.router.hover(mut d.s, d.session, d.barrier, 9)
+            let (over, still) = heard(r.hear(), lock_ids)
+            assert over.is_empty() && still == ""
+            r.trade(mut guest)
+        }
+        d.close()
+        guest.close()
+        bloodward.wayland.wire_tests.close(move r)
+    }
+}
+
+test "input bindings match keys as Sway does" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, XkbState, std.os.Libc, std.sys.Host, bloodward.ffi.Pango, std.Unsafe } {
+        let q = bloodward.ffi.queue_new()
+        defer std.hot.box_drop<bloodward.ffi.Batch>(q)
+        assert bloodward.wl.Shim.open(q) >= 0
+        defer bloodward.wl.Shim.close()
+        let d = offline()?
+        defer d.close()
+        let (digit_2, left) = (3u32, 105u32)
+        // Each line is some bindings, the keys that go down in turn, and the workspace that it leads to.
+        let cases: Vec<(str, Vec<u32>, str)> = [
+            ("bindsym Mod4+Shift+2 workspace raw", [META, SHIFT, digit_2], "raw"), ("bindsym Mod4+at workspace shifted", [META, SHIFT, digit_2], "shifted")
+            ("bindcode Mod4+38 workspace code", [META, KEY_A], "code"), ("bindsym Mod4+a workspace plain", [META, KEY_A], "plain")
+            ("bindsym a+b workspace chord", [KEY_B, KEY_A], "chord"), ("bindsym a+b workspace chord", [KEY_A, KEY_C], "")
+            ("bindsym c workspace newest", [KEY_A, KEY_C], "newest") // one key matches while another is down
+            ("bindsym a workspace any; bindsym --input-device=1:1:kbd a workspace own", [KEY_A], "own"), ("bindsym --input-device=2:2:other a workspace other", [KEY_A], "")
+            ("bindsym --release Super_L workspace tap", [META], "tap"), ("bindsym --release Super_L workspace tap", [META, KEY_A], "")
+            ("bindsym Group1+a workspace group; bindsym a workspace none", [KEY_A], "group"), ("bindsym Group2+a workspace group", [KEY_A], "")
+            ("bindsym --to-code Mod4+Left workspace position", [META, left], "position")
+        ]
+        for (lines, codes, want) in cases {
+            assert !d.session.run(lines).contains("false")
+            let _ = d.strike(codes)
+            assert d.ran() == want
+            d.session.settings.modes = bloodward.command.SessionConfig {}.modes
+        }
+        // Caps Lock does not count once it is up again.
+        let _ = d.strike([58])
+        assert d.router.boards[0].modifiers().locked == 2 && !d.session.run("bindsym Mod4+a workspace caps").contains("false")
+        let _ = d.strike([META, KEY_A])
+        assert d.ran() == "caps" && d.router.boards[0].leds() == 2
+        d.session.settings.modes = bloodward.command.SessionConfig {}.modes
+        // A second keyboard with the same key down changes nothing until both let go.
+        assert !d.session.run("bindsym a workspace once; bindsym --no-repeat b workspace still").contains("false")
+        for _ in 0..2u64 { let _ = d.feed(.Key { code: KEY_A, press: .Pressed }) }
+        assert d.ran() == "once"
+        let _ = d.feed(.Key { code: KEY_A, press: .Released })
+        assert d.router.deadline().is_some()
+        let _ = d.feed(.Key { code: KEY_A, press: .Released })
+        assert d.router.deadline() is .None
+        let _ = d.feed(.Key { code: KEY_B, press: .Pressed })
+        assert d.router.deadline() is .None && d.ran() == "still"
+    }
+}
+
+test "input keys reach the focus unless a binding takes them, and keymaps follow the keyboard" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, XkbState, std.os.Libc, std.sys.Host, bloodward.ffi.Pango, std.Unsafe } {
+        let r = bloodward.wayland.wire_tests.open()?
+        let (comp, seat) = (r.bind("wl_compositor", 6), r.bind("wl_seat", 9))
+        r.s.seat.keymap = bloodward.wayland.xkb.default_keymap()
+        bloodward.wayland.seat.set_capabilities(mut r.s, 3)
+        let k = r.make(seat, 1)
+        let _ = r.make(comp, 0); let window = r.surface()
+        let d = desk(std.mem.replace(mut r.s, bloodward.wayland.State.new(false)), window)?
+        assert !d.session.run("bindsym Mod4+b nop").contains("false")
+        d.router.follow(mut d.s, d.session, d.barrier)
+        let _ = r.hear()
+        let _ = d.feed(.Key { code: META, press: .Pressed })
+        assert bloodward.wayland.wire_tests.names(r.hear()) == "$k.0 $k.5 $k.3 $k.4" // keymap and repeat_info, the key, then its modifier
+        let _ = d.feed(.Key { code: KEY_B, press: .Pressed }); let _ = d.feed(.Key { code: KEY_B, press: .Released })
+        assert r.hear().is_empty()
+        let _ = d.feed(.Key { code: META, press: .Released })
+        assert bloodward.wayland.wire_tests.names(r.hear()) == "$k.3 $k.4"
+        // Another keyboard has its own keymap and repeat rate. One that agrees in both shares them.
+        d.from.board = d.router.board_for(Keys { layout: .Some("de"), repeat: .{ rate: 40, delay: 200 } })
+        assert d.router.boards.len() == 2 && d.router.board_for(Keys { layout: .Some("us") }) == .Some(1) && d.router.boards.len() == 2
+        let _ = d.feed(.Key { code: KEY_A, press: .Pressed })
+        let got = r.hear()
+        assert bloodward.wayland.wire_tests.names(got) == "$k.0 $k.5 $k.3" && got[1].args == [40, 200]
+        // An invalid layout falls back to the default.
+        assert d.router.board_for(Keys { layout: .Some("no-such-layout") }) == .Some(3)
+        d.router.drop_boards { id => id == 3 }
+        assert d.router.boards.len() == 1 && d.router.active is .None
+        // Whoever takes the focus by other means keeps it until the focused window changes.
+        assert bloodward.wayland.seat.focus(mut d.s, .None) == .Moved
+        d.router.follow(mut d.s, d.session, d.barrier)
+        assert d.s.seat.focus is .Some(f) && f.surface == window
+        d.close()
+        bloodward.wayland.wire_tests.close(move r)
+    }
+}
+
+/// The `wl_keyboard.key` events: each key, and whether it went down.
+priv fn keys_in(events: Vec<bloodward.wayland.wire_tests.Event>, keyboard: u32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for e in events { if e.object == keyboard && e.op == 3 { out.push((e.args[2], e.args[3])) } }
+    out
+}
+test "input keyboards of different groups do not let go of each other's keys" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, XkbState, std.os.Libc, std.sys.Host, bloodward.ffi.Pango, std.Unsafe } {
+        let r = bloodward.wayland.wire_tests.open()?
+        let (comp, seat) = (r.bind("wl_compositor", 6), r.bind("wl_seat", 9))
+        r.s.seat.keymap = bloodward.wayland.xkb.default_keymap()
+        bloodward.wayland.seat.set_capabilities(mut r.s, 3)
+        let k = r.make(seat, 1)
+        let _ = r.make(comp, 0); let window = r.surface()
+        let d = desk(std.mem.replace(mut r.s, bloodward.wayland.State.new(false)), window)?
+        d.router.follow(mut d.s, d.session, d.barrier)
+        let other = Source { id: "2:2:kbd", kinds: [.Keyboard], board: d.router.board_for(Keys { layout: .Some("de") }) }
+        assert d.router.boards.len() == 2
+        let _ = r.hear()
+        // Both hold the same key. The client sees it go down once, and up when the last lets go.
+        let _ = d.feed(.Key { code: KEY_A, press: .Pressed })
+        assert keys_in(r.hear(), k) == [(KEY_A, 1)]
+        d.type_on(mut other, KEY_A, .Pressed)
+        let _ = d.feed(.Key { code: KEY_A, press: .Released })
+        assert keys_in(r.hear(), k).is_empty() && d.s.seat.pressed == [KEY_A]
+        d.type_on(mut other, KEY_A, .Released)
+        assert keys_in(r.hear(), k) == [(KEY_A, 0)] && d.s.seat.pressed.is_empty()
+        // A binding takes the key from one of them, which then does not let go of the other's either.
+        assert !d.session.run("bindsym --input-device=2:2:kbd a nop; bindsym --release Mod4+c workspace late").contains("false")
+        let _ = d.feed(.Key { code: KEY_A, press: .Pressed })
+        d.type_on(mut other, KEY_A, .Pressed); d.type_on(mut other, KEY_A, .Released)
+        assert keys_in(r.hear(), k) == [(KEY_A, 1)]
+        let _ = d.feed(.Key { code: KEY_A, press: .Released })
+        assert keys_in(r.hear(), k) == [(KEY_A, 0)]
+        // Nor does the other keyboard run, or lose, a --release binding that waits on this one.
+        let _ = d.feed(.Key { code: META, press: .Pressed }); let _ = d.feed(.Key { code: KEY_C, press: .Pressed })
+        d.type_on(mut other, KEY_B, .Pressed); d.type_on(mut other, KEY_B, .Released)
+        d.type_on(mut other, KEY_C, .Pressed); d.type_on(mut other, KEY_C, .Released)
+        assert d.place() == "1"
+        let _ = d.feed(.Key { code: KEY_C, press: .Released })
+        assert d.ran() == "late"
+        let _ = d.feed(.Key { code: META, press: .Released })
+        let _ = r.hear()
+        // A keyboard that changes groups lets go of what it holds in the old one, and only of that.
+        d.router.follow(mut d.s, d.session, d.barrier)
+        let _ = d.feed(.Key { code: META, press: .Pressed }); let _ = d.feed(.Key { code: KEY_A, press: .Pressed })
+        d.type_on(mut other, KEY_B, .Pressed)
+        let _ = d.feed(.Key { code: KEY_C, press: .Pressed }); let _ = d.feed(.Key { code: KEY_C, press: .Released })
+        let _ = r.hear()
+        for code in [META, KEY_A] { d.router.lift(mut d.s, 1, 9, code) }
+        assert keys_in(r.hear(), k) == [(META, 0), (KEY_A, 0)] && d.s.seat.pressed == [KEY_B]
+        assert d.router.boards[0].modifiers() == .{} && d.s.seat.modifiers == .{} && d.router.boards[0].down.is_empty()
+        d.from.board = other.board
+        let _ = d.feed(.Key { code: KEY_A, press: .Released })
+        assert keys_in(r.hear(), k).is_empty()
+        d.close()
+        bloodward.wayland.wire_tests.close(move r)
+    }
+}
+
+test "input pointer clamps to the outputs, finds what is under it and holds a press there" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, XkbState, std.os.Libc, std.sys.Host, bloodward.ffi.Pango, std.Unsafe } {
+        let q = bloodward.ffi.queue_new()
+        defer std.hot.box_drop<bloodward.ffi.Batch>(q)
+        assert bloodward.wl.Shim.open(q) >= 0
+        defer bloodward.wl.Shim.close()
+        let d = offline()?
+        defer d.close()
+        let _ = d.feed(.Move { dx: -50.0, dy: 99999.0 })
+        assert d.session.pointer_position().0 == 0.0 && d.session.pointer_position().1 > 1079.9 && d.session.pointer_position().1 < 1080.0
+        assert !d.session.run("workspace 1; bindsym button1 workspace title; bindsym --border button2 workspace border; bindsym --whole-window button3 workspace whole; bindsym --whole-window button4 workspace up").contains("false")
+        // The title bar, the left border, and the window.
+        let spots: [(f64, f64, Part); 3] = [(900.0, 10.0, .Titlebar), (1.0, 500.0, .Border), (900.0, 500.0, .Contents)]
+        for (x, y, part) in spots {
+            let _ = d.feed(.Place { x, y })
+            assert look(d.s, d.session, d.barrier, d.session.pointer) is .Window { part: got, spot, .. } && got == part && spot.is_some() == (part == .Contents)
+            assert d.s.pointer.focus.is_some() == (part == .Contents)
+            for (button, want) in [(272u32, part == .Titlebar), (274, part != .Contents), (273, true)] {
+                let _ = d.feed(.Button { code: button, press: .Pressed }); let _ = d.feed(.Button { code: button, press: .Released })
+                assert (d.ran() != "") == want
+            }
+        }
+        // A wheel turns as button 4 and 5, and an unbound one reaches the client. Lifting the fingers is not a step.
+        let turn = bloodward.wayland.pointer.Scroll { axis: .Vertical, value: -15.0, value120: -120, source: .Wheel, direction: .Identical }
+        let _ = d.feed(.Scroll(turn))
+        assert d.ran() == "up"
+        for value in [15.0f64, 0.0] { let _ = d.feed(.Scroll(.{ value, ..turn })); assert d.ran() == "" }
+        // A press holds the pointer to its surface, even over the title bar. Then it looks again.
+        d.session.settings.modes = bloodward.command.SessionConfig {}.modes
+        let _ = d.feed(.Button { code: BTN_LEFT, press: .Pressed }); let _ = d.feed(.Place { x: 900.0, y: 10.0 })
+        assert d.router.grab is .Down { .. } && d.s.pointer.focus is .Some(f) && f.surface.raw == 1
+        let _ = d.feed(.Button { code: BTN_LEFT, press: .Released })
+        assert d.router.grab is .Hover && d.s.pointer.focus is .None
+        // A finger points where the client takes no touch, and only one does.
+        let _ = d.feed(.FingerDown { slot: 0, x: 900.0, y: 500.0 }); let _ = d.feed(.FingerDown { slot: 1, x: 100.0, y: 300.0 })
+        assert d.router.grab is .Down { .. } && d.session.pointer_position() == (900.0, 500.0)
+        let _ = d.feed(.FingerUp { slot: 0 })
+        assert d.router.grab is .Hover && d.router.fingers.is_empty() && d.s.pointer.held.is_empty()
+    }
+}
+
+test "input rules go from the general to the specific" {
+    let configs: [bloodward.command.InputConfig; 4] = [
+        .{ selector: "1:2:pad", tap: .Some(false), scroll_factor: .Some(0.5), xkb_numlock: .Some(true), mapped_to: .Some(.Layout) }
+        .{ selector: "*", tap: .Some(true), pointer_accel: .Some(-0.25), repeat_rate: .Some(40), xkb_layout: .Some("us,de"), mapped_to: .Some(.Output("DP-1")) }
+        .{ selector: "type:touchpad", natural_scroll: .Some(true), pointer_accel: .Some(0.5), accel_profile: .Some(.Flat) }, .{ selector: "type:pointer", left_handed: .Some(true) }
+    ]
+    let pad = rules_for(configs, "1:2:pad", [.Touchpad])
+    assert pad == .{
+        selector: "1:2:pad", tap: .Some(false), scroll_factor: .Some(0.5), xkb_numlock: .Some(true), mapped_to: .Some(.Layout), natural_scroll: .Some(true), pointer_accel: .Some(0.5)
+        accel_profile: .Some(.Flat), repeat_rate: .Some(40), xkb_layout: .Some("us,de")
+    }
+    assert Keys.of(pad) == .{ layout: .Some("us,de"), repeat: .{ rate: 40, delay: 600 }, locks: 16 }
+    let mouse = rules_for(configs, "3:4:mouse", [.Pointer])
+    assert mouse.tap == .Some(true) && mouse.pointer_accel == .Some(-0.25) && mouse.left_handed == .Some(true) && mouse.natural_scroll is .None && mouse.mapped_to == .Some(.Output("DP-1"))
+    assert Keys.of(.{ selector: "*", xkb_capslock: .Some(true), xkb_numlock: .Some(false) }).locks == 2 && Keys.of(.{ selector: "*" }) == Keys {}
+    assert identifier(1133, 16500, " Logitech G\u{e9}nie ") == "1133:16500:Logitech_G__nie"
+}
+
+priv fn bound(directions: Vec<bloodward.command.GestureDirection>, exact: bool, fingers: u8) -> bloodward.command.Binding {
+    .{ command: "$exact ${directions.len()} $fingers", kind: .Gesture(.{ shape: .Pinch, fingers, directions: directions.clone(), exact }) }
+}
+test "input gestures choose the most precise binding" {
+    let all = [bound([], false, 0), bound([.Right], false, 2), bound([.Right, .Outward], false, 2), bound([.Right], true, 2), bound([.Left], false, 2)]
+    let t = Track { shape: .Pinch, fingers: 2, dx: 5.0, dy: -4.0, scale: 1.5, turned: 1.0 }
+    assert t.finish().directions == [.Right, .Outward]
+    assert pick_gesture(all, t.finish(), "pad") is .Some(b) && b.command == "false 2 2"
+    assert pick_gesture(all, Track { scale: 1.0, ..t }.finish(), "pad") is .Some(b) && b.command == "true 1 2"
+    assert pick_gesture(all, Track { fingers: 4, ..t }.finish(), "pad") is .Some(b) && b.command == "false 0 0"
+    assert pick_gesture(all, Track { shape: .Hold, ..t }.finish(), "pad") is .None
+}

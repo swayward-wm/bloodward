@@ -514,6 +514,11 @@ priv fn failed(why: str) -> CommandResult { CommandResult.failure(why) }
 pub fn Session.run(mut s: Session, input: str, reload: ReloadTiming = .Immediate) -> str needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
     std.json.encode(s.run_commands(input, .Live, .None, reload))
 }
+/// Runs what a binding says, on `at` if it has to do with a window there, or else on the focus.
+/// ref: sway/commands/bind.c:seat_execute_command
+pub fn Session.run_bound(mut s: Session, command: str, at: Option<std.SlotMap.Key<bloodward.tree.Container>>) -> Vec<CommandResult> needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
+    s.run_commands(command, .Live, if at is .Some(k) { .Some(Target { node: .Container(k), origin: .Chosen }) } else { .None })
+}
 priv fn Session.focused_con_id(s: Session) -> Option<u64> {
     if s.tree.seat_focus(s.tree.default_seat) is .Some(.Container(k)) && s.tree.containers_map.get_view(k) is .Some(c) { return .Some(c.id) }
     .None
@@ -829,12 +834,12 @@ workspace_auto_back_and_forth yes
         }
         assert !s.run("default_border pixel; floating_modifier Mod4; tiling_drag_threshold 5").contains("false")
         assert s.settings.inputs.len() == 2 && s.settings.inputs[0].selector == "type:touchpad"
-        assert s.settings.inputs[0].settings == [("tap", "enabled"), ("pointer_accel", "0.25")]
+        assert s.settings.inputs[0] == .{ selector: "type:touchpad", tap: .Some(true), pointer_accel: .Some(0.25) }
         assert (bloodward.ipc.query(s, bloodward.ipc.GET_SEATS, "") ?? "").contains("developer")
         assert s.settings.bars.len() == 1 && s.settings.bars[0].id == "status"
         assert s.settings.bars[0].settings.contains(("background", "#000055ff"))
         assert !s.run("bar mode toggle status; input * repeat_rate 30").contains("false")
-        assert s.settings.bars[0].settings.contains(("mode", "hide")) && s.settings.inputs[1].settings.contains(("repeat_rate", "30"))
+        assert s.settings.bars[0].settings.contains(("mode", "hide")) && s.settings.inputs[1].repeat_rate == .Some(30)
         assert !s.run("workspace other; workspace other").contains("false")
         let .Some(w) = s.tree.focused_workspace() else { assert false; return }
         assert s.tree.workspaces_map.get_view(w) is .Some(ws) && ws.name == "1"
