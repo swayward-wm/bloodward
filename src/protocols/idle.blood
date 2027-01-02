@@ -1,12 +1,168 @@
 namespace bloodward.protocols.idle
 
-pub struct State {}
+// Two protocols: clients that wait for the user to be idle, and surfaces that keep the session awake.
+// Requests and input carry no clock. They leave a notification `.Fresh`, and the next `sync` starts
+// its time. So with nobody waiting there is no timer, and input costs no more than a look at a list.
+
+/// Whether an idle inhibitor matters to a notification.
+@derive(Copy, Eq) enum Heed { Inhibitors, InputOnly }
+@derive(Copy, Eq, Show) enum Stage { Fresh, Waiting { due: u64 }, Idle, Inhibited }
+@derive(Copy) struct Notification { me: bloodward.wl.ExtIdleNotificationV1, timeout: u64, heed: Heed, stage: Stage = .Fresh }
+@derive(Copy) struct Inhibitor { raw: u64, surface: u64 }
+/// Whether anything now keeps the session awake.
+@derive(Copy, Eq, Show) pub enum Hold { Free, Inhibited }
+
+pub struct State { notifications: Vec<Notification> = [], inhibitors: Vec<Inhibitor> = [], hold: Hold = .Free }
 pub fn State.new() -> State { State {} }
 
-// Register this global only once the handlers are implemented.
-pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {}
+pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
+    let _ = bloodward.wl.Shim.global(bloodward.wl.EXT_IDLE_NOTIFIER_V1, 2, 0)
+    let _ = bloodward.wl.Shim.global(bloodward.wl.ZWP_IDLE_INHIBIT_MANAGER_V1, 1, 0)
+}
 pub fn bind(mut s: bloodward.wayland.State, e: bloodward.ffi.Event) needs { bloodward.wl.Shim } {}
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+
 pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs { bloodward.wl.Shim, std.os.Libc } fails { std.Malformed } {
-    bloodward.wayland.unimplemented_request(mut s, e, a)
+    match e.iface {
+        bloodward.wl.EXT_IDLE_NOTIFIER_V1 => match bloodward.wl.ExtIdleNotifierV1.decode(e.op, a, b)? {
+            .GetIdleNotification { id, timeout, .. } => { s.idle.watch(id, timeout, .Inhibitors); return },
+            .GetInputIdleNotification { id, timeout, .. } => { s.idle.watch(id, timeout, .InputOnly); return },
+            .Destroy => {}
+        },
+        bloodward.wl.ZWP_IDLE_INHIBIT_MANAGER_V1 => match bloodward.wl.ZwpIdleInhibitManagerV1.decode(e.op, a, b)? {
+            .CreateInhibitor { id, surface } => { s.idle.inhibitors.push(Inhibitor { raw: id.raw, surface: surface.raw }); return },
+            .Destroy => {}
+        },
+        bloodward.wl.EXT_IDLE_NOTIFICATION_V1 => { let _ = bloodward.wl.ExtIdleNotificationV1.decode(e.op, a, b)? },
+        _ => { let _ = bloodward.wl.ZwpIdleInhibitorV1.decode(e.op, a, b)? },
+    }
+    gone(mut s, e.iface, e.target)
+    bloodward.wl.Shim.destroy(e.target)
+}
+fn State.watch(mut i: State, me: bloodward.wl.ExtIdleNotificationV1, ms: u32, heed: Heed) { i.notifications.push(Notification { me, timeout: ms.to_u64() * 1_000_000, heed }) }
+
+/// The user did something. Call for every input event, of any kind.
+/// ref: wlroots/types/wlr_idle_notify_v1.c:wlr_idle_notifier_v1_notify_activity
+pub fn activity(mut i: State) needs { bloodward.wl.Shim } {
+    for n in mut i.notifications {
+        if n.stage == .Inhibited { continue }
+        if n.stage == .Idle { n.me.send_resumed() }
+        n.stage = .Fresh
+    }
+}
+
+/// Whether a surface that the user can see wants the session awake. While the session is locked only
+/// lock surfaces count. `shown` tells whether a window is on screen.
+/// ref: sway/sway/desktop/idle_inhibit_v1.c:sway_idle_inhibit_v1_is_active
+pub fn inhibited(s: bloodward.wayland.State, shown: |u64| -> bool) -> Hold {
+    for i in s.idle.inhibitors {
+        let mapped = bloodward.wayland.compositor.buffer_size(s, i.surface) is .Some(_)
+        let seen = if !s.lock_gate.allows_normal() { s.lock_gate.accepts_focus(.{ raw: i.surface }) }
+            else if bloodward.protocols.layer_shell.live_role(s.layer_shell, i.surface) { true }
+            else if s.shell.surfaces.find({ x => x.wl == i.surface }) is .Some(x) { shown(x.raw) } else { false }
+        if mapped && seen { return .Inhibited }
+    }
+    .Free
+}
+
+/// Once per turn of the event loop: starts the time of whoever has none, and tells those whose time is up.
+/// ref: wlroots/types/wlr_idle_notify_v1.c:notification_reset_timer, wlr_idle_notifier_v1_set_inhibited
+pub fn sync(mut i: State, hold: Hold, now: u64) needs { bloodward.wl.Shim } {
+    i.hold = hold
+    for n in mut i.notifications {
+        if n.heed == .Inhibitors && hold == .Inhibited {
+            if n.stage == .Idle { n.me.send_resumed() }
+            n.stage = .Inhibited
+            continue
+        }
+        if n.stage is .Fresh | .Inhibited { n.stage = .Waiting { due: now.saturating_add(n.timeout) } }
+        if n.stage is .Waiting { due } && now >= due { n.stage = .Idle; n.me.send_idled() }
+    }
+}
+/// When `sync` next has something to say.
+pub fn deadline(i: State) -> Option<u64> {
+    let first: Option<u64> = .None
+    for n in i.notifications { if n.stage is .Waiting { due } { first = .Some(std.num.min(due, first ?? due)) } }
+    first
+}
+
+pub fn surface_gone(mut i: State, surface: u64) { i.inhibitors.retain { x => x.surface != surface } }
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
+    if iface == bloodward.wl.EXT_IDLE_NOTIFICATION_V1 { s.idle.notifications.retain { n => n.me.raw != raw } }
+    if iface == bloodward.wl.ZWP_IDLE_INHIBITOR_V1 { s.idle.inhibitors.retain { x => x.raw != raw } }
+}
+
+test "idle notifications time out, resume on input and heed inhibitors" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = bloodward.protocols.output_wire.open()?
+        defer bloodward.protocols.output_wire.close(move r)
+        let _ = bloodward.wl.Shim.global(bloodward.wl.WL_SEAT, 9, 0)
+        let (seat, _) = bloodward.protocols.output_wire.wire_bind(mut r, "wl_seat", 9)
+        let _ = bloodward.wl.Shim.global(bloodward.wl.EXT_IDLE_NOTIFIER_V1, 1, 0)
+        let (notifier, _) = bloodward.protocols.output_wire.wire_bind(mut r, "ext_idle_notifier_v1", 1)
+        let (slow, quick) = (r.make(notifier, 1, [5, seat]), r.make(notifier, 1, [0, seat]))
+        assert deadline(r.s.idle) is .None
+        sync(mut r.s.idle, .Free, 100)
+        assert bloodward.protocols.output_wire.names(r.hear()) == "$quick.0" && deadline(r.s.idle) == .Some(5_000_100)
+        activity(mut r.s.idle)
+        sync(mut r.s.idle, .Free, 4_000_000)
+        assert bloodward.protocols.output_wire.names(r.hear()) == "$quick.1 $quick.0" && deadline(r.s.idle) == .Some(9_000_000)
+        sync(mut r.s.idle, .Free, 9_000_000)
+        assert bloodward.protocols.output_wire.names(r.hear()) == "$slow.0" && deadline(r.s.idle) is .None
+        sync(mut r.s.idle, .Inhibited, 9_000_001)
+        assert bloodward.protocols.output_wire.names(r.hear()) == "$slow.1 $quick.1" && deadline(r.s.idle) is .None
+        activity(mut r.s.idle)
+        sync(mut r.s.idle, .Inhibited, std.u64.MAX)
+        assert r.hear().is_empty()
+        sync(mut r.s.idle, .Free, 10_000_000) // the whole time again
+        assert bloodward.protocols.output_wire.names(r.hear()) == "$quick.0" && deadline(r.s.idle) == .Some(15_000_000)
+        let _ = r.ask(slow, 0, [])
+        assert deadline(r.s.idle) is .None && r.s.idle.notifications.len() == 1
+    }
+}
+test "idle notifier is version 2, whose input notifications do not heed inhibitors" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = bloodward.protocols.output_wire.open()?
+        defer bloodward.protocols.output_wire.close(move r)
+        let _ = bloodward.wl.Shim.global(bloodward.wl.WL_SEAT, 9, 0)
+        let (seat, _) = bloodward.protocols.output_wire.wire_bind(mut r, "wl_seat", 9)
+        advertise(mut r.s)
+        let told = r.hear()[0].args.clone()
+        assert told[told.len() - 1] == 2
+        r.globals.push((told[0], "ext_idle_notifier_v1"))
+        let notifier = r.bind("ext_idle_notifier_v1", 2)
+        let _ = r.make(notifier, 1, [0, seat])
+        let input = r.make(notifier, 2, [0, seat])
+        assert r.s.idle.notifications.len() == 2
+        sync(mut r.s.idle, .Inhibited, 1)
+        assert bloodward.protocols.output_wire.names(r.hear()) == "$input.0"
+    }
+}
+test "idle inhibitors count while they can be seen, and under a lock only on its surfaces" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = bloodward.protocols.output_wire.open()?
+        defer bloodward.protocols.output_wire.close(move r)
+        let _ = bloodward.wl.Shim.global(bloodward.wl.ZWP_IDLE_INHIBIT_MANAGER_V1, 1, 0)
+        let (manager, _) = bloodward.protocols.output_wire.wire_bind(mut r, "zwp_idle_inhibit_manager_v1", 1)
+        bloodward.protocols.single_pixel.advertise(mut r.s)
+        let (pixels, _) = bloodward.protocols.output_wire.wire_bind(mut r, "wp_single_pixel_buffer_manager_v1", 1)
+        let wl = r.make(r.bind("wl_compositor", 6), 0)
+        let h = r.surface()
+        r.s.shell.surfaces.push(.{ raw: 77, wl: h.raw, base: 0 })
+        let (one, _) = (r.make(manager, 1, [wl]), r.make(manager, 1, [wl]))
+        assert inhibited(r.s) { _ => true } == .Free // not mapped
+        let buffer = r.make(pixels, 1, [0, 0, 0, 0xffffffff])
+        let _ = r.ask(wl, 1, [buffer, 0, 0])
+        r.s.shell.surfaces.clear(); let _ = r.ask(wl, 6, []); r.s.shell.surfaces.push(.{ raw: 77, wl: h.raw, base: 0 })
+        assert inhibited(r.s) { view => view == 77 } == .Inhibited && inhibited(r.s) { _ => false } == .Free
+        let _ = r.ask(one, 0, [])
+        assert inhibited(r.s) { _ => true } == .Inhibited // the other one still holds
+        r.s.lock_gate.phase = .Locked
+        assert inhibited(r.s) { _ => true } == .Free
+        r.s.lock_gate.surfaces.insert(1, h)
+        assert inhibited(r.s) { _ => false } == .Inhibited
+        r.s.lock_gate.phase = .Open
+        r.s.shell.surfaces.clear()
+        let _ = r.ask(wl, 0, [])
+        assert r.s.idle.inhibitors.is_empty()
+    }
 }

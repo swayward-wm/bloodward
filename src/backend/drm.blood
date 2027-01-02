@@ -461,7 +461,7 @@ priv fn program(mut edits: Vec<Write>, t: Topology, r: Route, mode_blob: u32, fb
 }
 
 priv struct Scanout {
-    route: Route, crtc: u32, black: Black, flip: Flip,
+    route: Route, connector: u32, crtc: u32, black: Black, flip: Flip,
     target: Option<bloodward.render.Target> = .None,
     front: Option<bloodward.render.Front> = .None,
     retry_at: Option<u64> = .None,
@@ -493,7 +493,7 @@ priv fn modeset(fd: i32, t: Topology, routes: [Route], cookie: u64) -> Vec<Scano
         if bloodward.ffi.Libdrm.mode_blob(fd, mode, std.ffi.CSize.from_u64(std.mem.size_of<bloodward.ffi.DrmMode>()), mut blob) != 0 { fail DrmError.Atomic }
         blobs.push(blob)
         let black = black_buffer(fd, mode)?
-        out.push(.{ route: r, crtc: t.crtcs[r.crtc].id, black, flip: .Presented })
+        out.push(.{ route: r, connector: t.connectors[r.connector].obj.id, crtc: t.crtcs[r.crtc].id, black, flip: .Presented })
         program(mut edits, t, r, blob, black.fb)?
     }
     if edits.is_empty() { return out }
@@ -653,14 +653,28 @@ pub fn Drm.dispatch_flips(mut d: Drm, mut s: bloodward.wayland.State) needs { Du
             // A seat switch or topology invalidation must not be undone by a
             // completion queued before that invalidation, even on the same CRTC.
             if d.seat.state != .Active || d.probe != .Current { continue }
-            let .Some(topology) = d.topology else { continue }
-            let connector = topology.connectors[d.scanouts[i].route.connector].obj.id
-            if d.numbers.lookup(connector) is .Some(out) { bloodward.render.presented(mut s.lock_gate, out, p.tag) }
+            if d.numbers.lookup(d.scanouts[i].connector) is .Some(out) { bloodward.render.presented(mut s.lock_gate, out, p.tag) }
             t.frame_done(mut s, ms)
         }
     }
     // Runtime flips use fresh targets and cannot pin the retired topology.
     if !modesets_pending(d.scanouts.view_of()) { d.release_retired() }
+}
+
+/// The outputs that may still show something. That is what KMS last accepted, whatever the config
+/// wants by now: a disable may be waiting for a flip, or its modeset may have failed.
+pub fn Drm.lit(d: Drm) -> Vec<u64> {
+    let out = lit(d.numbers, d.scanouts.view_of(), d.retiring.view_of())
+    if out.is_empty() && d.topology.is_none() { out.push(0) }
+    out
+}
+/// Until a pending modeset completes, whatever it replaces is still on screen. A screen that no longer
+/// has a number counts as output 0, which nothing ever covers.
+priv fn lit(numbers: Map<u32, u64>, current: [Scanout], retiring: [Scanout]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for o in current { out.push(numbers.lookup(o.connector) ?? 0) }
+    for o in retiring { out.push(numbers.lookup(o.connector) ?? 0) }
+    out
 }
 
 pub fn Drm.wants_frame(d: Drm, s: bloodward.wayland.State) -> bool {
@@ -702,7 +716,7 @@ pub fn Drm.repaint(mut d: Drm, mut s: bloodward.wayland.State, session: bloodwar
         if d.scanouts[i].retry_at is .Some(at) && std.sys.Clock.now() < at { continue }
         d.scanouts[i].retry_at = .None
         let route = d.scanouts[i].route
-        let .Some(number) = d.numbers.lookup(topology.connectors[route.connector].obj.id) else { continue }
+        let .Some(number) = d.numbers.lookup(d.scanouts[i].connector) else { continue }
         let .Some(out) = s.outputs.list.find({ o => o.number == number }) else { continue }
         let result = try {
             if d.scanouts[i].target.is_none() {
@@ -825,6 +839,20 @@ test "lock_cover output enable and hotplug invalidate only that output" {
         invalidate_cover(mut gate, 4, event)
         assert gate.presented_lock_gen.lookup(4) == .Some(.None) && gate.presented_lock_gen.lookup(5) == .Some(.Some(11))
     }
+}
+
+priv fn scan(connector: u32) -> Scanout {
+    .{ route: .{ connector: 0, crtc: 0, primary: 0, cursor: .None, mode: 0 }, connector, crtc: 1, black: .{ fb: 0, handle: 0 }, flip: .Presented }
+}
+test "lock_cover every scanout counts until KMS has let it go" {
+    let numbers = Map.new<u32, u64>()
+    numbers.insert(70, 1)
+    numbers.insert(80, 2)
+    assert lit(numbers, [scan(70), scan(80)], []).view_of() == [1, 2]
+    assert lit(numbers, [scan(80)], [scan(70)]).view_of() == [2, 1] // 80 took the CRTC of 70, but has not flipped yet
+    assert lit(numbers, [scan(80)], [scan(90)]).view_of() == [2, 0]
+    assert !bloodward.wayland.LockGate.new().is_covered(0)
+    assert lit(numbers, [], []).is_empty()
 }
 
 test "drm flip ignores a delayed completion from before resume" {

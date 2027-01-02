@@ -12,17 +12,18 @@ const SLOT_TRANSACTION: u64 = 1
 const SLOT_URGENCY: u64 = 2
 const SLOT_FLIP_RETRY: u64 = 3
 const SLOT_KEY_REPEAT: u64 = 4
+const SLOT_IDLE: u64 = 5
 const FRAME_NS: u64 = 16_000_000
 const SA_NOCLDWAIT: i32 = 2
 
 /// Handles queued events, and whatever handling and flushing them queues, until none are
 /// left. The poller must never wait with events queued: a flush that hits a dead socket
 /// destroys its client and removes the fd that would have woken us.
-priv fn drain(q: u64, mut s: wayland.State, mut session: command.Session, mut barrier: tree.Barrier, mut input: backend.input.Input, move spare: ffi.Batch) -> ffi.Batch needs { backend.input.Deliver, backend.input.Knobs, ffi.Libinput, wayland.Peer, std.sys.Clock } {
+priv fn drain(q: u64, mut s: wayland.State, mut session: command.Session, mut barrier: tree.Barrier, mut input: backend.input.Input, lit: Option<Vec<u64>>, move spare: ffi.Batch) -> ffi.Batch needs { backend.input.Deliver, backend.input.Knobs, ffi.Libinput, wayland.Peer, std.sys.Clock } {
     let batch = ffi.queue_swap(q, move spare)
     while true {
         if batch.events.is_empty() {
-            publish(mut s, mut session, mut barrier, mut input)
+            publish(mut s, mut session, mut barrier, mut input, lit)
             wl.Shim.flush()
             batch = ffi.queue_swap(q, move batch)
             if batch.events.is_empty() { break }
@@ -37,9 +38,10 @@ priv fn drain(q: u64, mut s: wayland.State, mut session: command.Session, mut ba
 priv fn clock_ms() -> u32 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000 & 0xffff_ffff).to_u32() }
 
 /// Lays windows out after a batch of changes, and sends each the configure it needs.
-priv fn publish(mut s: wayland.State, mut session: command.Session, mut barrier: tree.Barrier, mut input: backend.input.Input) needs { backend.input.Deliver, backend.input.Knobs, ffi.Libinput, wayland.Peer, std.sys.Clock } {
+priv fn publish(mut s: wayland.State, mut session: command.Session, mut barrier: tree.Barrier, mut input: backend.input.Input, lit: Option<Vec<u64>>) needs { backend.input.Deliver, backend.input.Knobs, ffi.Libinput, wayland.Peer, std.sys.Clock } {
     protocols.xdg_shell.reap(mut s)
     Vec.drain_with(std.mem.take(mut s.toplevels.requests)) { move r => session.taskbar(move r) }
+    for r in protocols.activation.resolve(mut s.activation, s.lock_gate, std.sys.Clock.now()) { activate(mut session, r) }
     session.sync(mut s.shell, mut barrier, std.sys.Clock.now())
     protocols.xdg_shell.set_states(mut s.shell) { view => let (active, fullscreen) = session.view_state(view); .{ active, fullscreen, tiled: session.is_tiled(view) } }
     protocols.foreign_toplevel.sync(mut s) { view => session.view_outputs(barrier, view) }
@@ -52,6 +54,33 @@ priv fn publish(mut s: wayland.State, mut session: command.Session, mut barrier:
     }
     protocols.xdg_shell.flush_configures(mut s)
     input.refresh(mut s, session, barrier, clock_ms())
+    settle(mut s, session, barrier, lit)
+}
+
+/// What the desktop protocols make of the outputs and the focus, now that both are settled.
+/// `lit` is the outputs that the hardware scans out. A headless session has none: there an output is
+/// what the tree says, and it shows a frame as soon as one is due.
+priv fn settle(mut s: wayland.State, session: command.Session, barrier: tree.Barrier, lit: Option<Vec<u64>>) needs { wl.Shim, std.sys.Clock } {
+    let showing: Vec<u64> = []
+    if lit is .Some(outs) { showing = outs.clone() } else {
+        for o in session.physical_outputs { if session.tree.output_find_by_name(o.name) is .Some(_) { showing.push(o.number) } }
+        if !s.lock_gate.allows_normal() { for out in showing { render.presented(mut s.lock_gate, out, .Lock(s.lock_gate.lock_gen)) } }
+    }
+    protocols.session_lock.sync(mut s, showing)
+    protocols.data_control.sync(mut s)
+    protocols.primary_selection.sync(mut s)
+    protocols.pointer_constraints.sync(mut s)
+    protocols.shortcuts_inhibit.sync(mut s) { view => !(session.views.lookup(view) is .Some(k) && session.tree.containers_map.get_view(k) is .Some(c) && c.options.shortcuts == .Disable) }
+    let hold = protocols.idle.inhibited(s) { view => !session.view_outputs(barrier, view).is_empty() }
+    protocols.idle.sync(mut s.idle, hold, std.sys.Clock.now())
+}
+
+/// A window asks for the focus. The user's settings decide what it gets.
+/// ref: sway/tree/view.c:view_request_activate, view_request_urgent
+priv fn activate(mut session: command.Session, r: protocols.activation.Request) needs { backend.input.Deliver } {
+    let .Some(k) = session.views.lookup(r.view) else { return }
+    let focus = match session.settings.options.focus_on_activation { .None => return, .Urgent => false, .Focus => true, .Smart => session.tree.view_is_visible(k) }
+    if focus && r.grade == .Focus { session.taskbar(.{ view: r.view, action: .Activate }) } else { session.tree.set_urgent(k, true) }
 }
 
 /// The DRM snapshot owns physical mode selection. Preserve existing output numbers
@@ -172,7 +201,8 @@ priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayl
     let more = ipc_server.turn(mut session, mut poller, FD_IPC, ready)?
     while session.running {
         sync_backend(mut backend, mut s, mut session)?
-        batch = drain(q, mut s, mut session, mut barrier, mut input, move batch)
+        let lit: Option<Vec<u64>> = match backend { .Drm(d) => .Some(d.lit()), .Headless => .None }
+        batch = drain(q, mut s, mut session, mut barrier, mut input, lit, move batch)
         let d = std.mem.replace(mut backend, .Headless)
         if move d is .Drm(hardware) {
             let result = try hardware.repaint(mut s, session, barrier)
@@ -184,6 +214,7 @@ priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayl
         timers.set(SLOT_URGENCY, session.deadline())
         timers.set(SLOT_FLIP_RETRY, match backend { .Drm(d) => d.retry_deadline(), .Headless => .None })
         timers.set(SLOT_KEY_REPEAT, input.router.deadline())
+        timers.set(SLOT_IDLE, protocols.idle.deadline(s.idle))
         let wants_frame = match backend { .Drm(d) => d.wants_frame(s), .Headless => wayland.compositor.wants_frame(s) }
         if timers.due_of(SLOT_FRAME) is .None && wants_frame {
             timers.set(SLOT_FRAME, .Some(std.sys.Clock.now() + FRAME_NS))
@@ -193,6 +224,9 @@ priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayl
         service_backend(mut backend, ready, mut s, mut input, mut poller)?
         // A seat that comes or goes leaves events as well.
         if backend is .Drm(d) && ready.any({ e => e.token.raw == FD_INPUT || e.token.raw == FD_SEAT }) { input.dispatch(mut s, mut session, barrier, d.seat, std.sys.Clock.now()) }
+        if ready.any({ e => e.token.raw == FD_INPUT }) { protocols.idle.activity(mut s.idle) }
+        // The next turn's `settle` tells whoever waited.
+        let _ = timers.take_fired(SLOT_IDLE)
         if timers.take_fired(SLOT_KEY_REPEAT) { input.router.repeat_due(mut session, s.lock_gate, std.sys.Clock.now()) }
         if ready.any({ e => e.token.raw == FD_WAYLAND }) { let _ = wl.Shim.dispatch() }
         if timers.take_fired(SLOT_FRAME) {
@@ -346,6 +380,36 @@ test "lock_cover headless output disable and re-enable in one turn" {
         assert session.setting_command("output", ["HEADLESS-1", "enable"], target).success
         sync_headless(mut s, mut session)
         assert s.lock_gate.presented_lock_gen.lookup(1) == .Some(.None)
+    }
+}
+
+test "lock_cover a disabled output that is still scanned out holds back locked" {
+    provide { wl.Shim, ffi.Pango, std.sys.Host } {
+        let s = wayland.State.new(false)
+        let session = command.Session { tree: tree.Tree.new(), config_path: "", config_text: "", output_factory: .Headless(3) }
+        for n in 1..3u64 { session.attach_output(backend.drm.create_headless(n))? }
+        assert session.apply_outputs().success
+        let barrier = tree.Barrier.new()
+        defer tree.Barrier.close(move barrier, mut session.tree)
+        assert session.setting_command("output", ["HEADLESS-1", "disable"], .{ node: .Root, origin: .Chosen }).success
+        assert session.tree.output_find_by_name("HEADLESS-1") is .None
+        s.lock_gate.lock_gen = 7
+        render.presented(mut s.lock_gate, 2, .Lock(7))
+        // Its disable waits for a flip, or failed: it still shows the desktop.
+        s.lock_gate.phase = .Arming
+        settle(mut s, session, barrier, .Some([1, 2]))
+        assert s.lock_gate.phase == .Arming
+        settle(mut s, session, barrier, .Some([2])) // now it is off
+        assert s.lock_gate.phase == .Locked
+        s.lock_gate.phase = .Arming
+        render.presented(mut s.lock_gate, 1, .Lock(7)) // or it shows a lock frame first
+        settle(mut s, session, barrier, .Some([1, 2]))
+        assert s.lock_gate.phase == .Locked
+        // Without hardware only the tree counts.
+        s.lock_gate.phase = .Arming
+        s.lock_gate.presented_lock_gen.clear()
+        settle(mut s, session, barrier, .None)
+        assert s.lock_gate.phase == .Locked && !s.lock_gate.is_covered(1)
     }
 }
 

@@ -1,12 +1,209 @@
 namespace bloodward.protocols.pointer_constraints
 
-pub struct State {}
+// Games hold the pointer in place, or within a region, and read how the mouse moved. `sync` decides
+// which constraint is in force. The input router asks `limit` how far the pointer may go.
+
+/// Where the client would like the pointer once it is let go, in its surface.
+@derive(Copy, Eq) struct Hint { x: f64, y: f64 }
+@derive(Copy, Eq) enum Kind { Locked { hint: Option<Hint> }, Confined }
+@derive(Copy, Eq) enum Life { Oneshot, Persistent }
+@derive(Copy, Eq, Show) enum Stage { Waiting, Active }
+/// Without an area the whole surface counts. What is pending waits for a commit of the surface.
+struct Constraint {
+    raw: u64
+    surface: u64
+    life: Life
+    kind: Kind
+    stage: Stage = .Waiting
+    area: Option<Vec<bloodward.wayland.compositor.RegionOp>> = .None
+    next_area: Option<Option<Vec<bloodward.wayland.compositor.RegionOp>>> = .None
+    next_hint: Option<Hint> = .None
+}
+@derive(Copy) struct Relative { me: bloodward.wl.ZwpRelativePointerV1, pointer: u64 }
+/// A lock ended, and the client wants the pointer at this point of its surface.
+@derive(Copy) pub struct Warp { pub surface: bloodward.wl.WlSurface, pub x: f64, pub y: f64 }
+
+pub struct State { constraints: Vec<Constraint> = [], relatives: Vec<Relative> = [], warp: Option<Warp> = .None }
 pub fn State.new() -> State { State {} }
 
-// Register this global only once the handlers are implemented.
-pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {}
+pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
+    let _ = bloodward.wl.Shim.global(bloodward.wl.ZWP_POINTER_CONSTRAINTS_V1, 1, 0)
+    let _ = bloodward.wl.Shim.global(bloodward.wl.ZWP_RELATIVE_POINTER_MANAGER_V1, 1, 0)
+}
 pub fn bind(mut s: bloodward.wayland.State, e: bloodward.ffi.Event) needs { bloodward.wl.Shim } {}
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+
 pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs { bloodward.wl.Shim, std.os.Libc } fails { std.Malformed } {
-    bloodward.wayland.unimplemented_request(mut s, e, a)
+    match e.iface {
+        bloodward.wl.ZWP_POINTER_CONSTRAINTS_V1 => match bloodward.wl.ZwpPointerConstraintsV1.decode(e.op, a, b)? {
+            .LockPointer { id, surface, pointer, r#region, lifetime } => create(mut s, e, pointer, Constraint { raw: id.raw, surface: surface.raw, life: life(lifetime), kind: .Locked { hint: .None }, area: bloodward.wayland.compositor.copy_region(s.surfaces, r#region) }),
+            .ConfinePointer { id, surface, pointer, r#region, lifetime } => create(mut s, e, pointer, Constraint { raw: id.raw, surface: surface.raw, life: life(lifetime), kind: .Confined, area: bloodward.wayland.compositor.copy_region(s.surfaces, r#region) }),
+            .Destroy => bloodward.wl.Shim.destroy(e.target),
+        },
+        bloodward.wl.ZWP_LOCKED_POINTER_V1 => match bloodward.wl.ZwpLockedPointerV1.decode(e.op, a, b)? {
+            .SetCursorPositionHint { surface_x, surface_y } => s.pointer_constraints.edit(e.target) { mut c => c.next_hint = .Some(Hint { x: surface_x.to_f64() / 256.0, y: surface_y.to_f64() / 256.0 }) },
+            .SetRegion { r#region } => { let area = bloodward.wayland.compositor.copy_region(s.surfaces, r#region); s.pointer_constraints.edit(e.target) { mut c => c.next_area = .Some(area.clone()) } },
+            .Destroy => bloodward.wl.Shim.destroy(e.target),
+        },
+        bloodward.wl.ZWP_CONFINED_POINTER_V1 => match bloodward.wl.ZwpConfinedPointerV1.decode(e.op, a, b)? {
+            .SetRegion { r#region } => { let area = bloodward.wayland.compositor.copy_region(s.surfaces, r#region); s.pointer_constraints.edit(e.target) { mut c => c.next_area = .Some(area.clone()) } },
+            .Destroy => bloodward.wl.Shim.destroy(e.target),
+        },
+        bloodward.wl.ZWP_RELATIVE_POINTER_MANAGER_V1 => match bloodward.wl.ZwpRelativePointerManagerV1.decode(e.op, a, b)? {
+            .GetRelativePointer { id, pointer } => s.pointer_constraints.relatives.push(Relative { me: id, pointer: pointer.raw }),
+            .Destroy => bloodward.wl.Shim.destroy(e.target),
+        },
+        _ => { let _ = bloodward.wl.ZwpRelativePointerV1.decode(e.op, a, b)?; bloodward.wl.Shim.destroy(e.target) },
+    }
+}
+fn life(wire: u32) -> Life { if wire == bloodward.wl.ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT { .Persistent } else { .Oneshot } }
+fn State.edit(mut p: State, raw: u64, change: |mut Constraint| -> ()) { for c in mut p.constraints { if c.raw == raw { change(mut c) } } }
+
+/// ref: wlroots/types/wlr_pointer_constraints_v1.c:pointer_constraint_create
+priv fn create(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, pointer: bloodward.wl.WlPointer, move c: Constraint) needs { bloodward.wl.Shim } {
+    if !s.pointer.objects.any({ p => p.raw == pointer.raw }) { return } // inert
+    if s.pointer_constraints.constraints.any({ x => x.surface == c.surface }) {
+        bloodward.wayland.reject(mut s, e.client, e.target, bloodward.wl.ZWP_POINTER_CONSTRAINTS_V1_ERROR_ALREADY_CONSTRAINED, c"the surface already has a pointer constraint")
+        return
+    }
+    s.pointer_constraints.constraints.push(move c)
+}
+
+pub fn on_commit(mut p: State, surface: u64) {
+    for c in mut p.constraints {
+        if c.surface != surface { continue }
+        if move std.mem.replace(mut c.next_area, .None) is .Some(area) { c.area = move area }
+        if c.next_hint is .Some(hint) && c.kind is .Locked { .. } { c.kind = .Locked { hint: .Some(hint) }; c.next_hint = .None }
+    }
+}
+
+/// Whether the pointer may be at a point of the surface: where it takes input, and in the area.
+fn Constraint.allows(c: Constraint, s: bloodward.wayland.State, x: f64, y: f64) -> bool {
+    bloodward.wayland.compositor.takes_input(s, c.surface, x, y) && (if c.area is .Some(ops) { bloodward.wayland.compositor.covers(ops, x, y) } else { true })
+}
+/// The pointer within its focus, as the client knows it.
+fn spot(s: bloodward.wayland.State) -> (f64, f64) { (s.pointer.at.0.to_f64() / 256.0, s.pointer.at.1.to_f64() / 256.0) }
+
+/// Once per turn of the event loop, after the focus settled. A constraint is in force while its surface
+/// has both the keyboard and the pointer, so never on a window while the session is locked. It begins
+/// once the pointer is in its area. Sway wants only the keyboard, and then drags the pointer there.
+/// ref: sway/sway/input/cursor.c:sway_cursor_constrain
+pub fn sync(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
+    let (x, y) = spot(s)
+    let here: Option<u64> = if bloodward.wayland.seat.heard(mut s) is .Some(f) && s.pointer.focus == .Some(f) { .Some(f.surface.raw) } else { .None }
+    let i = 0u64
+    while i < s.pointer_constraints.constraints.len() {
+        let c = s.pointer_constraints.constraints[i]
+        let (raw, life, kind, surface) = (c.raw, c.life, c.kind, c.surface)
+        let want: Stage = if here == .Some(surface) && (c.stage == .Active || c.allows(s, x, y)) { .Active } else { .Waiting }
+        i += 1
+        if c.stage == want { continue }
+        s.pointer_constraints.constraints[i - 1].stage = want
+        match (want, kind) {
+            (.Active, .Locked { .. }) => bloodward.wl.ZwpLockedPointerV1 { raw }.send_locked(),
+            (.Active, .Confined) => bloodward.wl.ZwpConfinedPointerV1 { raw }.send_confined(),
+            (.Waiting, .Locked { hint }) => { bloodward.wl.ZwpLockedPointerV1 { raw }.send_unlocked(); s.pointer_constraints.let_go(surface, hint) },
+            (.Waiting, .Confined) => bloodward.wl.ZwpConfinedPointerV1 { raw }.send_unconfined(),
+        }
+        if want == .Waiting && life == .Oneshot { i -= 1; let _ = s.pointer_constraints.constraints.try_remove(i) } // the object is inert now
+    }
+}
+fn State.let_go(mut p: State, surface: u64, hint: Option<Hint>) { if hint is .Some(h) { p.warp = .Some(Warp { surface: .{ raw: surface }, x: h.x, y: h.y }) } }
+/// Where a client wants the pointer, now that its lock ended. The caller checks that the surface still has the focus.
+pub fn take_warp(mut p: State) -> Option<Warp> { std.mem.replace(mut p.warp, .None) }
+
+/// How much of a movement the constraint in force lets through. At the edge of an area the pointer
+/// slides along it.
+pub fn limit(s: bloodward.wayland.State, dx: f64, dy: f64) -> (f64, f64) {
+    let c = s.pointer_constraints.constraints.find({ c => c.stage == .Active }) ?? return (dx, dy)
+    if c.kind is .Locked { .. } { return (0.0, 0.0) }
+    let (x, y) = spot(s)
+    if c.allows(s, x + dx, y + dy) { return (dx, dy) }
+    let along = reach(dx) { d => c.allows(s, x + d, y) }
+    (along, reach(dy) { d => c.allows(s, x + along, y + d) })
+}
+/// The most of a distance that is allowed, to within a pixel's 1/256.
+fn reach(far: f64, ok: |f64| -> bool) -> f64 {
+    if ok(far) { return far }
+    let (near, out) = (0.0f64, far)
+    for _ in 0..24u64 { let half = (near + out) / 2.0; if ok(half) { near = half } else { out = half } }
+    near
+}
+
+/// Tells the focus how the mouse itself moved, before `limit`. `raw` is without acceleration.
+/// ref: wlroots/types/wlr_relative_pointer_v1.c:wlr_relative_pointer_manager_v1_send_relative_motion
+pub fn relative(s: bloodward.wayland.State, time_us: u64, dx: f64, dy: f64, raw: (f64, f64)) needs { bloodward.wl.Shim } {
+    let .Some(f) = s.pointer.focus else { return }
+    if bloodward.wayland.seat.admit(s, f.surface) is .None { return } // the session was locked since
+    for r in s.pointer_constraints.relatives {
+        if !s.pointer.objects.any({ p => p.raw == r.pointer && p.client == f.client }) { continue }
+        r.me.send_relative_motion((time_us >> 32).to_u32(), (time_us & 0xffff_ffff).to_u32(), bloodward.wayland.seat.fixed(dx), bloodward.wayland.seat.fixed(dy), bloodward.wayland.seat.fixed(raw.0), bloodward.wayland.seat.fixed(raw.1))
+    }
+}
+
+pub fn surface_gone(mut p: State, surface: u64) {
+    p.constraints.retain { c => c.surface != surface }
+    if p.warp is .Some(w) && w.surface.raw == surface { p.warp = .None }
+}
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
+    if iface == bloodward.wl.ZWP_RELATIVE_POINTER_V1 { s.pointer_constraints.relatives.retain { r => r.me.raw != raw } }
+    if iface != bloodward.wl.ZWP_LOCKED_POINTER_V1 && iface != bloodward.wl.ZWP_CONFINED_POINTER_V1 { return }
+    let i = s.pointer_constraints.constraints.find_index({ c => c.raw == raw }) ?? return
+    if s.pointer_constraints.constraints.try_remove(i) is .Some(c) && c.stage == .Active && c.kind is .Locked { hint } { s.pointer_constraints.let_go(c.surface, hint) }
+}
+
+test "pointer_constraints lock, confine and report relative motion for the focus only" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = bloodward.protocols.output_wire.open()?
+        defer bloodward.protocols.output_wire.close(move r)
+        let _ = bloodward.wl.Shim.global(bloodward.wl.WL_SEAT, 9, 0)
+        let (seat, _) = bloodward.protocols.output_wire.wire_bind(mut r, "wl_seat", 9)
+        let _ = bloodward.wl.Shim.global(bloodward.wl.ZWP_POINTER_CONSTRAINTS_V1, 1, 0)
+        let (manager, _) = bloodward.protocols.output_wire.wire_bind(mut r, "zwp_pointer_constraints_v1", 1)
+        let _ = bloodward.wl.Shim.global(bloodward.wl.ZWP_RELATIVE_POINTER_MANAGER_V1, 1, 0)
+        let (relatives, _) = bloodward.protocols.output_wire.wire_bind(mut r, "zwp_relative_pointer_manager_v1", 1)
+        let comp = r.bind("wl_compositor", 6)
+        let (pointer, wl) = (r.make(seat, 0), r.make(comp, 0))
+        let h = r.surface()
+        let _ = r.s.surfaces.objects.modify(h.raw) { o => o.buffer = .Some(.{ raw: 999, width: 100, height: 50, format: .Argb8888 }) }
+        let motion = r.make(relatives, 1, [pointer])
+        relative(r.s, 1, 1.0, 1.0, (1.0, 1.0))
+        assert r.hear().is_empty()
+        bloodward.wayland.pointer.enter(mut r.s, .Some(h), 10.0, 10.0)
+        let _ = bloodward.wayland.seat.focus(mut r.s, .Some(h))
+        let _ = r.hear()
+        relative(r.s, 0x1_0000_0002, 1.5, -1.0, (2.0, -2.0))
+        let moved = r.hear()
+        assert moved.len() == 1 && moved[0].object == motion && moved[0].args == [1u32, 2, 384, 0xffff_ff00, 512, 0xffff_fe00].to_vec()
+        // Confined to the left half, which ends at x = 50.
+        let half = r.make(comp, 1)
+        let _ = r.ask(half, 1, [0, 0, 50, 50])
+        let confined = r.make(manager, 2, [wl, pointer, half, 2])
+        assert limit(r.s, 500.0, 5.0) == (500.0, 5.0)
+        sync(mut r.s); sync(mut r.s)
+        assert bloodward.protocols.output_wire.names(r.hear()) == "$confined.0"
+        let (dx, dy) = limit(r.s, 500.0, 5.0)
+        assert dx > 39.9 && dx < 40.0 && dy == 5.0 && limit(r.s, -3.0, 2.0) == (-3.0, 2.0)
+        r.s.lock_gate.phase = .Arming
+        sync(mut r.s)
+        assert bloodward.protocols.output_wire.names(r.hear().filter({ e => e.object == confined })) == "$confined.1" && limit(r.s, 500.0, 0.0) == (500.0, 0.0)
+        relative(r.s, 1, 1.0, 1.0, (1.0, 1.0))
+        assert r.hear().is_empty()
+        r.s.lock_gate.phase = .Open
+        let _ = r.ask(confined, 0, [])
+        // A oneshot lock, whose hint counts from the next commit.
+        bloodward.wayland.pointer.enter(mut r.s, .Some(h), 10.0, 10.0)
+        let _ = bloodward.wayland.seat.focus(mut r.s, .Some(h))
+        let held = r.make(manager, 1, [wl, pointer, 0, 1])
+        sync(mut r.s)
+        assert r.hear().any({ e => e.object == held && e.op == 0 }) && limit(r.s, 5.0, 5.0) == (0.0, 0.0)
+        let _ = r.ask(held, 1, [20 * 256, 30 * 256])
+        on_commit(mut r.s.pointer_constraints, h.raw)
+        let _ = bloodward.wayland.seat.focus(mut r.s, .None)
+        sync(mut r.s)
+        assert r.hear().any({ e => e.object == held && e.op == 1 }) && r.s.pointer_constraints.constraints.is_empty()
+        assert take_warp(mut r.s.pointer_constraints) is .Some(w) && w.x == 20.0 && w.y == 30.0 && take_warp(mut r.s.pointer_constraints) is .None
+        let _ = r.make(manager, 1, [wl, pointer, 0, 2])
+        let twice = r.fresh()
+        assert r.ask(manager, 2, [twice, wl, pointer, 0, 2]).any({ e => e.object == 1 && e.op == 0 && e.args[1] == bloodward.wl.ZWP_POINTER_CONSTRAINTS_V1_ERROR_ALREADY_CONSTRAINED })
+    }
 }

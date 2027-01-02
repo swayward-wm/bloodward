@@ -22,6 +22,12 @@ struct Source {
     told: u32 = 0 // the action in its last `action` event for this target
 }
 
+/// Where the data is. A clipboard manager's source can only be the selection; while it is, it is
+/// filed in `State.sources` among the clients' own.
+@derive(Copy, Eq) pub enum Origin { Client(bloodward.wl.WlDataSource), Control(bloodward.wl.ExtDataControlSourceV1) }
+fn Origin.raw(o: Origin) -> u64 { match o { .Client(c) => c.raw, .Control(c) => c.raw } }
+fn Origin.send(o: Origin, mime: str, fd: i32) needs { bloodward.wl.Shim } { match o { .Client(c) => c.send_send(mime, fd), .Control(c) => c.send_send(mime, fd) } } // libwayland sends a duplicate
+
 /// The actions that a drag target wants.
 @derive(Copy) struct Wish { actions: u32 = 0, preferred: u32 = 0 }
 @derive(Copy) enum OfferKind { Selection, Hovering(Wish), Dropped(Wish) }
@@ -29,7 +35,7 @@ struct Source {
 /// A client may have several devices, and so several offers of one drag. Each settles for itself,
 /// and at most one is dropped.
 @derive(Copy) struct Offer {
-    source: bloodward.wl.WlDataSource
+    source: Origin
     device: u64
     version: i32
     kind: OfferKind
@@ -40,7 +46,7 @@ struct Source {
 /// ref: wayland/protocol/wayland.xml:wl_data_offer.accept
 priv fn Offer.agreed(o: Offer) -> bool { o.action != 0 && (o.accepted || o.version < ACTIONS_SINCE) }
 
-@derive(Copy) struct Selection { source: bloodward.wl.WlDataSource, serial: u32 }
+@derive(Copy) struct Selection { source: Origin, serial: u32 }
 
 /// What keeps a drag going. It ends when this is let go.
 @derive(Copy, Eq) pub enum Grip { Button(u32), Finger(i32) }
@@ -105,20 +111,23 @@ pub fn on_source(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.W
 
 /// Uses a source up. Whatever it was for ends, and so do its offers.
 /// ref: wlroots/types/data_device/wlr_data_source.c:wlr_data_source_destroy
-priv fn spend(mut s: bloodward.wayland.State, source: bloodward.wl.WlDataSource) needs { bloodward.wl.Shim } {
-    s.data.set_use(source.raw, .Spent)
-    if s.data.drag is .Some(d) && d.source == .Some(source) { end_drag(mut s) }
+priv fn spend(mut s: bloodward.wayland.State, source: Origin) needs { bloodward.wl.Shim } {
+    s.data.set_use(source.raw(), .Spent)
+    if s.data.drag is .Some(d) && d.source is .Some(src) && source == .Client(src) { end_drag(mut s) }
     s.data.offers.retain { _, o => o.source != source }
     if s.data.selection is .Some(held) && held.source == source {
         s.data.selection = .None
-        if bloodward.wayland.seat.heard(mut s) is .Some(f) { offer_selection(mut s, f.client) }
+        tell_selection(mut s)
     }
 }
 /// The client hears `cancelled` once.
-priv fn cancel(mut s: bloodward.wayland.State, source: bloodward.wl.WlDataSource) needs { bloodward.wl.Shim } {
-    if s.data.use_of(source.raw) == .Spent { return }
+priv fn cancel(mut s: bloodward.wayland.State, source: Origin) needs { bloodward.wl.Shim } {
+    if s.data.use_of(source.raw()) == .Spent { return }
     spend(mut s, source)
-    source.send_cancelled()
+    match source {
+        .Client(c) => c.send_cancelled(),
+        .Control(c) => { let _ = s.data.sources.remove(c.raw); bloodward.protocols.data_control.cancel(mut s.data_control, c) },
+    }
 }
 
 // Requests on the device
@@ -143,15 +152,37 @@ priv fn set_selection(mut s: bloodward.wayland.State, client: u64, source: Optio
             },
         }
     }
-    if !s.seat.gave(client, serial) { return }
+    if !s.seat.gave(client, serial) || !s.lock_gate.allows_normal() { return } // a lock screen may not set it either
+    install(mut s, if source is .Some(src) { .Some(.Client(src)) } else { .None }, serial)
+}
+/// Makes `source` the selection, or nothing, unless a newer serial did so before.
+priv fn install(mut s: bloodward.wayland.State, source: Option<Origin>, serial: u32) needs { bloodward.wl.Shim } {
     let old = s.data.selection
     if old is .Some(held) && serial.wrapping_sub(held.serial) > std.u32.MAX / 2 { return } // a newer one won
-    s.data.selection = if source is .Some(src) && s.data.use_of(src.raw) == .Selection { .Some(Selection { source: src, serial }) } else { .None }
+    s.data.selection = if source is .Some(src) && s.data.use_of(src.raw()) == .Selection { .Some(Selection { source: src, serial }) } else { .None }
     if old is .Some(held) {
         if source == .Some(held.source) { return }
         cancel(mut s, held.source)
     }
+    tell_selection(mut s)
+}
+priv fn tell_selection(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
     if bloodward.wayland.seat.heard(mut s) is .Some(f) { offer_selection(mut s, f.client) }
+    bloodward.protocols.data_control.changed(mut s, .Clipboard)
+}
+
+// For clipboard managers, which need neither the focus nor a serial
+
+/// ref: wlroots/types/wlr_ext_data_control_v1.c:control_handle_set_selection
+pub fn manage(mut s: bloodward.wayland.State, source: Option<bloodward.wl.ExtDataControlSourceV1>, mimes: Vec<str>) needs { bloodward.wl.Shim } {
+    if source is .Some(c) { s.data.sources.insert(c.raw, Source { mimes: mimes.clone(), use: .Selection }) }
+    install(mut s, if source is .Some(c) { .Some(.Control(c)) } else { .None }, bloodward.wl.Shim.serial())
+}
+pub fn manager_gone(mut s: bloodward.wayland.State, source: bloodward.wl.ExtDataControlSourceV1) needs { bloodward.wl.Shim } { spend(mut s, .Control(source)); let _ = s.data.sources.remove(source.raw) }
+/// What the selection holds, and the types it comes in.
+pub fn held(d: State) -> Option<(Origin, Vec<str>)> {
+    let .Some(now) = d.selection else { return .None }
+    if d.sources.get_view(now.source.raw()) is .Some(src) { .Some((now.source, src.mimes.clone())) } else { .None }
 }
 
 /// ref: wlroots/types/data_device/wlr_data_device.c:data_device_start_drag
@@ -179,7 +210,7 @@ priv fn start_drag(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl
     let .Some(held) = grip else {
         // sway-quirk: a drag that no press explains cancels its source.
         // ref: sway/sway/input/seat.c:handle_request_start_drag
-        if source is .Some(src) { cancel(mut s, src) }
+        if source is .Some(src) { cancel(mut s, .Client(src)) }
         return
     }
     if source is .Some(src) { s.data.set_use(src.raw, .Drag(allowed)) }
@@ -191,19 +222,20 @@ priv fn start_drag(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl
 // The selection
 
 /// Gives a client that has the keyboard focus the current selection. Its older offers go inert.
+/// A lock screen hears of none: the clipboard may hold what the lock is to hide.
 /// ref: wlroots/types/data_device/wlr_data_device.c:seat_client_send_selection
 pub fn offer_selection(mut s: bloodward.wayland.State, client: u64) needs { bloodward.wl.Shim } {
     s.data.offers.retain { _, o => !(o.kind is .Selection) }
     for d in s.data.devices.clone() { if d.client == client { send_selection(mut s, .{ raw: d.raw }) } }
 }
 priv fn send_selection(mut s: bloodward.wayland.State, device: bloodward.wl.WlDataDevice) needs { bloodward.wl.Shim } {
-    device.send_selection(if s.data.selection is .Some(held) { s.data.make_offer(device, held.source, .Selection) } else { .None })
+    device.send_selection(if s.data.selection is .Some(held) && s.lock_gate.allows_normal() { s.data.make_offer(device, held.source, .Selection) } else { .None })
 }
 
 /// Creates an offer on `device` and names the types of its source.
 /// ref: wlroots/types/data_device/wlr_data_offer.c:data_offer_create
-priv fn State.make_offer(mut d: State, device: bloodward.wl.WlDataDevice, source: bloodward.wl.WlDataSource, kind: OfferKind) -> Option<bloodward.wl.WlDataOffer> needs { bloodward.wl.Shim } {
-    let .Some(src) = d.sources.get_view(source.raw) else { return .None }
+priv fn State.make_offer(mut d: State, device: bloodward.wl.WlDataDevice, source: Origin, kind: OfferKind) -> Option<bloodward.wl.WlDataOffer> needs { bloodward.wl.Shim } {
+    let .Some(src) = d.sources.get_view(source.raw()) else { return .None }
     let raw = bloodward.wl.Shim.create(device.raw, bloodward.wl.WL_DATA_OFFER)
     if raw == 0 { return .None }
     let offer = bloodward.wl.WlDataOffer { raw }
@@ -229,7 +261,7 @@ pub fn hover(mut s: bloodward.wayland.State, surface: Option<bloodward.wl.WlSurf
     for d in s.data.devices.clone() {
         if d.client != f.client { continue }
         let device = bloodward.wl.WlDataDevice { raw: d.raw }
-        let offer: Option<bloodward.wl.WlDataOffer> = if drag.source is .Some(src) { s.data.make_offer(device, src, .Hovering(Wish {})) } else { .None }
+        let offer: Option<bloodward.wl.WlDataOffer> = if drag.source is .Some(src) { s.data.make_offer(device, .Client(src), .Hovering(Wish {})) } else { .None }
         if offer is .Some(o) && drag.source is .Some(src) {
             if s.data.use_of(src.raw) is .Drag(allowed) { o.send_source_actions(allowed) }
             s.data.negotiate(o)
@@ -244,7 +276,7 @@ priv fn leave(mut s: bloodward.wayland.State, drag: Drag) needs { bloodward.wl.S
     s.data.offers.retain { _, o => !(o.kind is .Hovering(_)) }
     for d in s.data.devices { if d.client == f.client { bloodward.wl.WlDataDevice { raw: d.raw }.send_leave() } }
     let .Some(src) = drag.source else { return }
-    if s.data.offers.values_view().to_vec().any({ o => o.source == src }) { return }
+    if s.data.offers.values_view().to_vec().any({ o => o.source == .Client(src) }) { return }
     let _ = s.data.sources.modify(src.raw) { it => it.told = 0 }
 }
 
@@ -277,7 +309,7 @@ pub fn release(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
 pub fn abort(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
     let .Some(drag) = s.data.drag else { return }
     let .Some(source) = drag.source else { end_drag(mut s); return }
-    if bloodward.wl.Shim.version(source.raw) >= ACTIONS_SINCE { cancel(mut s, source) } else { spend(mut s, source) }
+    if bloodward.wl.Shim.version(source.raw) >= ACTIONS_SINCE { cancel(mut s, .Client(source)) } else { spend(mut s, .Client(source)) }
 }
 
 priv fn end_drag(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
@@ -303,11 +335,12 @@ priv fn choose(allowed: u32, wish: Wish) -> u32 {
 priv fn State.negotiate(mut d: State, me: bloodward.wl.WlDataOffer) needs { bloodward.wl.Shim } {
     let .Some(offer) = d.offers.get_cloned(me.raw) else { return }
     let (.Hovering(wish) | .Dropped(wish)) = offer.kind else { return }
-    let .Drag(allowed) = d.use_of(offer.source.raw) else { return }
+    let .Client(source) = offer.source else { return }
+    let .Drag(allowed) = d.use_of(source.raw) else { return }
     let action = choose(allowed, if offer.version >= ACTIONS_SINCE { wish } else { Wish { actions: COPY } })
     if offer.action == action { return }
     d.offers.insert(me.raw, Offer { action, ..offer })
-    d.tell(offer.source, action)
+    d.tell(source, action)
     me.send_action(action)
 }
 priv fn State.tell(mut d: State, source: bloodward.wl.WlDataSource, action: u32) needs { bloodward.wl.Shim } {
@@ -332,7 +365,7 @@ priv fn Offer.can_finish(o: Offer) -> bool { o.kind is .Dropped(_) && o.accepted
 pub fn on_offer(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlDataOffer, move req: bloodward.wl.WlDataOfferRequest) needs { bloodward.wl.Shim, std.os.Libc } {
     let known = s.data.offers.get_cloned(me.raw)
     if req is .Receive { mime_type, fd } {
-        if known is .Some(offer) && bloodward.wayland.seat.serves(s, client) { offer.source.send_send(mime_type, fd) } // libwayland sends a duplicate
+        if known is .Some(offer) && s.lock_gate.allows_normal() { offer.source.send(mime_type, fd) }
         std.os.close_quiet(std.os.from_raw(fd))
         return
     }
@@ -340,8 +373,8 @@ pub fn on_offer(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.Wl
     let .Some(offer) = known else { return }
     match move req {
         .Accept { mime_type, .. } => {
-            if offer.kind is .Selection { return }
-            offer.source.send_target(mime_type)
+            let (.Hovering(_) | .Dropped(_), .Client(source)) = (offer.kind, offer.source) else { return }
+            source.send_target(mime_type)
             s.data.offers.insert(me.raw, Offer { accepted: mime_type is .Some(_), ..offer })
         },
         .SetActions { dnd_actions, preferred_action } => {
@@ -352,7 +385,7 @@ pub fn on_offer(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.Wl
         },
         .Finish => {
             if !offer.can_finish() { bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_DATA_OFFER_ERROR_INVALID_FINISH, c"premature finish"); return }
-            offer.source.send_dnd_finished()
+            if offer.source is .Client(source) { source.send_dnd_finished() }
             spend(mut s, offer.source)
         },
         .Receive { .. } | .Destroy => {} // handled above
@@ -366,11 +399,11 @@ pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodw
         s.data.devices.retain { d => d.raw != raw }
         s.data.offers.retain { _, o => o.device != raw || !(o.kind is .Hovering(_)) } // nothing can drop there now
     }
-    if iface == bloodward.wl.WL_DATA_SOURCE { spend(mut s, .{ raw }); let _ = s.data.sources.remove(raw) }
-    if iface == bloodward.wl.WL_DATA_OFFER && s.data.offers.remove(raw) is .Some(offer) && offer.kind is .Dropped(_) {
+    if iface == bloodward.wl.WL_DATA_SOURCE { spend(mut s, .Client(.{ raw })); let _ = s.data.sources.remove(raw) }
+    if iface == bloodward.wl.WL_DATA_OFFER && s.data.offers.remove(raw) is .Some(offer) && offer.kind is .Dropped(_) && offer.source is .Client(source) {
         // A target older than `finish` says it is done by destroying the offer. A newer one gave up.
         // ref: wlroots/types/data_device/wlr_data_offer.c:data_offer_destroy
-        if offer.version < ACTIONS_SINCE { offer.source.send_dnd_finished(); spend(mut s, offer.source) } else { cancel(mut s, offer.source) }
+        if offer.version < ACTIONS_SINCE { source.send_dnd_finished(); spend(mut s, offer.source) } else { cancel(mut s, offer.source) }
     }
 }
 

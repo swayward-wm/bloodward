@@ -121,8 +121,8 @@ pub fn admit(s: bloodward.wayland.State, surface: bloodward.wl.WlSurface) -> Opt
     if bloodward.wayland.compositor.client_of(s.surfaces, surface.raw) is .Some(client) { .Some(Focus { surface, client }) } else { .None }
 }
 
-/// Whether a client may use what it was offered. While the session is locked, only one that owns a
-/// lock surface may.
+/// Whether a client may act for the user. While the session is locked, only one that owns a lock
+/// surface may. The selections are stricter: under a lock nobody may use them.
 pub fn serves(s: bloodward.wayland.State, client: u64) -> bool {
     if s.lock_gate.allows_normal() { return true }
     for surface in s.lock_gate.surfaces.values_view() { if admit(s, surface) is .Some(f) && f.client == client { return true } }

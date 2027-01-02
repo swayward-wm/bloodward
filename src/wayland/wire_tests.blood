@@ -429,6 +429,44 @@ test "wire: lock_focus holds for everything that used a focus from before the lo
     }
 }
 
+test "wire: the clipboard is shut under a lock, even for the client whose lock surface has the focus" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.os.Libc, std.sys.Host } {
+        let r = open()?
+        let (comp, seat, manager) = (r.bind("wl_compositor", 6), r.bind("wl_seat", 9), r.bind("wl_data_device_manager", 3))
+        let (device, first, second) = (r.make(manager, 1, [seat]), r.make(manager, 0), r.make(manager, 0))
+        let _ = r.ask(first, 0, words_of("text/plain"))
+        let _ = r.make(comp, 0)
+        let h = r.surface()
+        let client = r.s.surfaces.objects.values_view()[0].client
+        assert bloodward.wayland.seat.focus(mut r.s, .Some(h)) == .Moved
+        let offer = offer_in(r.ask(device, 1, [first, r.s.seat.serial_for(client)]), device)
+        let held = r.s.data.offers.keys_view()[0]
+        r.s.lock_gate.surfaces.insert(1, h)
+        for phase in [bloodward.wayland.LockPhase.Arming, .Locked, .Abandoned] {
+            r.s.lock_gate.phase = phase
+            assert bloodward.wayland.seat.heard(mut r.s) is .Some(_) && bloodward.wayland.seat.serves(r.s, client)
+            bloodward.wayland.data_device.on_offer(mut r.s, client, .{ raw: held }, .Receive { mime_type: "text/plain", fd: bloodward.wayland.xkb.Xkb.memfd_create(c"receive", 1)? })
+            assert r.hear().is_empty()
+            // Neither replaced nor cleared.
+            assert r.ask(device, 1, [second, r.s.seat.serial_for(client)]).is_empty() && r.ask(device, 1, [0, r.s.seat.serial_for(client)]).is_empty()
+            let late = r.fresh()
+            let told = r.ask(manager, 1, [late, seat]).filter({ e => e.object != 1 })
+            assert names(told) == "$late.5" && told[0].args[0] == 0 // a new device hears of none
+            let _ = r.ask(late, 2, [])
+            let _ = bloodward.wayland.seat.focus(mut r.s, .None)
+            assert bloodward.wayland.seat.focus(mut r.s, .Some(h)) == .Moved
+            let again = r.hear().filter({ e => e.object != 1 })
+            assert names(again) == "$device.5" && again[0].args[0] == 0
+        }
+        r.s.lock_gate.phase = .Open
+        let _ = bloodward.wayland.seat.focus(mut r.s, .None)
+        let _ = bloodward.wayland.seat.focus(mut r.s, .Some(h))
+        let back = r.hear()
+        assert offer != 0 && names(back).ends_with(".0 $device.5") && offer_in(back, device) != 0 // `first` is still there
+        close(move r)
+    }
+}
+
 /// The ID that a `wl_data_device.data_offer` event gives the new offer.
 fn offer_in(events: Vec<Event>, device: u32) -> u32 { for e in events { if e.object == device && e.op == 0 { return e.args[0] } }; 0 }
 

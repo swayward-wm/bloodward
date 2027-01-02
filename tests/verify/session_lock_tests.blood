@@ -1,0 +1,109 @@
+// The session lock on two outputs, with two clients (Spec 04 §1). The model keeps what each screen really shows, apart from what
+// the gate believes. It shares the namespace of the code to drive its four moves without exporting them.
+namespace bloodward.protocols.session_lock
+// Which lock a frame is of. Only the newest counts; older generations are all alike.
+@derive(Copy, Eq, Hash, Show) priv enum Age { Current, Stale }
+@derive(Copy, Eq, Hash, Show) priv enum Picture { Blank, Desktop, Lock(Age) }
+@derive(Copy, Eq, Hash, Show) priv enum Who { A, B }
+@derive(Copy, Eq, Hash, Show) priv enum Hold { Open, Arming(Who), Locked(Who), Abandoned }
+@derive(Copy, Eq, Hash, Show) priv enum Heard { Nothing, Finished, Locked, BadUnlock, Unlocked, Freed }
+@derive(Copy, Eq, Hash, Show) priv enum Screen { Off, On { shows: Picture, flight: Option<Picture> } } // at most one flip is in flight
+@derive(Copy, Eq, Hash) priv struct Scene { hold: Hold = .Open, left: Screen = desk(), right: Screen = desk(), heard: Heard = .Nothing }
+@derive(Copy, Show) priv enum Act { Lock(Who), Unlock(Who), Die(Who), Submit(Who), Flip(Who), Toggle(Who), Resume, Turn } // for outputs, A is left and B right
+@derive(Copy, Eq, Show) priv enum Mutant { None, NormalFlipCovers, StaleLockCovers, LockedEarly, OneOutputCovers, DeathUnlocks, DesktopWhileLocked }
+priv fn desk() -> Screen { .On { shows: .Desktop, flight: .None } }
+priv fn Picture.aged(p: Picture) -> Picture { if p is .Lock(_) { .Lock(.Stale) } else { p } }
+priv fn Screen.aged(s: Screen) -> Screen { match s { .Off => .Off, .On { shows, flight } => .On { shows: shows.aged(), flight: if flight is .Some(p) { .Some(p.aged()) } else { .None } } } }
+priv fn Scene.screen(s: Scene, at: Who) -> Screen { match at { .A => s.left, .B => s.right } }
+priv fn Scene.put(s: Scene, at: Who, x: Screen) -> Scene { match at { .A => Scene { left: x, ..s }, .B => Scene { right: x, ..s } } }
+// What one screen means for `locked`, as this mutant sees it.
+priv fn covers(x: Screen, m: Mutant) -> bool {
+    let .On { shows, .. } = x else { return true }
+    match shows { .Lock(.Current) => true, .Lock(.Stale) => m == .StaleLockCovers, .Desktop => m == .NormalFlipCovers, .Blank => false }
+}
+@derive(Copy) priv struct Model { mutant: Mutant = .None }
+impl verify.Named<Act> for Model { fn action_name(_m: Self, a: Act) -> str { "$a" } }
+impl verify.Model<Scene, Act> for Model {
+    fn init(_m: Self, mut out: Vec<Scene>) { out.push(Scene {}) }
+    fn actions(_m: Self, s: Scene, mut out: Vec<Act>) {
+        out.push(.Turn); out.push(.Resume)
+        for w in [Who.A, .B] {
+            out.push(.Lock(w)); out.push(.Unlock(w)); out.push(.Die(w)); out.push(.Toggle(w))
+            if s.screen(w) is .On { flight, .. } { out.push(if flight is .Some(_) { .Flip(w) } else { .Submit(w) }) }
+        }
+    }
+    fn step(m: Self, old: Scene, a: Act) -> Option<Scene> {
+        let s = Scene { heard: .Nothing, ..old }
+        let n = match a {
+            .Lock(w) => match s.hold {
+                .Arming(_) | .Locked(_) => Scene { heard: .Finished, ..s },
+                .Open | .Abandoned => Scene { hold: .Arming(w), left: s.left.aged(), right: s.right.aged(), heard: if m.mutant == .LockedEarly { .Locked } else { .Nothing } },
+            },
+            .Unlock(w) => if s.hold == .Locked(w) { Scene { hold: .Open, heard: .Unlocked, ..s } } else { Scene { heard: .BadUnlock, ..s } }, // a refused lock never heard `locked` either
+            .Die(w) => if s.hold == .Arming(w) || s.hold == .Locked(w) { Scene { hold: if m.mutant == .DeathUnlocks { .Open } else { .Abandoned }, ..s } } else { s },
+            .Submit(at) => if s.screen(at) is .On { shows, .. } { s.put(at, .On { shows, flight: .Some(if s.hold == .Open || (m.mutant == .DesktopWhileLocked && s.hold is .Locked(_)) { .Desktop } else { .Lock(.Current) }) }) } else { s },
+            .Flip(at) => if s.screen(at) is .On { flight: .Some(next), .. } { s.put(at, .On { shows: next, flight: .None }) } else { s },
+            // A modeset, as on enabling, hotplug or the return of the seat, shows black and disowns what was in flight.
+            .Toggle(at) => s.put(at, if s.screen(at) is .Off { .On { shows: .Blank, flight: .None } } else { .Off }),
+            .Resume => { let n = s; for at in [Who.A, .B] { if n.screen(at) is .On { .. } { n = n.put(at, .On { shows: .Blank, flight: .None }) } }; n },
+            .Turn => if s.hold is .Arming(w) && covers(s.left, m.mutant) && (covers(s.right, m.mutant) || m.mutant == .OneOutputCovers) { Scene { hold: .Locked(w), heard: .Locked, ..s } } else { s },
+        }
+        .Some(if old.hold != .Open && n.hold == .Open && !(a is .Unlock(_)) { Scene { heard: .Freed, ..n } } else { n }) // noted whatever the rules above say
+    }
+    fn check(_m: Self, s: Scene, mut broken: Vec<verify.FailureId>) {
+        if s.heard == .Freed { broken.push(verify.FailureId.invariant("lock", .Custom("opened_itself"))) }
+        for x in [s.left, s.right] { if x is .On { shows, flight } {
+            if s.heard == .Locked && shows != .Lock(.Current) { broken.push(verify.FailureId.invariant("lock", .Custom("locked_uncovered"))) }
+            if s.hold is .Locked(_) && (shows == .Desktop || flight == .Some(.Desktop)) { broken.push(verify.FailureId.invariant("lock", .Custom("desktop_shown"))) }
+        } }
+    }
+}
+// The real gate, lock and flip tags. Only what the gate cannot know stands beside them: an untagged screen may be black or the desktop.
+priv struct LockSut { l: State = State.new(), gate: bloodward.wayland.LockGate = bloodward.wayland.LockGate.new(), on: [bool; 2] = [true, true], black: [bool; 2] = [false, false], flight: [Option<bloodward.render.FrameTag>; 2] = [.None, .None], ids: [u64; 2] = [1, 2], heard: Heard = .Nothing, mutant: Mutant = .None }
+priv fn Who.at(w: Who) -> u64 { match w { .A => 0, .B => 1 } }
+priv fn LockSut.show(mut t: LockSut, i: u64, tag: bloodward.render.FrameTag) { bloodward.render.presented(mut t.gate, i, if t.mutant == .NormalFlipCovers && tag == .Normal { .Lock(t.gate.lock_gen) } else { tag }); t.black[i] = false }
+priv fn LockSut.modeset(mut t: LockSut, i: u64) { bloodward.backend.drm.invalidate_cover(mut t.gate, i, .Enabled); t.black[i] = true; t.flight[i] = .None }
+priv fn LockSut.picture(t: LockSut, tag: bloodward.render.FrameTag, i: u64) -> Picture { match tag { .Lock(gen) => .Lock(if gen == t.gate.lock_gen { .Current } else { .Stale }), .Normal => if t.black[i] { .Blank } else { .Desktop } } }
+impl verify.Sut<Scene, Act> for LockSut {
+    fn reset(mut t: Self) { let mutant = t.mutant; t = LockSut { mutant }; for i in 0..2u64 { bloodward.render.presented(mut t.gate, i, .Normal) } }
+    fn apply(mut t: Self, a: Act) fails { verify.Refused } {
+        t.heard = .Nothing
+        match a {
+            .Lock(w) => { let id = t.ids[w.at()]; if t.l.claim(mut t.gate, id) == .Refused { t.heard = .Finished } else if t.mutant == .StaleLockCovers { t.gate.lock_gen = 1 } },
+            .Unlock(w) => t.heard = match t.l.release(mut t.gate, t.ids[w.at()]) { .Unlocked => .Unlocked, .TooEarly => .BadUnlock },
+            .Die(w) => { let was = t.l.holder == .Some(t.ids[w.at()]); t.l.forfeit(mut t.gate, t.ids[w.at()]); if was && t.mutant == .DeathUnlocks { t.gate.phase = .Open } },
+            .Submit(w) => t.flight[w.at()] = .Some(if t.gate.allows_normal() || (t.mutant == .DesktopWhileLocked && t.gate.phase == .Locked) { .Normal } else { .Lock(t.gate.lock_gen) }),
+            .Flip(w) => { let i = w.at(); let .Some(tag) = t.flight[i] else { fail verify.Refused {} }; t.flight[i] = .None; t.show(i, tag) },
+            .Toggle(w) => { let i = w.at(); t.on[i] = !t.on[i]; t.modeset(i) },
+            .Resume => for i in 0..2u64 { if t.on[i] { t.modeset(i) } },
+            .Turn => { let enabled: Vec<u64> = []; for i in 0..2u64 { if t.on[i] && !(i == 1 && t.mutant == .OneOutputCovers) { enabled.push(i) } }; if t.mutant == .LockedEarly { enabled.clear() }; if t.l.confirm(mut t.gate, enabled) is .Some(_) { t.heard = .Locked } },
+        }
+    }
+    fn observe(t: Self) -> Scene {
+        let who: Who = if t.l.holder == .Some(t.ids[1]) { .B } else { .A }
+        let screens = [0u64, 1].map({ i => if !t.on[i] { Screen.Off } else { Screen.On { shows: t.picture(if t.gate.presented_lock_gen.lookup(i) is .Some(.Some(gen)) { .Lock(gen) } else { .Normal }, i), flight: if t.flight[i] is .Some(tag) { .Some(if tag == .Normal { .Desktop } else { t.picture(tag, i) }) } else { .None } } } })
+        Scene { hold: match t.gate.phase { .Open => .Open, .Arming => .Arming(who), .Locked => .Locked(who), .Abandoned => .Abandoned }, left: screens[0], right: screens[1], heard: t.heard }
+    }
+}
+// B takes an abandoned session over, and gets as far as `locked`. Every step is one that `actions` allows there.
+priv fn taken_over(s: Scene) -> bool {
+    if s.hold != .Abandoned || !(s.left is .On { flight: .None, .. }) || !(s.right is .On { flight: .None, .. }) { return false }
+    let n = Model {}.step(s, .Lock(.B)) ?? return false
+    if n.hold != .Arming(.B) { return false }
+    for a in [Act.Submit(.A), .Flip(.A), .Submit(.B), .Flip(.B), .Turn] { n = Model {}.step(n, a) ?? return false }
+    n.hold == .Locked(.B) && n.heard == .Locked
+}
+test "session_lock proved: no frame but this lock's own covers, and only an unlock opens" {
+    let sp = verify.spec<Model, Scene, Act>(Model {}); let space = bloodward.verify_tests.prove_graph<Model, Scene, Act>(sp, "session_lock")
+    let (raced, stale, dark, taken) = (false, false, false, false)
+    // B locks while a normal flip from after A's unlock is in flight, or with A's own lock frame still up; a screen comes on under a lock; a lock is taken over.
+    for i in 0..space.states_len() { if space.get_cloned(i) is .Some(s) && s.left is .On { shows, flight } { raced = raced || (s.hold == .Arming(.B) && shows == .Lock(.Stale) && flight == .Some(.Desktop)); stale = stale || (s.hold == .Arming(.B) && flight == .Some(.Lock(.Stale))); dark = dark || (s.hold is .Locked(_) && shows == .Blank); taken = taken || (shows == .Lock(.Current) && taken_over(s)) } }
+    assert raced && stale && dark && taken
+    let sut = LockSut {}; sp.conform(space, mut sut, name: "session_lock")
+    let caught: Vec<verify.BreakVerdict> = []
+    for (mutant, why) in [(Mutant.NormalFlipCovers, "locked_uncovered"), (.StaleLockCovers, "locked_uncovered"), (.LockedEarly, "locked_uncovered"), (.OneOutputCovers, "locked_uncovered"), (.DeathUnlocks, "opened_itself"), (.DesktopWhileLocked, "desktop_shown")] {
+        caught.push(bloodward.verify_tests.mutant_caught<Model, Scene, Act>("$mutant", verify.spec<Model, Scene, Act>(Model { mutant }), "lock", why))
+        let bad = LockSut { mutant }; sp.try_conform(space, mut bad, name: "session_lock_mutant").assert_violated()
+    }
+    verify.assert_all_break(caught)
+}

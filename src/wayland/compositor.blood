@@ -2,10 +2,10 @@ namespace bloodward.wayland.compositor
 
 // Regions stay ordered add/subtract operations; nothing ever rasterizes them.
 @derive(Copy, Eq) enum Combine { Add, Subtract }
-@derive(Copy) priv struct RegionOp { combine: Combine, area: bloodward.tree.Rect }
+@derive(Copy) struct RegionOp { combine: Combine, area: bloodward.tree.Rect }
 
 /// A surface takes one role for life. xdg-shell keeps its own record, which `take_role` reads.
-@derive(Copy, Eq, Show) pub enum Role { Subsurface, Cursor, DragIcon, LayerShell }
+@derive(Copy, Eq, Show) pub enum Role { Subsurface, Cursor, DragIcon, LayerShell, SessionLock }
 
 /// The scale and transform that suit the outputs showing a surface.
 @derive(Copy, Eq) pub struct Preferred { pub scale: i32, pub transform: i32 }
@@ -82,7 +82,7 @@ pub fn on_surface(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.
     let version = bloodward.wl.Shim.version(me.raw)
     if fault(version, req) is .Some((code, why)) { bloodward.wayland.reject(mut s, client, me.raw, code, why); return }
     if req is .Destroy {
-        if s.subsurfaces.links.contains(me.raw) || bloodward.protocols.layer_shell.live_role(s.layer_shell, me.raw) || s.shell.surfaces.any({ x => x.wl == me.raw && x.role != 0 }) {
+        if s.subsurfaces.links.contains(me.raw) || bloodward.protocols.layer_shell.live_role(s.layer_shell, me.raw) || bloodward.protocols.session_lock.live_role(s.session_lock, me.raw) || s.shell.surfaces.any({ x => x.wl == me.raw && x.role != 0 }) {
             bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_SURFACE_ERROR_DEFUNCT_ROLE_OBJECT, c"surface destroyed before its role object")
         } else { bloodward.wl.Shim.destroy(me.raw) }
         return
@@ -119,7 +119,7 @@ priv fn commit(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlS
         return
     }
     // A viewport or a cursor need not divide exactly by buffer scale.
-    let strict = surface.role is .Some(.Subsurface) | .Some(.LayerShell) || s.shell.roles.contains(me.raw)
+    let strict = surface.role is .Some(.Subsurface) | .Some(.LayerShell) | .Some(.SessionLock) || s.shell.roles.contains(me.raw)
     if strict && viewport.source.is_none() && viewport.destination.is_none() && !whole(pixels, scale) {
         s.surfaces.objects.insert(me.raw, move surface)
         bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_SURFACE_ERROR_INVALID_SIZE, c"buffer size is not a multiple of its scale")
@@ -143,6 +143,8 @@ priv fn commit(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlS
     bloodward.wayland.subcompositor.commit(mut s, me.raw)
     let size = buffer_size(s, me.raw)
     bloodward.protocols.layer_shell.on_commit(mut s, client, me.raw, size)
+    bloodward.protocols.session_lock.on_commit(mut s, client, me.raw, size)
+    bloodward.protocols.pointer_constraints.on_commit(mut s.pointer_constraints, me.raw)
     bloodward.protocols.xdg_shell.on_commit(mut s, client, me.raw, size)
 }
 
@@ -316,7 +318,7 @@ priv fn release_use(mut s: bloodward.wayland.State, buffer: Option<bloodward.way
     bloodward.protocols.single_pixel.reap(mut s.single_pixel, b.raw)
 }
 
-priv fn copy_region(s: State, reg: Option<bloodward.wl.WlRegion>) -> Option<Vec<RegionOp>> {
+fn copy_region(s: State, reg: Option<bloodward.wl.WlRegion>) -> Option<Vec<RegionOp>> {
     if reg is .Some(r) { s.regions.get_cloned(r.raw) } else { .None }
 }
 
@@ -354,7 +356,11 @@ pub fn takes_input(s: bloodward.wayland.State, raw: u64, x: f64, y: f64) -> bool
     if x < 0.0 || y < 0.0 || x >= w.to_f64() || y >= h.to_f64() { return false }
     let .Some(obj) = s.surfaces.objects.get_view(raw) else { return false }
     let .Some(ops) = obj.input else { return true }
-    let inside = Combine.Subtract // the last operation that covers the point decides
+    covers(ops, x, y)
+}
+/// Whether a region has a point in it. The last operation that covers the point decides.
+fn covers(ops: Vec<RegionOp>, x: f64, y: f64) -> bool {
+    let inside = Combine.Subtract
     for op in ops {
         let a = op.area
         if x >= a.x.to_f64() && y >= a.y.to_f64() && x < a.x.to_f64() + a.width.to_f64() && y < a.y.to_f64() + a.height.to_f64() { inside = op.combine }
@@ -400,6 +406,11 @@ pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodw
         release_use(mut s, obj.buffer)
     }
     bloodward.protocols.layer_shell.surface_gone(mut s, raw)
+    bloodward.protocols.session_lock.surface_gone(mut s, raw)
+    bloodward.protocols.idle.surface_gone(mut s.idle, raw)
+    bloodward.protocols.activation.surface_gone(mut s.activation, raw)
+    bloodward.protocols.pointer_constraints.surface_gone(mut s.pointer_constraints, raw)
+    bloodward.protocols.shortcuts_inhibit.surface_gone(mut s.shortcuts_inhibit, raw)
     bloodward.protocols.viewporter.surface_gone(mut s.viewporter, raw)
     bloodward.protocols.fractional_scale.surface_gone(mut s.fractional_scale, raw)
     bloodward.protocols.kde_decoration.surface_gone(mut s.kde_decoration, raw)

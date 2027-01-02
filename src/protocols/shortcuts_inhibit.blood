@@ -1,12 +1,75 @@
 namespace bloodward.protocols.shortcuts_inhibit
 
-pub struct State {}
+// A remote desktop or a virtual machine wants the compositor's own key bindings for itself.
+
+@derive(Copy, Eq, Show) enum Stage { Inactive, Active }
+@derive(Copy) struct Inhibitor { me: bloodward.wl.ZwpKeyboardShortcutsInhibitorV1, surface: u64, stage: Stage = .Inactive }
+pub struct State { inhibitors: Vec<Inhibitor> = [] }
 pub fn State.new() -> State { State {} }
 
-// Register this global only once the handlers are implemented.
-pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {}
+pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } { let _ = bloodward.wl.Shim.global(bloodward.wl.ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1, 1, 0) }
 pub fn bind(mut s: bloodward.wayland.State, e: bloodward.ffi.Event) needs { bloodward.wl.Shim } {}
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+
 pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs { bloodward.wl.Shim, std.os.Libc } fails { std.Malformed } {
-    bloodward.wayland.unimplemented_request(mut s, e, a)
+    if e.iface == bloodward.wl.ZWP_KEYBOARD_SHORTCUTS_INHIBITOR_V1 { let _ = bloodward.wl.ZwpKeyboardShortcutsInhibitorV1.decode(e.op, a, b)?; bloodward.wl.Shim.destroy(e.target); return }
+    match bloodward.wl.ZwpKeyboardShortcutsInhibitManagerV1.decode(e.op, a, b)? {
+        .InhibitShortcuts { id, surface, .. } => {
+            if s.shortcuts_inhibit.inhibitors.any({ i => i.surface == surface.raw }) {
+                bloodward.wayland.reject(mut s, e.client, e.target, bloodward.wl.ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1_ERROR_ALREADY_INHIBITED, c"the surface already inhibits shortcuts")
+                return
+            }
+            s.shortcuts_inhibit.inhibitors.push(Inhibitor { me: id, surface: surface.raw })
+        },
+        .Destroy => bloodward.wl.Shim.destroy(e.target),
+    }
+}
+
+/// Once per turn of the event loop. An inhibitor is active unless the user's settings forbid it for its
+/// window, which `allowed` tells. It is active without the focus too, but then does nothing.
+/// ref: sway/sway/input/seat.c:handle_keyboard_shortcuts_inhibit_new_inhibitor
+pub fn sync(mut s: bloodward.wayland.State, allowed: |u64| -> bool) needs { bloodward.wl.Shim } {
+    for n in 0..s.shortcuts_inhibit.inhibitors.len() {
+        let i = s.shortcuts_inhibit.inhibitors[n]
+        let want: Stage = if s.shell.surfaces.find({ x => x.wl == i.surface }) is .Some(x) && !allowed(x.raw) { .Inactive } else { .Active }
+        if i.stage == want { continue }
+        s.shortcuts_inhibit.inhibitors[n].stage = want
+        match want { .Active => i.me.send_active(), .Inactive => i.me.send_inactive() }
+    }
+}
+/// Whether the focus takes the keys that would run a binding without `--inhibited`. A window has no
+/// say while the session is locked.
+/// ref: sway/sway/input/keyboard.c:handle_key_event
+pub fn inhibits(s: bloodward.wayland.State) -> bool {
+    let .Some(f) = s.seat.focus else { return false }
+    s.lock_gate.accepts_focus(f.surface) && s.shortcuts_inhibit.inhibitors.any({ i => i.surface == f.surface.raw && i.stage == .Active })
+}
+
+pub fn surface_gone(mut i: State, surface: u64) { i.inhibitors.retain { x => x.surface != surface } }
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } { if iface == bloodward.wl.ZWP_KEYBOARD_SHORTCUTS_INHIBITOR_V1 { s.shortcuts_inhibit.inhibitors.retain { x => x.me.raw != raw } } }
+
+test "shortcuts_inhibit holds for the focus, as the settings allow, and not under a lock" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = bloodward.protocols.output_wire.open()?
+        defer bloodward.protocols.output_wire.close(move r)
+        let _ = bloodward.wl.Shim.global(bloodward.wl.WL_SEAT, 9, 0)
+        let (seat, _) = bloodward.protocols.output_wire.wire_bind(mut r, "wl_seat", 9)
+        advertise(mut r.s)
+        let (manager, _) = bloodward.protocols.output_wire.wire_bind(mut r, "zwp_keyboard_shortcuts_inhibit_manager_v1", 1)
+        let wl = r.make(r.bind("wl_compositor", 6), 0)
+        let h = r.surface()
+        r.s.shell.surfaces.push(.{ raw: 77, wl: h.raw, base: 0 })
+        let id = r.make(manager, 1, [wl, seat])
+        sync(mut r.s) { _ => true }
+        assert bloodward.protocols.output_wire.names(r.hear()) == "$id.0" && !inhibits(r.s)
+        let _ = bloodward.wayland.seat.focus(mut r.s, .Some(h))
+        assert inhibits(r.s)
+        r.s.lock_gate.phase = .Locked
+        assert !inhibits(r.s)
+        r.s.lock_gate.phase = .Open
+        sync(mut r.s) { view => view != 77 }
+        assert bloodward.protocols.output_wire.names(r.hear()) == "$id.1" && !inhibits(r.s)
+        r.s.shell.surfaces.clear()
+        let again = r.fresh()
+        assert r.ask(manager, 1, [again, wl, seat]).any({ e => e.object == 1 && e.op == 0 && e.args[1] == bloodward.wl.ZWP_KEYBOARD_SHORTCUTS_INHIBIT_MANAGER_V1_ERROR_ALREADY_INHIBITED })
+    }
 }

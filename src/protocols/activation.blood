@@ -1,12 +1,149 @@
 namespace bloodward.protocols.activation
 
-pub struct State {}
+// A client hands another one a token, with which that one may ask for the focus. Tokens that a client
+// gets without having had the focus can only make a window urgent.
+
+/// What a token is good for.
+@derive(Copy, Eq, Show) pub enum Grade { Focus, Urgent }
+/// A token object before its commit. After it, the object is used up.
+@derive(Copy) struct Draft { serial: Option<u32> = .None, surface: Option<u64> = .None }
+/// `since` is unset until the next `resolve`, because requests carry no clock.
+struct Token { text: str, grade: Grade, since: Option<u64> = .None }
+@derive(Copy) pub struct Request { pub view: u64, pub grade: Grade, since: Option<u64> }
+
+pub struct State { drafts: Map<u64, Draft> = Map.new(), tokens: Vec<Token> = [], requests: Vec<Request> = [] }
 pub fn State.new() -> State { State {} }
 
-// Register this global only once the handlers are implemented.
-pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {}
+const LIFETIME_NS: u64 = 30_000_000_000 // ref: wlroots/types/wlr_xdg_activation_v1.c:wlr_xdg_activation_v1_create
+const MAX_TOKENS: u64 = 256 // the oldest goes first, so that no client can fill the memory
+
+pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } { let _ = bloodward.wl.Shim.global(bloodward.wl.XDG_ACTIVATION_V1, 1, 0) }
 pub fn bind(mut s: bloodward.wayland.State, e: bloodward.ffi.Event) needs { bloodward.wl.Shim } {}
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
+
 pub fn request(mut s: bloodward.wayland.State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs { bloodward.wl.Shim, std.os.Libc } fails { std.Malformed } {
-    bloodward.wayland.unimplemented_request(mut s, e, a)
+    if e.iface == bloodward.wl.XDG_ACTIVATION_V1 {
+        match bloodward.wl.XdgActivationV1.decode(e.op, a, b)? {
+            .GetActivationToken { id } => s.activation.drafts.insert(id.raw, Draft {}),
+            .Activate { token, surface } => activate(mut s, token, surface.raw),
+            .Destroy => bloodward.wl.Shim.destroy(e.target),
+        }
+        return
+    }
+    let req = bloodward.wl.XdgActivationTokenV1.decode(e.op, a, b)?
+    if req is .Destroy { bloodward.wl.Shim.destroy(e.target); return }
+    let .Some(draft) = s.activation.drafts.lookup(e.target) else {
+        bloodward.wayland.reject(mut s, e.client, e.target, bloodward.wl.XDG_ACTIVATION_TOKEN_V1_ERROR_ALREADY_USED, c"the token was already committed")
+        return
+    }
+    match req {
+        .SetSerial { serial, .. } => s.activation.drafts.insert(e.target, Draft { serial: .Some(serial), ..draft }),
+        .SetSurface { surface } => s.activation.drafts.insert(e.target, Draft { surface: .Some(surface.raw), ..draft }),
+        .Commit => commit(mut s, e.client, .{ raw: e.target }, draft),
+        .SetAppId { .. } | .Destroy => {} // Sway has no use for the name
+    }
+}
+
+/// A name that no other client can guess.
+priv fn secret() -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open("/dev/urandom", std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+    defer std.os.close_quiet(move fd)
+    let key = [0u8; 16]
+    if fd.read(mut key)? != key.len { fail std.os.Errno { code: 5 } } // EIO
+    std.enc.hex_str(key)
+}
+/// Every client gets a token, but a refused one is known to nobody.
+/// ref: wlroots/types/wlr_xdg_activation_v1.c:token_handle_commit
+priv fn commit(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.XdgActivationTokenV1, draft: Draft) needs { bloodward.wl.Shim, std.os.Libc } {
+    let _ = s.activation.drafts.remove(me.raw)
+    let .Ok(text) = try secret() else { me.send_done(""); return }
+    me.send_done(text)
+    if judge(s, client, draft) is .Some(grade) {
+        s.activation.tokens.push(Token { text, grade })
+        if s.activation.tokens.len() > MAX_TOKENS { s.activation.tokens.drop_front(1) }
+    }
+}
+/// ref: sway/sway/xdg_activation_v1.c:xdg_activation_v1_handle_request_activate
+priv fn judge(s: bloodward.wayland.State, client: u64, draft: Draft) -> Option<Grade> {
+    if !bloodward.wayland.seat.serves(s, client) { return .None }
+    let .Some(serial) = draft.serial else { return .Some(.Urgent) }
+    if !s.seat.gave(client, serial) { return .None }
+    let .Some(raw) = draft.surface else { return .Some(.Urgent) }
+    let focused = (s.seat.focus is .Some(f) && f.surface.raw == raw) || (s.pointer.focus is .Some(f) && f.surface.raw == raw)
+    if focused { .Some(.Focus) } else { .None }
+}
+
+/// A token is good for one window. While the session is locked it is used up for nothing.
+priv fn activate(mut s: bloodward.wayland.State, text: str, surface: u64) {
+    let i = s.activation.tokens.find_index({ t => t.text == text }) ?? return
+    let .Some(Token { grade, since, .. }) = s.activation.tokens.try_remove(i) else { return }
+    if !s.lock_gate.allows_normal() { return }
+    let x = s.shell.surfaces.find({ x => x.wl == surface && x.state is .Mapped(_) && x.popup is .None }) ?? return
+    s.activation.requests.push(Request { view: x.raw, grade, since })
+}
+
+/// What windows asked for since the last call, and while there is a clock, which tokens are too old.
+/// Call once per turn of the event loop. A lock that came after a request drops it.
+pub fn resolve(mut a: State, gate: bloodward.wayland.LockGate, now: u64) -> Vec<Request> {
+    for t in mut a.tokens { t.since = .Some(t.since ?? now) }
+    a.tokens.retain { t => fresh(t.since, now) }
+    let out = std.mem.take(mut a.requests)
+    out.retain { r => gate.allows_normal() && fresh(r.since, now) }
+    out
+}
+fn fresh(since: Option<u64>, now: u64) -> bool { now.saturating_sub(since ?? now) < LIFETIME_NS }
+
+pub fn surface_gone(mut a: State, surface: u64) { a.drafts.for_each_mut(|_, mut d| if d.surface == .Some(surface) { d.surface = .None }) }
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } { if iface == bloodward.wl.XDG_ACTIVATION_TOKEN_V1 { let _ = s.activation.drafts.remove(raw) } }
+
+/// Commits a token, perhaps with a serial and a surface. Returns it, and what `activate` then takes.
+priv fn mint(mut r: bloodward.protocols.output_wire.Rig, manager: u32, wl: u32, proof: Option<(u32, u32)>) -> (u32, Vec<u32>) needs { bloodward.wl.Shim, std.os.Libc, std.sys.Stdio } {
+    let id = r.make(manager, 1)
+    if proof is .Some((serial, seat)) { let _ = r.ask(id, 0, [serial, seat]); let _ = r.ask(id, 2, [wl]) }
+    let done = r.ask(id, 3, [])
+    let args = done[0].args.clone()
+    assert bloodward.protocols.output_wire.names(done) == "$id.0" && args[0] == 33
+    args.push(wl)
+    (id, args)
+}
+test "activation tokens focus once, from a focused surface, within their lifetime and not under a lock" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = bloodward.protocols.output_wire.open()?
+        defer bloodward.protocols.output_wire.close(move r)
+        let _ = bloodward.wl.Shim.global(bloodward.wl.WL_SEAT, 9, 0)
+        let (seat, _) = bloodward.protocols.output_wire.wire_bind(mut r, "wl_seat", 9)
+        advertise(mut r.s)
+        let (manager, _) = bloodward.protocols.output_wire.wire_bind(mut r, "xdg_activation_v1", 1)
+        let wl = r.make(r.bind("wl_compositor", 6), 0)
+        let h = r.surface()
+        let serial = r.s.seat.serial_for(r.s.surfaces.objects.values_view()[0].client)
+        r.s.shell.surfaces.push(.{ raw: 77, wl: h.raw, base: 0, state: .Mapped(.Idle) })
+        for (focus, sure, want) in [(false, true, Option<Grade>.None), (false, false, .Some(.Urgent)), (true, true, .Some(.Focus))] {
+            let _ = bloodward.wayland.seat.focus(mut r.s, if focus { .Some(h) } else { .None })
+            let (_, args) = mint(mut r, manager, wl, if sure { .Some((serial, seat)) } else { .None })
+            for _ in 0..2u64 { assert r.ask(manager, 2, args).is_empty() } // the second time it is unknown
+            let got = resolve(mut r.s.activation, r.s.lock_gate, 5)
+            assert got.len() == (if want is .Some(_) { 1u64 } else { 0u64 })
+            if want is .Some(grade) { assert got[0].view == 77 && got[0].grade == grade }
+        }
+        for (phase, now, count) in [(bloodward.wayland.LockPhase.Arming, 6u64, 0u64), (.Open, 5 + LIFETIME_NS, 0), (.Open, 6, 1)] {
+            let (_, args) = mint(mut r, manager, wl, .Some((serial, seat)))
+            assert resolve(mut r.s.activation, r.s.lock_gate, 5).is_empty() && r.s.activation.tokens.len() == 1
+            r.s.lock_gate.phase = phase
+            let _ = r.ask(manager, 2, args)
+            r.s.lock_gate.phase = .Open
+            assert resolve(mut r.s.activation, r.s.lock_gate, now).len() == count && r.s.activation.tokens.is_empty()
+        }
+        // Asked for before the lock, in the same batch. The unlock does not bring it back.
+        let (_, args) = mint(mut r, manager, wl, .Some((serial, seat)))
+        let _ = r.ask(manager, 2, args)
+        assert r.s.activation.requests.len() == 1
+        r.s.lock_gate.phase = .Arming
+        assert resolve(mut r.s.activation, r.s.lock_gate, 5).is_empty()
+        r.s.lock_gate.phase = .Open
+        assert resolve(mut r.s.activation, r.s.lock_gate, 5).is_empty()
+        let (id, _) = mint(mut r, manager, wl, .Some((serial, seat)))
+        assert resolve(mut r.s.activation, r.s.lock_gate, 5).is_empty() && resolve(mut r.s.activation, r.s.lock_gate, 5 + LIFETIME_NS).is_empty() && r.s.activation.tokens.is_empty()
+        r.s.shell.surfaces.clear()
+        assert r.ask(id, 3, []).any({ e => e.object == 1 && e.op == 0 && e.args[0] == id && e.args[1] == 0 }) // committed twice
+    }
 }
