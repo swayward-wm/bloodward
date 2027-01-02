@@ -163,13 +163,13 @@ priv fn Tree.arrange_split(mut t: Tree, kids: Vec<std.SlotMap.Key<Container>>, v
     for k in kids { fractions.push(if t.containers_map.get_view(k) is .Some(c) { if vertical { c.height_fraction } else { c.width_fraction } } else { 0.0 }) }
     normalize(mut fractions)
     let gap = t.split_gap(kids[0])
-    let spans = if vertical { split(fractions, parent.y, parent.height, parent.width, gap, MIN_SANE_H) }
+    let (total, spans) = if vertical { split(fractions, parent.y, parent.height, parent.width, gap, MIN_SANE_H) }
         else { split(fractions, parent.x, parent.width, parent.height, gap, MIN_SANE_W) }
     for i in 0..kids.len() {
         let (s, f) = (spans[i], fractions[i])
         let _ = try_upd<Container>(mut t.containers_map, kids[i]) { mut c =>
-            if vertical { c.height_fraction = f; c.pending.geom = .{ x: parent.x, y: s.at, width: s.across, height: s.size } }
-            else { c.width_fraction = f; c.pending.geom = .{ x: s.at, y: parent.y, width: s.size, height: s.across } }
+            if vertical { c.height_fraction = f; c.child_total_height = total; c.pending.geom = .{ x: parent.x, y: s.at, width: s.across, height: s.size } }
+            else { c.width_fraction = f; c.child_total_width = total; c.pending.geom = .{ x: s.at, y: parent.y, width: s.size, height: s.across } }
         }
     }
 }
@@ -200,8 +200,9 @@ priv fn normalize(mut fractions: Vec<f64>) {
 
 @derive(Copy) priv struct Span { at: f64, size: f64, across: f64 }
 
-/// Cuts `len` into rounded shares with gaps between them. The last child takes what is left.
-priv fn split(fractions: Vec<f64>, start: f64, len: f64, across: f64, gap: f64, min_sane: f64) -> Vec<Span> {
+/// Cuts `len` into rounded shares with gaps between them. The last child takes what is left. Answers
+/// also what there was to share.
+priv fn split(fractions: Vec<f64>, start: f64, len: f64, across: f64, gap: f64, min_sane: f64) -> (f64, Vec<Span>) {
     let n = fractions.len().to_f64()
     let gaps = std.f64.min(gap * (n - 1.0), std.f64.max(0.0, len - min_sane * n))
     let step = if n > 1.0 { (gaps / (n - 1.0)).floor() } else { 0.0 }
@@ -212,7 +213,7 @@ priv fn split(fractions: Vec<f64>, start: f64, len: f64, across: f64, gap: f64, 
         out.push(s)
         at = at + s.size + step
     }
-    out
+    (len - gaps, out)
 }
 
 // ---- clients
@@ -298,7 +299,7 @@ priv fn Tree.siblings_of(t: Tree, k: std.SlotMap.Key<Container>) -> Vec<std.Slot
     }
 }
 /// ref: sway/tree/container.c:container_toplevel_ancestor
-priv fn Tree.toplevel_of(t: Tree, k: std.SlotMap.Key<Container>) -> std.SlotMap.Key<Container> {
+pub fn Tree.toplevel_of(t: Tree, k: std.SlotMap.Key<Container>) -> std.SlotMap.Key<Container> {
     let at = k
     while t.containers_map.get_view(at) is .Some(c) && c.pending.parent is .Some(p) { at = p }
     at
@@ -466,9 +467,9 @@ test "arrange tiny and uneven shares" {
     let shares: Vec<f64> = [0.5, 0.0, 0.25]
     normalize(mut shares)
     assert (shares[0] - 4.0 / 9.0).abs() < 1e-12 && (shares[1] - 3.0 / 9.0).abs() < 1e-12
-    let spans = split([0.5, 0.5], 0.0, 101.0, 50.0, 10.0, 100.0)
-    assert spans[0].size == 51.0 && spans[1].at == 51.0 && spans[1].size == 50.0 // no room for the gap
-    assert split([0.5, 0.5], 0.0, 19.0, 50.0, 0.0, 100.0)[1].size == 0.0
+    let (total, spans) = split([0.5, 0.5], 0.0, 101.0, 50.0, 10.0, 100.0)
+    assert total == 101.0 && spans[0].size == 51.0 && spans[1].at == 51.0 && spans[1].size == 50.0 // no room for the gap
+    assert split([0.5, 0.5], 0.0, 19.0, 50.0, 0.0, 100.0).1[1].size == 0.0
     assert gap_pair(30, 10, 120, 100) == (15, 5) && gap_pair(-5, 3, 500, 100) == (0, 3)
     // Gaps near the i32 limit are clamped too, not trapped.
     let (area, big) = (rect(0, 0, 1270, 1408), SideGaps { right: 1_200_000_000, left: 1_200_000_000 })

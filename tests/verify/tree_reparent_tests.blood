@@ -128,18 +128,18 @@ test "tree_model sway regressions" {
     let (n, o, x) = (t.create_view(1u64, "n", "a")?, t.create_view(2u64, "o", "a")?, t.create_view(3u64, "x", "a")?)
     assert t.containers_map.get_view(n) is .Some(nv) && nv.width_fraction == 0.0 && nv.height_fraction == 0.0 // #9 default 0.0
     t.insert_tiling(w1, n, 0u64)?; t.insert_tiling(w1, o, 1u64)?; t.insert_tiling(w1, x, 2u64)?
-    t.containers_map.update(o) { mut c => c.width_fraction = 0.35; c.height_fraction = 0.65 }?; t.set_fullscreen(o, .Workspace)?; t.replace_container(o, n)? // #1,#5,#9
+    t.containers_map.update(o) { mut c => c.width_fraction = 0.375; c.height_fraction = 0.625 }?; t.set_fullscreen(o, .Workspace)?; t.replace_container(o, n)? // #1,#5,#9
     assert t.workspaces_map.get_view(w1) is .Some(wv1) && wv1.tiling == [n, x] && wv1.fullscreen == .Some(n)
-    assert t.containers_map.get_view(n) is .Some(nv2) && nv2.pending.fullscreen_mode == .Workspace && nv2.width_fraction == 0.35 && nv2.height_fraction == 0.65
+    assert t.containers_map.get_view(n) is .Some(nv2) && nv2.pending.fullscreen_mode == .Workspace && nv2.width_fraction == 0.375 && nv2.height_fraction == 0.625
     assert t.containers_map.get_view(o) is .Some(ov2) && ov2.pending.fullscreen_mode == .None && t.check_invariants().is_none()
     let w = t.split_container(n, .Vert)? // #5+#9 split wraps when siblings>=2, transfers fs+frac
-    assert w != n && t.workspaces_map.get_view(w1) is .Some(wv2) && wv2.fullscreen == .Some(w) && t.containers_map.get_view(w) is .Some(wwv) && wwv.pending.fullscreen_mode == .Workspace && wwv.width_fraction == 0.35
+    assert w != n && t.workspaces_map.get_view(w1) is .Some(wv2) && wv2.fullscreen == .Some(w) && t.containers_map.get_view(w) is .Some(wwv) && wwv.pending.fullscreen_mode == .Workspace && wwv.width_fraction == 0.375
     assert t.split_container(n, .Horiz)? == n && t.containers_map.get_view(w) is .Some(wwv2) && wwv2.pending.layout == .Horiz // #8 lone child in container
     t.set_fullscreen(n, .Workspace)?; t.detach_container(w)? // #10 detach subtree with ws fs descendant
     assert t.workspaces_map.get_view(w1) is .Some(wv3) && wv3.fullscreen.is_none() && t.check_invariants().is_none()
     let b = t.create_view(4u64, "b", "a")?; t.insert_tiling(w2, b, 0u64)?; t.set_fullscreen(b, .Workspace)?; t.insert_tiling(w2, w, 0u64)? // #4+#10
     assert t.workspaces_map.get_view(w2) is .Some(w2v) && w2v.fullscreen == .Some(n) && t.containers_map.get_view(b) is .Some(bv) && bv.pending.fullscreen_mode == .None && t.check_invariants().is_none()
-    t.set_fullscreen(n, .Global)?; t.detach_container(w)?; assert t.fullscreen_global.is_none() && t.check_invariants().is_none() // #10 global fs desc
+    t.set_fullscreen(n, .Global)?; t.detach_container(w)?; assert t.fullscreen_global == .Some(n) && t.check_invariants().is_none() // #10 global fs desc: only its own detach ends it
     t.insert_tiling(w2, w, 0u64)?; assert t.fullscreen_global == .Some(n) && t.check_invariants().is_none()
     t.containers_map.update(b) { mut c => c.width_fraction = 0.2 }?; t.swap_containers(n, b)? // #5+#9 swap fs+frac
     assert t.fullscreen_global == .Some(b) && t.containers_map.get_view(n) is .Some(nv3) && nv3.pending.fullscreen_mode == .None && nv3.width_fraction == 0.2 && t.check_invariants().is_none()

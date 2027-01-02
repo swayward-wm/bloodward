@@ -243,6 +243,24 @@ test "ipc close of a workspace-fullscreen view does not emit fullscreen_mode" {
     assert focus.get("container")?.get("name")?.as_str() == .Some("other")
 }
 
+test "ipc close of a globally fullscreen view ends the mode last" {
+    for floats in [false, true] {
+        let (t, a, ws, closing) = close_fixture()?
+        if floats { t.add_floating(ws, closing)? }
+        t.fullscreen_enable(mut a, .Container(closing), true)?
+        let .Accepted(windows) = parse_events(r#"["window"]"#) else { assert false; return }
+        t.ipc_events.interested = windows
+        t.destroy_container(mut a, closing)?
+        let frames = take_frames(mut t.ipc_events)
+        assert frames.len() == 2 && t.fullscreen_global is .None && t.check_invariants() is .None
+        for (i, change, mode) in [(0u64, "close", 2i64), (1u64, "fullscreen_mode", 0)] {
+            let event = std.json.Value.parse(frames[i].body)?
+            assert event.get("change")?.as_str() == .Some(change.clone()) && event.get("container")?.get("fullscreen_mode")?.as_i64() == .Some(mode)
+            assert event.get("container")?.get("type")?.as_str() == .Some(if floats { "floating_con" } else { "con" })
+        }
+    }
+}
+
 test "ipc close of a scratchpad view announces its removal after close" {
     let (t, a, _, closing) = close_fixture()?
     t.move_to_scratchpad(mut a, .Container(closing))?

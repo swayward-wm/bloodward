@@ -506,7 +506,8 @@ extra is charged to this ledger, as 02 requires.
 
 - A cap is a ceiling, not a target.
 - Over cap: simplify first. If that fails, take lines from the reserve in a commit that
-  edits these tables. Record the phase's actual count at each phase gate.
+  edits these tables. Record the phase's actual count at each phase gate. Phase 2 ended at
+  15,476 lines of its 18,216, by §4.1.
 - **Never delete a test to make room.** Cut scope.
 - If the reserve drops below 500, stop and ask the maintainer what to cut. Candidates, in
   order: `kde-server-decoration`, the X11 clipboard bridge, the legacy (non-atomic) KMS
@@ -617,6 +618,20 @@ run wire-fuzz --budget local --out "$OUT/wire-fuzz.toml"
 - **O3 passes** when every stable assertion that passes in `i3/results/sway-1.12.toml`
   passes here. That is the target because Sway does not pass everything: its committed
   result has 1,641 passes, 667 failures, 20 skips and 1,401 unreached.
+
+**Approved deviations, with the rows each one cost at the Phase 2 gate.** Anything else that
+mismatches is a bug.
+
+| Deviation | Rows | Until |
+|---|---|---|
+| No `xdg-decoration`: no window can have the border `csd`, clients that never ask for a frame get one, and `foot` draws a title bar of its own. That one changes its size, and its redraw can outlast a transaction | state 46, random-v2 132, v3 12 | `p3-proto-shell` |
+| `create_output` needs a backend that makes outputs while running | command-fuzz 5 | `p3-drm` |
+| The focus never stays on a window that the scratchpad hides. Sway leaves it there when a child of the group is fullscreen, and then cannot switch workspaces | state 5 | kept |
+| A closed window does not hold up the transaction for 200 ms (02, 04 §1) | random-v1 1, random-v2 1 | kept |
+| A half-closed or oversized IPC stream is disconnected, and a reply to invalid UTF-8 is valid JSON (02) | wire-fuzz 4 | kept |
+
+Not counted are rows that change from run to run: a transaction that waits for `foot` ends after
+200 ms, and the oracle reads the tree after 150 ms.
 
 `--compositor bloodward` works only after `p1-oracle` (`sway-ipc-run`) and `p4-i3-suite`
 (`i3-suite-run`).

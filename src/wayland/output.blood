@@ -9,6 +9,9 @@ pub struct Output {
     pub height: i32
     pub refresh_mhz: i32
     pub scale: i32
+    /// Make, model and serial, which is what a config may name it by. Headless outputs have none.
+    /// ref: sway/config/output.c:output_get_identifier
+    pub identifier: str = "Unknown Unknown Unknown"
 }
 
 pub struct State {

@@ -16,16 +16,36 @@ priv fn bar_defaults() -> Vec<(str, str)> {
         ("inactive_workspace", "#333333ff #222222ff #888888ff"), ("urgent_workspace", "#2f343aff #900000ff #ffffffff"),
     ]
 }
+@derive(Copy, Eq) pub enum Transform { Normal, Turn90, Turn180, Turn270, Flipped, Flipped90, Flipped180, Flipped270 }
+/// Whether it swaps width and height.
+pub fn Transform.is_sideways(t: Transform) -> bool { match t { .Turn90 | .Turn270 | .Flipped90 | .Flipped270 => true, .Normal | .Turn180 | .Flipped | .Flipped180 => false } }
+/// `Smart` is nearest for a whole scale, and linear for the rest.
+@derive(Copy, Eq) pub enum ScaleFilter { Smart, Linear, Nearest }
+@derive(Copy, Eq) pub enum Subpixel { None, Rgb, Bgr, Vrgb, Vbgr }
+@derive(Copy, Eq) pub enum BitDepth { Six, Eight, Ten }
+@derive(Eq) pub enum ColorProfile { Gamma22 { device_primaries: bool }, Srgb { device_primaries: bool }, Icc { path: str } }
+@derive(Copy, Eq) pub enum BackgroundMode { Stretch, Center, Fill, Fit, Tile }
+/// `bare` is the color of what the picture leaves bare.
+@derive(Eq) pub enum Background { Solid(Color), Picture { path: str, mode: BackgroundMode, bare: Option<Color> } }
+/// What `output` commands say. `.None` leaves the choice to other rules, and then to the output.
 pub struct OutputConfig {
     pub selector: str
     pub mode: Option<(i32, i32, i32)> = .None
     pub position: Option<(i32, i32)> = .None
     pub scale: Option<f64> = .None
-    pub transform: Option<str> = .None
-    pub background: Option<str> = .None
+    pub transform: Option<Transform> = .None
+    pub background: Option<Background> = .None
     pub enabled: Option<bool> = .None
     pub power: Option<bool> = .None
-    pub settings: Vec<(str, str)> = []
+    pub scale_filter: Option<ScaleFilter> = .None
+    pub subpixel: Option<Subpixel> = .None
+    pub render_bit_depth: Option<BitDepth> = .None
+    pub color_profile: Option<ColorProfile> = .None
+    /// In milliseconds; 0 is off.
+    pub max_render_time: Option<i32> = .None
+    pub adaptive_sync: Option<bool> = .None
+    pub allow_tearing: Option<bool> = .None
+    pub hdr: Option<bool> = .None
     // Sway resolves the connector at runtime and supersedes matching identifier fields.
     live_name: bool = false
 }
@@ -104,13 +124,13 @@ priv fn default_padding() -> (i32, i32) { (5, 4) }
 priv fn normal_border() -> (bloodward.tree.Border, i32) { (.Normal, 2) }
 
 // ref: sway/config/output.c:store_output_config, resolve_output_config
-priv fn output_rule(c: SessionConfig, o: bloodward.wayland.output.Output) -> OutputConfig {
-    let r = OutputConfig { selector: o.name.clone() }
-    let id = OutputConfig { selector: o.description.clone() }
+pub fn output_rule(c: SessionConfig, name: str, identifier: str) -> OutputConfig {
+    let r = OutputConfig { selector: name.clone() }
+    let id = OutputConfig { selector: identifier.clone() }
     for rule in c.outputs {
         if rule.selector == "*" { r.merge_output(rule, false); id.merge_output(rule, true) }
-        else if o.description != "" && rule.selector == o.description { id.merge_output(rule, false) }
-        else if std.text.ascii_lower_str(rule.selector) == std.text.ascii_lower_str(o.name) {
+        else if rule.selector == identifier { id.merge_output(rule, false) }
+        else if std.text.ascii_lower_str(rule.selector) == std.text.ascii_lower_str(name) {
             r.merge_output(rule, false)
             if rule.live_name { id.merge_output(rule, true) }
         }
@@ -119,25 +139,28 @@ priv fn output_rule(c: SessionConfig, o: bloodward.wayland.output.Output) -> Out
     r
 }
 priv fn OutputConfig.merge_output(mut dest: OutputConfig, src: OutputConfig, clear: bool) {
-    if src.mode.is_some() { dest.mode = if clear { .None } else { src.mode } }
-    if src.position.is_some() { dest.position = if clear { .None } else { src.position } }
-    if src.scale.is_some() { dest.scale = if clear { .None } else { src.scale } }
-    if src.transform.is_some() { dest.transform = if clear { .None } else { src.transform.clone() } }
-    if src.background.is_some() { dest.background = if clear { .None } else { src.background.clone() } }
-    if src.enabled.is_some() { dest.enabled = if clear { .None } else { src.enabled } }
-    if src.power.is_some() { dest.power = if clear { .None } else { src.power } }
-    for (key, value) in src.settings {
-        if clear {
-            for i in 0..dest.settings.len() { if dest.settings[i].0 == key { let _ = dest.settings.try_remove(i); break } }
-        } else { put_setting(mut dest.settings, key, value) }
-    }
+    merge(mut dest.mode, src.mode, clear)
+    merge(mut dest.position, src.position, clear)
+    merge(mut dest.scale, src.scale, clear)
+    merge(mut dest.transform, src.transform, clear)
+    merge(mut dest.background, src.background, clear)
+    merge(mut dest.enabled, src.enabled, clear)
+    merge(mut dest.power, src.power, clear)
+    merge(mut dest.scale_filter, src.scale_filter, clear)
+    merge(mut dest.subpixel, src.subpixel, clear)
+    merge(mut dest.render_bit_depth, src.render_bit_depth, clear)
+    merge(mut dest.color_profile, src.color_profile, clear)
+    merge(mut dest.max_render_time, src.max_render_time, clear)
+    merge(mut dest.adaptive_sync, src.adaptive_sync, clear)
+    merge(mut dest.allow_tearing, src.allow_tearing, clear)
+    merge(mut dest.hdr, src.hdr, clear)
 }
+priv fn merge<T: std.Clone>(mut dest: Option<T>, src: Option<T>, clear: bool) { if src is .Some(_) { dest = if clear { .None } else { src.clone() } } }
 priv fn OutputConfig.output_geometry(r: OutputConfig, mut o: bloodward.wayland.output.Output) -> (bloodward.tree.Rect, f64) {
     let scale = r.scale ?? o.scale.to_f64()
-    let rotate = r.transform is .Some(t) && (t == "90" || t == "270" || t == "flipped-90" || t == "flipped-270")
     if r.mode is .Some((w, h, hz)) { o.width = w; o.height = h; o.refresh_mhz = hz }
     o.scale = std.num.min(scale.ceil(), 2147483647.0).to_i32()
-    let (w, h) = if rotate { (o.height, o.width) } else { (o.width, o.height) }
+    let (w, h) = if r.transform is .Some(t) && t.is_sideways() { (o.height, o.width) } else { (o.width, o.height) }
     let (x, y) = r.position ?? (0, 0)
     (bloodward.tree.Rect { x, y, width: logical_dimension(w, scale), height: logical_dimension(h, scale) }, scale)
 }
@@ -146,7 +169,7 @@ priv fn OutputConfig.output_geometry(r: OutputConfig, mut o: bloodward.wayland.o
 priv fn layout_outputs(c: SessionConfig, mut outputs: Vec<bloodward.wayland.output.Output>) -> Vec<(bloodward.tree.Rect, f64, bool)> {
     let (layout, auto, right, y) = (Vec.new<(bloodward.tree.Rect, f64, bool)>(), Vec.new<u64>(), Option<i32>.None, 0i32)
     for i in 0..outputs.len() {
-        let r = output_rule(c, outputs[i])
+        let r = output_rule(c, outputs[i].name, outputs[i].identifier)
         let (box, scale) = r.output_geometry(mut outputs[i])
         let enabled = r.enabled ?? true
         layout.push((box, scale, enabled))

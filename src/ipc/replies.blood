@@ -276,8 +276,8 @@ priv fn share(width: f64, height: f64, parent: bloodward.tree.Rect) -> Option<f6
 }
 
 priv fn tree(s: bloodward.command.Session) -> str {
-    let w = std.json.Writer.new()
     let t = s.tree
+    let w = std.json.Writer.with_capacity(4096 + 1536 * t.containers_map.len()) // about what a window takes
     let root = Node { id: t.root_id, kind: .Root, focused: .Some(is_focused(t, .Root)), rect: t.rect, name: .Some("root"), focus: root_focus(t) }
     begin(mut w, t, Decoration.from_arranger(s.arranger), root) { mut w =>
         scratchpad(mut w, s)
@@ -338,34 +338,13 @@ priv fn put_wlr_output(mut w: std.json.Writer) {
     }
 }
 
-/// Field-wise projection of command/config.blood:output_rule.
-priv fn output_field<T>(rules: [bloodward.command.OutputConfig], name: str, description: str,
-    value: |bloodward.command.OutputConfig| -> Option<T>) -> Option<T> {
-    let (connector, identifier): (Option<T>, Option<T>) = (.None, .None)
-    for r in rules {
-        let .Some(v) = value(r) else { continue }
-        if r.selector == "*" { connector = .Some(v); identifier = .None }
-        else if description != "" && r.selector == description { identifier = .Some(v) }
-        else if std.text.ascii_lower_str(r.selector) == name {
-            connector = .Some(v)
-            if r.live_name { identifier = .None }
-        }
-    }
-    if identifier.is_some() { identifier } else { connector }
-}
-
 /// `listing` is GET_OUTPUTS: no children, and `focused` means the output of the focused workspace.
 /// ref: sway/ipc-json.c:ipc_json_describe_enabled_output
 priv fn output(mut w: std.json.Writer, s: bloodward.command.Session, k: std.SlotMap.Key<bloodward.tree.Output>, listing: bool) {
     let t = s.tree
     let .Some(o) = t.outputs_map.get_view(k) else { return }
-    let rules = s.settings.outputs
-    let name = std.text.ascii_lower_str(o.name)
-    let description = ""
-    for physical in s.physical_outputs {
-        if physical.name == o.name { description = physical.description.clone(); break }
-    }
-    let power = output_field(rules, name, description) { r => r.power } ?? true
+    let rule = bloodward.command.output_rule(s.settings, o.name, o.identifier)
+    let power = rule.power ?? true
     let node = Node {
         id: o.id, kind: .Output, layout: .None, rect: o.rect, name: .Some(o.name.clone())
         percent: share(o.rect.width.to_f64(), o.rect.height.to_f64(), t.rect)
@@ -380,28 +359,27 @@ priv fn output(mut w: std.json.Writer, s: bloodward.command.Session, k: std.Slot
     w.field_bool("dpms", power)
     w.field_bool("power", power)
     w.field_f64("scale", o.scale)
-    let filter = output_field(rules, name, description) { r => setting(r.settings, "scale_filter") } ?? "smart"
-    w.field_str("scale_filter", if filter != "smart" { filter } else if o.scale.floor() == o.scale { "nearest" } else { "linear" })
-    let transform = output_field(rules, name, description) { r => r.transform.clone() } ?? "normal"
-    w.field_str("transform", transform)
+    w.field_str("scale_filter", match rule.scale_filter ?? .Smart { .Nearest => "nearest", .Linear => "linear", .Smart => if o.scale.floor() == o.scale { "nearest" } else { "linear" } })
+    let transform = rule.transform ?? .Normal
+    w.field_str("transform", match transform {
+        .Normal => "normal", .Turn90 => "90", .Turn180 => "180", .Turn270 => "270",
+        .Flipped => "flipped", .Flipped90 => "flipped-90", .Flipped180 => "flipped-180", .Flipped270 => "flipped-270",
+    })
     w.field_str("adaptive_sync_status", "disabled")
     if o.active_workspace is .Some(wk) && t.workspaces_map.get_view(wk) is .Some(ws) { w.field_str("current_workspace", ws.name) }
-    let rotated = transform == "90" || transform == "270" || transform == "flipped-90" || transform == "flipped-270"
-    let (logical_w, logical_h) = if rotated { (o.rect.height, o.rect.width) } else { (o.rect.width, o.rect.height) }
-    let (width, height, refresh) = output_field(rules, name, description) { r => r.mode } ?? ((logical_w.to_f64() * o.scale).round().to_i32(), (logical_h.to_f64() * o.scale).round().to_i32(), 0)
+    let (logical_w, logical_h) = if transform.is_sideways() { (o.rect.height, o.rect.width) } else { (o.rect.width, o.rect.height) }
+    let (width, height, refresh) = rule.mode ?? ((logical_w.to_f64() * o.scale).round().to_i32(), (logical_h.to_f64() * o.scale).round().to_i32(), 0)
     w.field_object("current_mode") { mut w =>
         w.field_i64("width", width.to_i64())
         w.field_i64("height", height.to_i64())
         w.field_i64("refresh", refresh.to_i64())
     }
-    let render_time = output_field(rules, name, description) { r => setting(r.settings, "max_render_time") } ?? "0"
-    w.field_i64("max_render_time", std.num.parse_i64(render_time) ?? 0)
-    let tearing = output_field(rules, name, description) { r => setting(r.settings, "allow_tearing") } ?? "no"
-    w.field_bool("allow_tearing", option_bool(tearing, false))
+    w.field_i64("max_render_time", (rule.max_render_time ?? 0).to_i64())
+    w.field_bool("allow_tearing", rule.allow_tearing ?? false)
     w.field_bool("hdr", false)
     if listing {
         w.field_bool("focused", workspace_output(t, t.focused_workspace()) == .Some(k))
-        w.field_str("subpixel_hinting", output_field(rules, name, description) { r => setting(r.settings, "subpixel") } ?? "unknown")
+        w.field_str("subpixel_hinting", if rule.subpixel is .Some(order) { match order { .None => "none", .Rgb => "rgb", .Bgr => "bgr", .Vrgb => "vrgb", .Vbgr => "vbgr" } } else { "unknown" })
     }
     w.end_object()
 }
@@ -443,18 +421,6 @@ priv fn is_active(t: bloodward.tree.Tree, k: std.SlotMap.Key<bloodward.tree.Work
     workspace_output(t, .Some(k)) is .Some(ok) && t.outputs_map.get_view(ok) is .Some(o) && o.active_workspace == .Some(k)
 }
 
-/// Layout and windows in short, such as `V[foot H[a b]]`.
-/// ref: sway/tree/container.c:container_build_representation
-priv fn representation(t: bloodward.tree.Tree, l: bloodward.tree.Layout, kids: Vec<std.SlotMap.Key<bloodward.tree.Container>>) -> str {
-    let parts: Vec<str> = []
-    for k in kids {
-        let .Some(c) = t.containers_map.get_view(k) else { continue }
-        parts.push(if c.view_id is .None { t.title_text(k) } else { app_id(c) ?? "(null)" })
-    }
-    let letter = match l { .Vert => "V", .Horiz => "H", .Tabbed => "T", .Stacked => "S", .None => "D" }
-    "$letter[${std.text.join(parts, " ")}]"
-}
-
 /// `listing` is GET_WORKSPACES: no tiled children, and `focused` means the seat is in here.
 /// ref: sway/ipc-server.c:ipc_get_workspaces_callback
 priv fn workspace(mut w: std.json.Writer, t: bloodward.tree.Tree, deco: Decoration, k: std.SlotMap.Key<bloodward.tree.Workspace>, listing: bool) {
@@ -468,10 +434,7 @@ priv fn workspace(mut w: std.json.Writer, t: bloodward.tree.Tree, deco: Decorati
     begin(mut w, t, deco, node) { mut w => if !listing { for c in ws.tiling { container(mut w, t, deco, c) } } }
     w.field_i64("num", number_of(ws.name))
     if ws.output is .Some(ok) && t.outputs_map.get_view(ok) is .Some(o) { w.field_str("output", o.name) } else { w.field_null("output") }
-    // Floating children don't enter the representation, but a floating-only workspace
-    // still has an empty tiling representation.
-    let has_representation = !ws.tiling.is_empty() || !ws.floating.is_empty()
-    put_nullable(mut w, "representation", if has_representation { .Some(representation(t, ws.layout, ws.tiling)) } else { .None })
+    put_nullable(mut w, "representation", ws.representation)
     if listing {
         w.field_bool("focused", t.focused_workspace() == .Some(k))
         w.field_bool("visible", is_active(t, k))
@@ -497,18 +460,18 @@ priv fn is_floating(t: bloodward.tree.Tree, k: std.SlotMap.Key<bloodward.tree.Co
 /// ref: sway/tree/container.c:container_create, sway/commands/border.c:cmd_border
 priv fn border_of(c: bloodward.tree.Container) -> bloodward.tree.Border { if c.view_id is .Some(_) { c.current.border } else { .None } }
 
-priv struct Placement { layout: bloodward.tree.Layout, siblings: Vec<std.SlotMap.Key<bloodward.tree.Container>>, rect: bloodward.tree.Rect, origin: (f64, f64), width: f64 }
+@derive(Copy) priv struct Placement { layout: bloodward.tree.Layout, count: i32, rect: bloodward.tree.Rect, origin: (f64, f64), width: f64 }
 
-/// The parent's layout, children and box, or `.None` for a hidden scratchpad window.
+/// The parent's layout, number of children and box, or `.None` for a hidden scratchpad window.
 /// ref: sway/tree/container.c:container_parent_layout, container_get_siblings
 priv fn placement(t: bloodward.tree.Tree, k: std.SlotMap.Key<bloodward.tree.Container>, c: bloodward.tree.Container) -> Option<Placement> {
     if c.pending.parent is .Some(pk) && t.containers_map.get_view(pk) is .Some(p) {
         let g = p.pending.geom
-        return .Some(Placement { layout: p.pending.layout, siblings: p.pending.children.clone(), rect: box_of(g), origin: (g.x, g.y), width: g.width })
+        return .Some(Placement { layout: p.pending.layout, count: p.pending.children.len().to_i32(), rect: box_of(g), origin: (g.x, g.y), width: g.width })
     }
     if c.pending.workspace is .Some(wk) && t.workspaces_map.get_view(wk) is .Some(ws) {
         return .Some(Placement {
-            layout: ws.layout, siblings: if ws.tiling.contains(k) { ws.tiling.clone() } else { ws.floating.clone() }
+            layout: ws.layout, count: (if ws.tiling.contains(k) { ws.tiling.len() } else { ws.floating.len() }).to_i32()
             rect: ws.rect, origin: (ws.rect.x.to_f64(), ws.rect.y.to_f64()), width: ws.rect.width.to_f64()
         })
     }
@@ -521,12 +484,12 @@ priv fn deco_rect(t: bloodward.tree.Tree, k: std.SlotMap.Key<bloodward.tree.Cont
     let .Some(p) = at else { return .{} }
     let title = a.titlebar_height
     let floating = is_floating(t, k)
-    let strip = (p.layout == .Tabbed || p.layout == .Stacked) && !floating && (p.siblings.len() > 1 || !a.hide_lone_tab)
+    let strip = (p.layout == .Tabbed || p.layout == .Stacked) && !floating && (p.count > 1 || !a.hide_lone_tab)
     if (!strip && border_of(c) != .Normal) || c.pending.fullscreen_mode != .None || c.pending.workspace is .None { return .{} }
     let g = c.pending.geom
     let r = bloodward.tree.Rect { x: (g.x - p.origin.0).to_i32(), y: (g.y - p.origin.1).to_i32(), width: g.width.to_i32(), height: title }
     if !strip { return r }
-    let (i, n) = ((t.sibling_index(k) ?? 0).to_i32(), p.siblings.len().to_i32())
+    let (i, n) = ((t.sibling_index(k) ?? 0).to_i32(), p.count)
     if p.layout == .Tabbed {
         r.width = (p.width / n.to_f64()).to_i32()
         r.x = r.x + r.width * i
@@ -535,40 +498,6 @@ priv fn deco_rect(t: bloodward.tree.Tree, k: std.SlotMap.Key<bloodward.tree.Cont
         r.y = r.y + title * i
     }
     r
-}
-
-/// The child last focused in `parent`, not counting floating windows.
-/// ref: sway/input/seat.c:seat_get_active_tiling_child
-priv fn is_active_child(t: bloodward.tree.Tree, parent: bloodward.tree.NodeRef, k: std.SlotMap.Key<bloodward.tree.Container>) -> bool {
-    for id in t.direct_child_focus(t.default_seat, parent) {
-        if t.node_by_id(id) is .Some(.Container(c)) && !is_floating(t, c) { return c == k }
-    }
-    false
-}
-
-/// ref: sway/tree/view.c:view_is_visible
-priv fn is_visible(t: bloodward.tree.Tree, k: std.SlotMap.Key<bloodward.tree.Container>) -> bool {
-    let (at, reached_fullscreen, global, sticky) = (Option.Some(k), false, false, false)
-    let ws: Option<std.SlotMap.Key<bloodward.tree.Workspace>> = .None
-    while at is .Some(ck) {
-        let .Some(c) = t.containers_map.get_view(ck) else { return false }
-        let floating = is_floating(t, ck)
-        ws = c.pending.workspace
-        sticky = floating && c.is_sticky
-        reached_fullscreen = reached_fullscreen || c.pending.fullscreen_mode != .None
-        global = global || c.pending.fullscreen_mode == .Global
-        let (layout, parent): (bloodward.tree.Layout, bloodward.tree.NodeRef) = match (c.pending.parent, ws) {
-            (.Some(pk), _) => (if t.containers_map.get_view(pk) is .Some(p) { p.pending.layout } else { .None }, .Container(pk)),
-            (.None, .Some(wk)) => (if t.workspaces_map.get_view(wk) is .Some(w) { w.layout } else { .None }, .Workspace(wk)),
-            (.None, .None) => (.None, .Root),
-        }
-        if (layout == .Tabbed || layout == .Stacked) && !floating && !is_active_child(t, parent, ck) { return false }
-        at = c.pending.parent
-    }
-    let .Some(wk) = ws else { return global }
-    if !sticky && !is_active(t, wk) { return false }
-    let covered = t.fullscreen_global is .Some(_) || (t.workspaces_map.get_view(wk) is .Some(w) && w.fullscreen is .Some(_))
-    reached_fullscreen || !covered
 }
 
 priv fn is_urgent(t: bloodward.tree.Tree, c: bloodward.tree.Container) -> bool {
@@ -582,7 +511,7 @@ priv fn container(mut w: std.json.Writer, t: bloodward.tree.Tree, decor: Decorat
     let .Some(c) = t.containers_map.get_view(k) else { return }
     let (view, floating, g, at) = (c.view_id is .Some(_), is_floating(t, k), c.pending.geom, placement(t, k, c))
     let deco = deco_rect(t, k, c, at, decor)
-    let strip = deco.height * (if at is .Some(p) && p.layout == .Stacked { p.siblings.len().to_i32() } else { 1 })
+    let strip = deco.height * (if at is .Some(p) && p.layout == .Stacked { p.count } else { 1 })
     let rect = box_of(g)
     rect.y = rect.y + strip
     rect.height = rect.height - strip
@@ -594,11 +523,11 @@ priv fn container(mut w: std.json.Writer, t: bloodward.tree.Tree, decor: Decorat
         window: if view { window_rect(c, deco.height != 0 || border_of(c) == .Normal || c.pending.border == .Normal) } else { .{} }
         geometry: .{ width: c.natural_width, height: c.natural_height }
         name: if view && title is .Current { .Some(c.title.clone()) } else { .None }
-        focus: t.direct_child_focus(t.default_seat, .Container(k))
+        focus: if view { [] } else { t.direct_child_focus(t.default_seat, .Container(k)) }
         fullscreen: c.pending.fullscreen_mode, sticky: c.is_sticky, scratchpad: c.scratchpad
     }
     begin(mut w, t, decor, node) { mut w => for kid in c.pending.children { container(mut w, t, decor, kid) } }
-    if view { put_view(mut w, c, is_visible(t, k)) }
+    if view { put_view(mut w, t, k, c) }
     w.end_object()
 }
 
@@ -612,22 +541,25 @@ priv fn window_rect(c: bloodward.tree.Container, titlebar: bool) -> bloodward.tr
     }
 }
 
-/// The tree uses an empty string for missing xdg-shell metadata.
-priv fn app_id(c: bloodward.tree.Container) -> Option<str> { if c.app_id.is_empty() { .None } else { .Some(c.app_id.clone()) } }
-
 /// The nulls and constants belong to protocols that are not advertised.
-priv fn put_view(mut w: std.json.Writer, c: bloodward.tree.Container, visible: bool) {
+priv fn put_view(mut w: std.json.Writer, t: bloodward.tree.Tree, k: std.SlotMap.Key<bloodward.tree.Container>, c: bloodward.tree.Container) {
+    let visible = t.view_is_visible(k)
     w.field_i64("pid", c.pid.to_i64())
-    put_nullable(mut w, "app_id", app_id(c))
+    if c.app_id.is_empty() { w.field_null("app_id") } else { w.field_str("app_id", c.app_id) } // empty if the client set none
     w.field_null("foreign_toplevel_identifier")
     w.field_bool("visible", visible)
-    w.field_u64("max_render_time", 0)
-    w.field_bool("allow_tearing", false)
+    w.field_i64("max_render_time", c.options.max_render_time.to_i64())
+    w.field_bool("allow_tearing", c.options.tearing == .Allow)
     w.field_str("shell", "xdg_shell")
-    w.field_bool("inhibit_idle", false)
+    let (inhibitor, inhibits) = match c.options.idle {
+        .None => ("none", false), .Open => ("open", true), .Visible => ("visible", visible), .Focus => ("focus", is_focused(t, .Container(k)))
+        .Fullscreen => ("fullscreen", visible && t.in_fullscreen(k))
+    }
+    // ref: sway/desktop/idle_inhibit_v1.c:sway_idle_inhibit_v1_is_active
+    w.field_bool("inhibit_idle", inhibits)
     for name in ["sandbox_engine", "sandbox_app_id", "sandbox_instance_id", "tag"] { w.field_null(name) }
     w.field_object("idle_inhibitors") { mut w =>
-        w.field_str("user", "none")
+        w.field_str("user", inhibitor)
         w.field_str("application", "none")
     }
 }
@@ -727,7 +659,7 @@ test "ipc output power off preserves active output and physical mode" {
     let k = s.tree.add_output("HEADLESS-1", .{ width: 540, height: 960 }, true)?
     let _ = s.tree.create_workspace(k, "1")?
     s.tree.outputs_map.update(k) { mut o => o.scale = 2.0 }?
-    s.settings.outputs = [.{ selector: "*", power: .Some(false), mode: .Some((1920, 1080, 60000)), transform: .Some("90") }]
+    s.settings.outputs = [.{ selector: "*", power: .Some(false), mode: .Some((1920, 1080, 60000)), transform: .Some(.Turn90) }]
     let o = std.json.Value.parse(query(s, GET_OUTPUTS, "") ?? "[]")?.at(0)?
     assert o.get("active")?.as_bool() == .Some(true)
     assert o.get("dpms")?.as_bool() == .Some(false) && o.get("power")?.as_bool() == .Some(false)
@@ -736,9 +668,9 @@ test "ipc output power off preserves active output and physical mode" {
     assert o.get("current_mode")?.get("refresh")?.as_i64() == .Some(60000)
 }
 
-test "ipc outputs match physical descriptions, not the tree identifier" {
+test "ipc outputs match their identifier, not their description" {
     provide { bloodward.wayland.xkb.Xkb, std.sys.Host } { provide { std.sys.MemFs() } {
-        for (selector, want) in [("Headless output 1", "90"), ("Unknown Unknown Unknown", "normal")] {
+        for (selector, want) in [("Headless output 1", "normal"), ("Unknown Unknown Unknown", "90")] {
             let physical: Vec<bloodward.wayland.output.Output> = [.{ number: 1, name: "HEADLESS-1", description: "Headless output 1", width: 1280, height: 720, refresh_mhz: 0, scale: 1 }]
             std.sys.Fs.write("/config", std.bytes.of_str("output \"$selector\" transform 90\n"))?
             let s = bloodward.command.Session.open(.Some("/config"), mut physical)?
@@ -751,7 +683,7 @@ test "ipc outputs match physical descriptions, not the tree identifier" {
 test "ipc output live connector rules supersede only the fields they set" {
     provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } { provide { std.sys.MemFs() } {
         let physical: Vec<bloodward.wayland.output.Output> = [.{ number: 1, name: "HEADLESS-1", description: "Headless output 1", width: 1280, height: 720, refresh_mhz: 0, scale: 1 }]
-        std.sys.Fs.write("/config", b"output \"Headless output 1\" transform 90 scale_filter linear\n")?
+        std.sys.Fs.write("/config", b"output \"Unknown Unknown Unknown\" transform 90 scale_filter linear\n")?
         let s = bloodward.command.Session.open(.Some("/config"), mut physical)?
         assert s.run("output headless-1 transform 180") == r#"[{"success":true}]"#
         let o = std.json.Value.parse(query(s, GET_OUTPUTS, "") ?? "[]")?.at(0)?
@@ -760,15 +692,34 @@ test "ipc output live connector rules supersede only the fields they set" {
     } }
 }
 
-test "ipc tree keeps empty tiling representation on a floating-only workspace" {
+test "ipc outputs name their typed settings as Sway does" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
+        let physical: Vec<bloodward.wayland.output.Output> = [.{ number: 1, name: "HEADLESS-1", description: "", width: 1280, height: 720, refresh_mhz: 0, scale: 1 }]
+        let s = bloodward.command.Session.open(.None, mut physical)?
+        for (line, want) in [
+            ("scale 1", ["nearest", "normal", "unknown", "0", "false"]), ("scale 1.5", ["linear", "normal", "unknown", "0", "false"])
+            ("scale_filter nearest transform flipped-270 subpixel none max_render_time 9 allow_tearing yes", ["nearest", "flipped-270", "none", "9", "true"])
+            ("transform 0 subpixel vrgb max_render_time off allow_tearing no scale_filter smart", ["linear", "normal", "vrgb", "0", "false"])
+        ] {
+            assert !s.run("output HEADLESS-1 $line").contains("false")
+            let o = std.json.Value.parse(query(s, GET_OUTPUTS, "") ?? "[]")?.at(0)?
+            assert ["scale_filter", "transform", "subpixel_hinting"].map({ key => (try o.get(key)).ok().and_then({ move v => v.as_str() }) ?? "" }) == want[0..3]
+            assert o.get("max_render_time")?.as_i64() == .Some(std.num.parse_i64(want[3])?) && o.get("allow_tearing")?.as_bool() == .Some(want[4] == "true")
+        }
+    }
+}
+
+test "ipc tree has no representation of a workspace before something tiled was there" {
     let s = bloodward.command.Session { tree: bloodward.tree.Tree.new(), config_path: "", config_text: "" }
     let o = s.tree.add_output("HEADLESS-1", .{ width: 1280, height: 720 }, true)?
     let ws = s.tree.create_workspace(o, "1")?
     let k = s.tree.create_view(1, "Window", "app")?
     s.tree.add_floating(ws, k)?
-    let root = std.json.Value.parse(query(s, GET_TREE, "") ?? "{}")?
-    let workspace = root.get("nodes")?.at(1)?.get("nodes")?.at(0)?
-    assert workspace.get("representation")?.as_str() == .Some("H[]")
+    for want in [Option<str>.None, .Some("H[app]"), .Some("H[]")] {
+        if want == .Some("H[app]") { let _ = s.tree.add_tiling(ws, k, 0)? } else if want == .Some("H[]") { s.tree.add_floating(ws, k)? }
+        let root = std.json.Value.parse(query(s, GET_TREE, "") ?? "{}")?
+        assert root.get("nodes")?.at(1)?.get("nodes")?.at(0)?.get("representation")?.as_str() == want
+    }
 }
 
 test "ipc tree reports zero window y for a hidden normal-border scratchpad view" {
@@ -785,6 +736,20 @@ test "ipc tree reports zero window y for a hidden normal-border scratchpad view"
     let root = std.json.Value.parse(query(s, GET_TREE, "") ?? "{}")?
     let view = root.get("nodes")?.at(0)?.get("nodes")?.at(0)?.get("floating_nodes")?.at(0)?
     assert view.get("window_rect")?.get("y")?.as_i64() == .Some(0)
+}
+
+test "ipc tree reports what commands allow a view to do" {
+    let s = bloodward.command.Session { tree: bloodward.tree.Tree.new(), config_path: "", config_text: "" }
+    let ws = s.tree.create_workspace(s.tree.add_output("HEADLESS-1", .{ width: 1280, height: 720 }, true)?, "1")?
+    let k = s.tree.create_view(1, "Window", "app")?
+    let _ = s.tree.add_tiling(ws, k, 0)?
+    s.tree.set_focus(mut s.arranger, s.tree.default_seat, .Container(k))?
+    for (idle, user, on) in [(bloodward.tree.IdleInhibit.None, "none", false), (.Open, "open", true), (.Focus, "focus", true), (.Visible, "visible", true), (.Fullscreen, "fullscreen", false)] {
+        s.tree.containers_map.update(k) { mut c => c.options = .{ idle, tearing: .Allow, max_render_time: 7 } }?
+        let view = std.json.Value.parse(query(s, GET_TREE, "") ?? "{}")?.get("nodes")?.at(1)?.get("nodes")?.at(0)?.get("nodes")?.at(0)?
+        assert view.get("idle_inhibitors")?.get("user")?.as_str() == .Some(user.clone()) && view.get("inhibit_idle")?.as_bool() == .Some(on)
+        assert view.get("allow_tearing")?.as_bool() == .Some(true) && view.get("max_render_time")?.as_i64() == .Some(7)
+    }
 }
 
 test "ipc tree reports natural geometry and null app id" {

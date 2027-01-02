@@ -110,7 +110,7 @@ priv fn SessionConfig.bind(mut c: SessionConfig, mode: str, name: str, args: [st
     if remove {
         let .Some(i) = old else {
             return failed(match kind {
-                .Keysym(_) | .Keycode(_) => "Could not find binding `${args[at]}` for the given flags",
+                .Keysym(_) | .Keycode(_) => "Could not find binding `${cook(args[at])}` for the given flags",
                 .Switch(_) => "Could not find switch binding `${args[at]}`",
                 .Gesture(_) => "Could not find gesture binding `${args[at]}`",
             })

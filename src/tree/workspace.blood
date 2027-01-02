@@ -349,7 +349,9 @@ pub fn Tree.add_tiling(mut t: Tree, k: std.SlotMap.Key<Workspace>, con: std.Slot
 pub fn Tree.set_urgent(mut t: Tree, k: std.SlotMap.Key<Container>, on: bool) {
     let .Some(c) = t.containers_map.get_view(k) else { return }
     if c.view_id is .None || c.urgent == on || (on && t.seat_focus(t.default_seat) == .Some(.Container(k))) { return }
-    edit(mut t, k) { mut c => c.urgent = on; c.urgent_timer = false }
+    t.urgent_count = t.urgent_count + 1
+    let order = t.urgent_count
+    let _ = try_upd<Container>(mut t.containers_map, k) { mut c => c.urgent = on; c.urgent_order = order; c.urgent_timer = false }
     t.note_change(move .WindowUrgent(k))
     if ws_of(t, k) is .Some(ws) { t.detect_urgent(ws) }
 }

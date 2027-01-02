@@ -14,6 +14,8 @@ pub struct Args {
     @cli.Command(short: "v") pub version: bool
     /// Print the IPC socket path from SWAYSOCK, then quit.
     pub get_socketpath: bool
+    /// Lay out 1,000 windows without a display, check the tree, then quit.
+    pub self_test_layout_1000: bool
 }
 
 pub struct Session {
@@ -26,7 +28,6 @@ pub struct Session {
     pub mode: str = "default"
     physical_outputs: Vec<bloodward.wayland.output.Output> = []
     applied_rules: Map<u64, Vec<u64>> = Map.new<u64, Vec<u64>>()
-    pub view_options: Map<std.SlotMap.Key<bloodward.tree.Container>, ViewOptions> = Map.new<std.SlotMap.Key<bloodward.tree.Container>, ViewOptions>()
     /// Windows that `kill` has to ask to close.
     closing: Vec<u64> = []
     urgencies: Vec<Urgency> = []
@@ -53,7 +54,10 @@ pub struct Session {
 pub fn Session.open(config: Option<str>, mut outputs: Vec<bloodward.wayland.output.Output>) -> Session needs { bloodward.wayland.xkb.Xkb, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, bloodward.tree.TreeError } {
     let settings = if config is .Some(path) { SessionConfig.load(path)? } else { SessionConfig {} }
     let s = Session { tree: bloodward.tree.Tree.new(), config_path: config.clone() ?? "", config_text: std.mem.take(mut settings.raw), settings, physical_outputs: outputs.clone() }
-    for o in outputs { let _ = s.tree.add_output(o.name, .{}, false)? }
+    for o in outputs {
+        let k = s.tree.add_output(o.name, .{}, false)?
+        let _ = (try s.tree.outputs_map.update(k) { mut out => out.identifier = o.identifier.clone() }).ok()
+    }
     let _ = layout_outputs(s.settings, mut outputs) // clients see the configured modes too
     s.sync_modes()
     s.sync_config_seats()
@@ -67,7 +71,7 @@ pub fn Session.open(config: Option<str>, mut outputs: Vec<bloodward.wayland.outp
 /// Gives the tree what its commands need to know from the config. Call after that changes.
 pub fn Session.apply_policy(mut s: Session) {
     let c = s.settings
-    let (min, max) = (size_option(c, "floating_minimum_size", (75, 50)), size_option(c, "floating_maximum_size", (0, 0)))
+    let (min, max) = (c.options.floating_minimum, c.options.floating_maximum)
     let rules: Vec<bloodward.tree.WorkspaceRule> = []
     for w in c.workspaces {
         rules.push(.{ name: w.name.clone(), outputs: w.outputs.clone(), inner: set_gap(w.inner), top: set_gap(w.outer.top), right: set_gap(w.outer.right), bottom: set_gap(w.outer.bottom), left: set_gap(w.outer.left) })
@@ -75,19 +79,14 @@ pub fn Session.apply_policy(mut s: Session) {
     let bound: Vec<bloodward.tree.WorkspaceRef> = []
     for m in c.modes { if m.name == s.mode { for b in m.parsed { if bound_workspace(b, c.symbols) is .Some(w) { bound.push(w) } } } }
     s.tree.policy = .{
-        focus_wrapping: match option_value(c.options, "focus_wrapping", "yes") { "no" => .No, "force" => .Force, "workspace" => .Workspace, _ => .Yes }
-        auto_back_and_forth: option_value(c.options, "workspace_auto_back_and_forth", "no") == "yes"
+        focus_wrapping: c.options.focus_wrapping
+        auto_back_and_forth: c.options.auto_back_and_forth
         default_layout: c.layout, default_orientation: c.orientation, gaps_inner: c.gaps_inner, gaps_outer: c.gaps_outer, workspaces: rules, bound
-        floating_min_width: min.0, floating_min_height: min.1, floating_max_width: if max.0 == -1 { FAR } else { max.0 }, floating_max_height: if max.1 == -1 { FAR } else { max.1 }
-        urgent_timeout: leading_i32(option_value(c.options, "force_display_urgency_hint", "500")).0, pango_markup: c.pango_markup
+        floating_min_width: min.width, floating_min_height: min.height, floating_max_width: if max.width == -1 { FAR } else { max.width }, floating_max_height: if max.height == -1 { FAR } else { max.height }
+        dialogs_over_fullscreen: c.options.popup_during_fullscreen == .Smart, urgent_timeout: c.options.urgent_timeout, pango_markup: c.pango_markup
     }
 }
 priv fn set_gap(n: i32) -> Option<i32> { if n == GAP_UNSET { .None } else { .Some(n) } }
-/// Settings keep a size as `W x H`.
-priv fn size_option(c: SessionConfig, name: str, fallback: (i32, i32)) -> (i32, i32) {
-    let words = option_value(c.options, name, "").split(" ")
-    if words.len() == 3 { (leading_i32(words[0]).0, leading_i32(words[2]).0) } else { fallback }
-}
 /// The workspace that a key binding switches to, for naming the first one on an output.
 /// ref: sway/tree/workspace.c:workspace_name_from_binding
 priv fn bound_workspace(b: Binding, symbols: [(str, str)]) -> Option<bloodward.tree.WorkspaceRef> {
@@ -130,18 +129,30 @@ pub fn Session.sync(mut s: Session, mut shell: bloodward.protocols.xdg_shell.Sta
     for u in std.mem.take(mut shell.updates) {
         let pid = if u.change is .Map { client, .. } { bloodward.wayland.pid_of(client, u.view) } else { 0 }
         let size = natural_size(shell, u.view)
+        if u.change is .Resized { width, height } { if s.client_resized(u.view, width, height, mut b, now) { bloodward.protocols.xdg_shell.keep_size(mut shell, u.view, (width, height)) } }
         try { s.follow(u, pid, size, mut b, now)? } catch { e => std.sys.Stdio.eprintln("bloodward: cannot update a window: $e") }
     }
     for view in std.mem.take(mut s.closing) { for x in shell.surfaces { if x.raw == view && x.role != 0 { bloodward.wl.XdgToplevel { raw: x.role }.send_close() } } }
     s.settle(now)
     b.commit_dirty(mut s.tree, now, true)
 }
-/// The size that a client gave its window, or 0 by 0 if it never named one. Sway then takes the size
-/// of the buffer, which the shell does not know yet.
 /// ref: sway/desktop/xdg_shell.c:handle_map
 priv fn natural_size(shell: bloodward.protocols.xdg_shell.State, view: u64) -> (i32, i32) {
-    for x in shell.surfaces { if x.raw == view && x.geometry is .Some(g) { return (g.w, g.h) } }
+    for x in shell.surfaces { if x.raw == view { return x.drawn } }
     (0, 0)
+}
+/// A floating window takes the size that its client draws. The client needs no configure for that, so
+/// whatever changed before goes out first. Answers whether the window had a size on screen to change.
+/// ref: sway/desktop/xdg_shell.c:handle_commit, sway/tree/view.c:view_update_size
+fn Session.client_resized(mut s: Session, view: u64, width: i32, height: i32, mut b: bloodward.tree.Barrier, now: u64) -> bool {
+    let .Some(k) = s.views.lookup(view) else { return false }
+    if !floats(s.tree, k) { return false }
+    b.commit_dirty(mut s.tree, now, true)
+    s.tree.floating_client_size(s.arranger, k, width, height)
+    b.commit_dirty(mut s.tree, now, false)
+    // A configure that is still to go out takes the size along.
+    for c in mut b.configures { if c.container == k { c.content.width = width.to_f64(); c.content.height = height.to_f64() } }
+    s.tree.containers_map.get_view(k) is .Some(c) && c.current.geom.width != 0.0
 }
 
 /// When to call `sync` next even if nothing happens, on the clock that its `now` comes from.
@@ -176,10 +187,11 @@ priv fn Session.take_changes(mut s: Session, now: u64) {
 }
 
 fn Session.follow(mut s: Session, u: bloodward.protocols.xdg_shell.Update, pid: i32, size: (i32, i32), mut b: bloodward.tree.Barrier, now: u64) needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } fails { bloodward.tree.TreeError } {
-    if u.change is .Map { title, app_id, fullscreen, output, .. } { s.map(u.view, pid, size, title, app_id, fullscreen, output)?; return }
+    if u.change is .Map { title, app_id, kind, fullscreen, output, .. } { s.map(u.view, pid, size, title, app_id, fullscreen, output, kind)?; return }
     let .Some(k) = s.views.lookup(u.view) else { return }
     match u.change {
         .Unmap => { let _ = s.views.remove(u.view); s.unmap(k)? },
+        .Parent(parent) => s.set_parent(k, parent),
         .Title(text) => {
             let .Some(c) = s.tree.containers_map.get_view(k) else { return }
             if c.title == text { return }
@@ -194,11 +206,11 @@ fn Session.follow(mut s: Session, u: bloodward.protocols.xdg_shell.Update, pid: 
         // ref: sway/desktop/xdg_shell.c:handle_request_fullscreen
         .Fullscreen { on: false, .. } => s.tree.fullscreen_disable(mut s.arranger, .Container(k))?,
         .Fullscreen { on: true, output } => {
-            let root = if s.shown_on(output) is .Some(ws) { s.move_to(k, ws)? } else { k }
+            let root = if s.shown_on(output) is .Some(ws) && !s.is_on(k, ws) && !s.tree.container_is_scratchpad_hidden(k) { s.move_to(k, ws)? } else { k }
             s.tree.fullscreen_enable(mut s.arranger, .Container(root), false)?
         },
         .Commit(serial) => { let _ = b.committed(mut s.tree, k, serial, now) },
-        .Map { .. } => (),
+        .Map { .. } | .Resized { .. } => (),
     }
 }
 
@@ -207,12 +219,13 @@ priv fn Session.shown_on(s: Session, output: Option<str>) -> Option<std.SlotMap.
     if output is .Some(name) && s.tree.output_find_by_name(name) is .Some(k) && s.tree.outputs_map.get_view(k) is .Some(o) { o.active_workspace } else { .None }
 }
 
-/// Moves a window to the end of another workspace, and returns it or the group that it got there.
+priv fn Session.is_on(s: Session, k: std.SlotMap.Key<bloodward.tree.Container>, ws: std.SlotMap.Key<bloodward.tree.Workspace>) -> bool { s.tree.containers_map.get_view(k) is .Some(c) && c.pending.workspace == .Some(ws) }
+
+/// Moves a window to the end of a workspace, and returns it or the group that it got there.
 /// The focus stays on the node that has it, and Sway keeps the old workspace even if this empties it.
 /// ref: sway/tree/workspace.c:workspace_add_tiling, workspace_add_floating
 priv fn Session.move_to(mut s: Session, k: std.SlotMap.Key<bloodward.tree.Container>, ws: std.SlotMap.Key<bloodward.tree.Workspace>) -> std.SlotMap.Key<bloodward.tree.Container> fails { bloodward.tree.TreeError } {
     let .Some(c) = s.tree.containers_map.get_view(k) else { return k }
-    if c.pending.workspace == .Some(ws) || s.tree.container_is_scratchpad_hidden(k) { return k }
     if s.tree.container_is_floating(k) { s.tree.add_floating(ws, k)?; return k }
     let parent = c.pending.parent
     let root = s.tree.add_tiling(ws, k, std.u64.MAX)?
@@ -223,10 +236,10 @@ priv fn Session.move_to(mut s: Session, k: std.SlotMap.Key<bloodward.tree.Contai
 /// Puts a new window after the focused one and focuses it, unless a fullscreen window is in the
 /// way. One that asks to be fullscreen on `output` goes there instead.
 /// ref: sway/tree/view.c:view_map
-fn Session.map(mut s: Session, view: u64, pid: i32, size: (i32, i32), title: str, app_id: str, fullscreen: bool, output: Option<str>) needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } fails { bloodward.tree.TreeError } {
+fn Session.map(mut s: Session, view: u64, pid: i32, size: (i32, i32), title: str, app_id: str, fullscreen: bool, output: Option<str>, kind: bloodward.protocols.xdg_shell.Kind = .Normal) needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } fails { bloodward.tree.TreeError } {
     let k = s.tree.create_view(view, title, app_id)?
     s.views.insert(view, k)
-    let (border, width) = s.settings.border
+    let (border, width) = if kind == .Normal { s.settings.border } else { s.settings.floating_border }
     s.tree.containers_map.update(k) { mut c =>
         c.pid = pid
         c.natural_width = size.0; c.natural_height = size.1
@@ -235,12 +248,17 @@ fn Session.map(mut s: Session, view: u64, pid: i32, size: (i32, i32), title: str
     } catch { std.NotFound {} => fail bloodward.tree.TreeError.NotFound {} }
     let .Some(here) = s.tree.focused_workspace() else { return } // no output is connected
     let ws = s.shown_on(output) ?? s.assigned_workspace(k, here)?
-    let root = if s.neighbour(ws) is .Some(near) && s.tree.containers_map.get_view(near) is .Some(n) {
-        let at = (s.tree.sibling_index(near) ?? 0) + 1
-        if n.pending.parent is .Some(p) { s.tree.insert_child(p, k, at)? } else { s.tree.insert_tiling(ws, k, at)? }
+    let root = if s.neighbour(ws) is .Some(near) {
+        s.tree.add_sibling(near, k)?
         k
     } else { s.tree.add_tiling(ws, k, std.u64.MAX)? }
     bloodward.ipc.capture_event(mut s.tree, .Window { change: .New, container: k })
+    if kind != .Normal { s.tree.float_window(mut s.arranger, k)? }
+    if kind is .Dialog { parent } {
+        s.set_parent(k, .Some(parent))
+        if s.settings.options.popup_during_fullscreen == .Leave && s.tree.workspaces_map.get_view(ws) is .Some(w) && w.fullscreen is .Some(fs) && s.tree.is_dialog_of(k, fs) { s.tree.fullscreen_disable(mut s.arranger, .Container(fs))? }
+    }
+    s.tree.describe(.Container(k))
     if !title.is_empty() { s.tree.note_change(move .WindowTitle(k)) }
     if fullscreen { s.tree.fullscreen_enable(mut s.arranger, .Container(k), false)? }
     // The group that it joined gets its boxes even behind a fullscreen window, as in Sway.
@@ -249,8 +267,12 @@ fn Session.map(mut s: Session, view: u64, pid: i32, size: (i32, i32), title: str
     s.apply_view_rules(k)
     if s.should_focus(k) { s.tree.set_focus(mut s.arranger, s.tree.default_seat, .Container(k))?; s.warp_pointer(false) }
 }
-/// The container that a new window goes after: the one that `ws` focused last, or the last tiled
-/// window if that one floats. A window inside a floating group brings new ones into the group.
+priv fn Session.set_parent(mut s: Session, k: std.SlotMap.Key<bloodward.tree.Container>, parent: Option<u64>) {
+    let of = parent.and_then { move view => s.views.lookup(view) }
+    let _ = (try s.tree.containers_map.update(k) { mut c => c.dialog_of = of }).ok()
+}
+/// The container that a new window goes after: the one that `ws` focused last. If that one floats, it
+/// is the last tiled one, or the last window inside that. A window inside a floating group brings new ones into the group.
 /// ref: sway/tree/view.c:view_map (target_sibling)
 priv fn Session.neighbour(s: Session, ws: std.SlotMap.Key<bloodward.tree.Workspace>) -> Option<std.SlotMap.Key<bloodward.tree.Container>> {
     let .Container(last) = s.tree.focus_inactive(ws) else { return .None }
@@ -258,8 +280,13 @@ priv fn Session.neighbour(s: Session, ws: std.SlotMap.Key<bloodward.tree.Workspa
     let (.Some(seat), .Some(w)) = (s.tree.seats_map.get_view(s.tree.default_seat), s.tree.workspaces_map.get_view(ws)) else { return .None }
     let tiled: Vec<std.SlotMap.Key<bloodward.tree.Container>> = []
     for root in w.tiling { for k in contents(s.tree, .Container(root)) { tiled.push(k) } }
-    for n in seat.focus_stack { if n is .Container(k) && tiled.contains(k) && s.tree.container_is_view(k) { return .Some(k) } }
-    .None
+    let group: Option<std.SlotMap.Key<bloodward.tree.Container>> = .None
+    for n in seat.focus_stack {
+        let .Container(k) = n else { continue }
+        if group is .Some(g) { if s.tree.container_is_view(k) && s.tree.has_ancestor(k, g) { return .Some(k) } }
+        else if tiled.contains(k) { if s.tree.container_is_view(k) { return .Some(k) }; group = .Some(k) }
+    }
+    group
 }
 /// ref: sway/tree/view.c:should_focus
 priv fn Session.should_focus(s: Session, k: std.SlotMap.Key<bloodward.tree.Container>) -> bool {
@@ -376,8 +403,8 @@ priv fn Session.unmap(mut s: Session, k: std.SlotMap.Key<bloodward.tree.Containe
     let .Some(c) = s.tree.containers_map.get_view(k) else { return }
     let (id, parent, ws) = (c.id, c.pending.parent, c.pending.workspace)
     let _ = s.applied_rules.remove(id)
-    let _ = s.view_options.remove(k)
     s.urgencies.retain { u => u.window != k }
+    let _ = (try s.tree.containers_map.update(k) { mut c => c.options.idle = .None }).ok() // the close event no longer names it
     s.tree.destroy_container(mut s.arranger, k)?
     if parent is .Some(p) { s.tree.reap(mut s.arranger, p)? } else if ws is .Some(w) { s.tree.consider_destroy(mut s.arranger, w)? }
     if s.tree.fullscreen_global is .Some(_) { s.tree.arrange_root(mut s.arranger) } else if ws is .Some(w) { s.tree.arrange_workspace(mut s.arranger, w) }
@@ -395,6 +422,63 @@ pub fn Session.view_state(s: Session, view: u64) -> (bool, bool) {
         _ => false,
     }
     (active, s.tree.containers_map.get_view(k) is .Some(c) && c.pending.fullscreen_mode != .None)
+}
+
+/// Windows in a floating group are tiled too.
+/// ref: sway/tree/view.c:view_set_tiled
+pub fn Session.is_tiled(s: Session, view: u64) -> bool { s.views.lookup(view) is .Some(k) && !floats(s.tree, k) }
+
+/// The outputs that show some of a window, by number. This is about what is on screen, not what the
+/// transaction that is under way will put there.
+/// ref: sway/tree/view.c:handle_outputs_update
+pub fn Session.view_outputs(s: Session, b: bloodward.tree.Barrier, view: u64) -> Vec<u64> {
+    let shown: Vec<u64> = []
+    let .Some(k) = s.views.lookup(view) else { return shown }
+    let .Some(c) = s.tree.containers_map.get_view(k) else { return shown }
+    if !b.shows(s.tree, k) { return shown }
+    for p in s.physical_outputs {
+        let on = false
+        b.outputs.for_each { ok, o =>
+            if s.tree.outputs_map.get_view(ok) is .Some(out) && out.name == p.name && overlaps(c.current.geom, float_box(o.rect)) { on = true }
+        }
+        if on { shown.push(p.number) }
+    }
+    shown
+}
+
+/// Does what a taskbar asks of a window. Sway has no answer to the other requests.
+/// ref: sway/tree/view.c:handle_foreign_activate_request, handle_foreign_close_request
+pub fn Session.taskbar(mut s: Session, move r: bloodward.protocols.foreign_toplevel.Request) needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
+    let .Some(k) = s.views.lookup(r.view) else { return }
+    match r.action {
+        .Activate => { let _ = s.tree_command(.Focus, [], .{ node: .Container(k), origin: .Chosen }) },
+        .Close => s.closing.push(r.view),
+        .SetFullscreen { output } => s.taskbar_fullscreen(k, output) catch { e => std.sys.Stdio.eprintln("bloodward: cannot make a window fullscreen: $e") },
+        .UnsetFullscreen => {
+            let target = k
+            let cur = Option.Some(k)
+            while cur is .Some(x) {
+                let .Some(c) = s.tree.containers_map.get_view(x) else { break }
+                if c.pending.fullscreen_mode != .None { target = x; break }
+                cur = c.pending.parent
+            }
+            s.tree.fullscreen_disable(mut s.arranger, .Container(target)) catch { e => std.sys.Stdio.eprintln("bloodward: cannot end fullscreen: $e") }
+        },
+        .SetMaximized | .UnsetMaximized | .SetMinimized | .UnsetMinimized | .SetRectangle { .. } => (),
+    }
+}
+/// What goes fullscreen is settled before the move: the window itself, even if the move wraps it in a
+/// group, or all of the hidden scratchpad group around it. Sway puts only the window on the output
+/// then, in two places of the tree at once. Here its group comes along. As in Sway, a window that is
+/// hidden by itself stays hidden.
+/// ref: sway/tree/view.c:handle_foreign_fullscreen_request
+priv fn Session.taskbar_fullscreen(mut s: Session, k: std.SlotMap.Key<bloodward.tree.Container>, output: Option<str>) fails { bloodward.tree.TreeError } {
+    let hidden = s.tree.containers_map.get_view(k) is .Some(c) && c.pending.workspace is .None
+    let target = if hidden { s.tree.toplevel_of(k) } else { k }
+    if s.shown_on(output) is .Some(ws) && !s.tree.container_is_scratchpad_hidden(k) {
+        if target == k { let _ = s.move_to(k, ws)? } else { s.tree.add_floating(ws, target)? }
+    }
+    s.tree.fullscreen_enable(mut s.arranger, .Container(target), false)?
 }
 
 /// Lets go of a child. It outlives us, as under Sway, and the kernel reaps it (`auto_reap` in main).
@@ -641,7 +725,7 @@ priv fn two_outputs() -> Vec<bloodward.wayland.output.Output> {
 test "command output rules prefer identifiers and place automatic outputs last" {
     provide { bloodward.wayland.xkb.Xkb, std.sys.Host } { provide { std.sys.MemFs() } {
         let outputs = two_outputs()
-        outputs[1].description = "Make Model Serial"
+        outputs[1].identifier = "Make Model Serial"
         std.sys.Fs.write("/config", std.bytes.of_str("output 'Make Model Serial' pos 1600,40\noutput HEADLESS-1 pos 1000 0\n"))?
         let s = Session.open(.Some("/config"), mut outputs)?
         let .Some(auto) = s.tree.outputs_map.get_view(s.tree.outputs[0]) else { assert false; return }
@@ -655,7 +739,12 @@ test "command list applies runtime gaps and live output geometry" {
     provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
         let outputs = two_outputs()
         let s = Session.open(.None, mut outputs)?
-        for args in ["800,-20", "'800,-20'"] { assert s.run("output HEADLESS-1 pos $args").contains(r#""parse_error":true"#) }
+        for (args, why) in [
+            ("* scale 1 x", "Invalid output subcommand: x."), ("* scale", "Missing scale argument."), ("* transform x", "Invalid output transform."), ("* toggle", "Cannot apply toggle to all outputs.")
+            ("* mode 12", "Missing mode argument (height)."), ("* mode 1x2@3", "Invalid mode refresh rate."), ("HEADLESS-1 pos 1", "Missing position argument (y)."), ("X transform 90 clockwise", "Cannot apply relative transform to unknown output X")
+        ] { assert s.run("output $args") == "[{\"success\":false,\"parse_error\":true,\"error\":\"$why\"}]" }
+        // A comma ends the command unless it is quoted. What is not above 0 leaves the choice to the output.
+        assert s.run("output HEADLESS-1 pos 800,-20").contains("Missing position argument (y).") && !s.run("output HEADLESS-1 pos '5,-6' scale -1 mode -1x0").contains("false")
         assert s.run("output HEADLESS-1 pos 800 -20 scale 2, nop") == r#"[{"success":true},{"success":true}]"#
         let .Some(o) = s.tree.outputs_map.get_view(s.tree.outputs[1]) else { assert false; return }
         assert o.rect.x == 800 && o.rect.y == -20 && o.scale == 2.0
@@ -800,7 +889,7 @@ test "command output power preserves outputs and layout switching accepts wildca
         let outputs = two_outputs()
         let s = Session.open(.None, mut outputs)?
         assert s.run("output * power off") == r#"[{"success":true}]"# && s.tree.outputs.len() == 2
-        for out in outputs { assert output_rule(s.settings, out).power == .Some(false) }
+        for out in outputs { assert output_rule(s.settings, out.name, out.identifier).power == .Some(false) }
         assert s.run("input * xkb_switch_layout next; input * XKB_SWITCH_LAYOUT next") == r#"[{"success":true},{"success":true}]"#
     }
 }
@@ -916,6 +1005,194 @@ test "a fullscreen request takes the focus and honours its output" {
     }
 }
 
+/// Publishes all that is pending, as if every client took too long.
+priv fn publish_all(mut s: Session, mut b: bloodward.tree.Barrier) {
+    b.commit_dirty(mut s.tree, 0, true)
+    while b.deadline() is .Some(due) { b.expire(mut s.tree, due) }
+}
+
+test "a taskbar drives windows and hears which outputs show them" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
+        let outputs = two_outputs()
+        let (s, b) = (Session.open(.None, mut outputs)?, bloodward.tree.Barrier.new())
+        defer bloodward.tree.Barrier.close(move b, mut s.tree)
+        for v in [1u64, 2] { s.map(v, 1, (0, 0), "t$v", "app", false, .None)? }
+        assert s.view_outputs(b, 1).is_empty() // not on screen yet
+        publish_all(mut s, mut b)
+        assert s.view_outputs(b, 1) == [2u64] && s.view_outputs(b, 9).is_empty()
+        // Each step, and then the outputs that show either window.
+        let steps: Vec<(str, Vec<u64>, Vec<u64>)> = [
+            ("layout tabbed", [], [2]), ("[title=t1] focus", [2], [])
+            ("[title=t2] fullscreen enable", [], [2]), ("fullscreen enable global", [], [2, 1]), ("fullscreen disable", [], [2])
+            // One that floats over the edge is on both outputs. One in the scratchpad is on none.
+            ("[title=t1] focus; floating enable, border none, resize set 400 300, move absolute position 1100 50", [2, 1], [2]), ("move scratchpad", [], [2])
+        ]
+        for (line, one, two) in steps {
+            assert !s.run(line).contains("false")
+            publish_all(mut s, mut b)
+            assert s.view_outputs(b, 1) == one && s.view_outputs(b, 2) == two
+        }
+        s.taskbar(.{ view: 1, action: .Activate })
+        publish_all(mut s, mut b)
+        assert s.view_state(1).0 && !s.view_outputs(b, 1).is_empty() && s.tree.check_invariants() is .None
+        for action in [bloodward.protocols.foreign_toplevel.Action.SetMinimized, .SetMaximized, .Close, .SetFullscreen { output: .Some("HEADLESS-1") }] { s.taskbar(.{ view: 2, action: action.clone() }) }
+        publish_all(mut s, mut b)
+        assert s.closing == [2u64] && s.view_state(2).1 && s.view_outputs(b, 2) == [1u64]
+        s.taskbar(.{ view: 2, action: .UnsetFullscreen })
+        assert !s.view_state(2).1 && s.tree.check_invariants() is .None
+    }
+}
+
+test "a taskbar hears of another output only once the window is on screen there" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
+        let outputs = two_outputs()
+        let (s, b) = (Session.open(.None, mut outputs)?, bloodward.tree.Barrier.new())
+        defer bloodward.tree.Barrier.close(move b, mut s.tree)
+        for v in [1u64, 2] { s.map(v, 1, (0, 0), "t$v", "app", false, .None)? }
+        publish_all(mut s, mut b)
+        b.configures.clear()
+        // Alone on the other output it is twice as wide, so the transaction waits for its client.
+        assert !s.run("[title=t1] move container to output HEADLESS-1").contains("false")
+        b.commit_dirty(mut s.tree, 1, true)
+        assert b.deadline() is .Some(_) && s.tree.output_find_by_name("HEADLESS-1") is .Some(o) && s.workspace_at(.Container(s.views.lookup(1) ?? s.tree.containers_map.keys_view()[0])) is .Some(w) && s.tree.workspaces_map.get_view(w) is .Some(x) && x.output == .Some(o)
+        assert s.view_outputs(b, 1) == [2u64] && s.view_outputs(b, 2) == [2u64]
+        // Nor do a tab, a fullscreen window or an output that moves count before they are on screen.
+        assert !s.run("[title=t2] focus; layout tabbed; fullscreen enable global; output HEADLESS-2 pos 9000 0").contains("false")
+        b.commit_dirty(mut s.tree, 2, true)
+        assert s.view_outputs(b, 1) == [2u64] && s.view_outputs(b, 2) == [2u64]
+        assert !s.run("fullscreen disable; output HEADLESS-2 pos 0 0").contains("false")
+        b.commit_dirty(mut s.tree, 3, true)
+        for c in std.mem.take(mut b.configures) { b.configured(c, c.view_id.to_u32() + 10) }
+        for v in [1u64, 2] { s.follow(.{ view: v, change: .Commit(v.to_u32() + 10) }, 0, (0, 0), mut b, 4)? }
+        assert s.view_outputs(b, 1) == [1u64] && s.view_outputs(b, 2) == [2u64]
+        // Disabling the old output while a move is still in flight does not drop its committed membership.
+        assert !s.run("[title=t2] move container to output HEADLESS-1; output HEADLESS-2 disable").contains("false")
+        b.commit_dirty(mut s.tree, 5, true)
+        assert b.deadline() is .Some(_) && s.view_outputs(b, 2) == [2u64]
+    }
+}
+
+// ref: sway/tree/view.c:handle_foreign_fullscreen_request
+test "a taskbar makes the whole hidden group fullscreen on the output it names" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
+        for (line, count) in [("nop", 1u64), ("split v", 2)] {
+            let outputs = two_outputs()
+            let (s, b) = (Session.open(.None, mut outputs)?, bloodward.tree.Barrier.new())
+            defer bloodward.tree.Barrier.close(move b, mut s.tree)
+            s.map(1, 1, (0, 0), "a", "a", false, .None)?
+            s.map(2, 1, (0, 0), "b", "b", false, .None)?
+            assert !s.run("split v; $line").contains("false")
+            if count == 2 { s.map(3, 1, (0, 0), "c", "c", false, .None)? }
+            assert !s.run("focus parent; move scratchpad").contains("false")
+            let (.Some(k), .Some(ws)) = (s.views.lookup(2), s.shown_on(.Some("HEADLESS-1"))) else { assert false; return }
+            let group = s.tree.toplevel_of(k)
+            assert group != k && s.tree.container_is_scratchpad_hidden(group)
+            s.taskbar(.{ view: 2, action: .SetFullscreen { output: .Some("HEADLESS-1") } })
+            publish_all(mut s, mut b)
+            assert s.tree.containers_map.get_view(group) is .Some(g) && g.pending.fullscreen_mode == .Workspace && g.pending.children.len() == count && g.scratchpad
+            assert s.tree.containers_map.get_view(k) is .Some(c) && c.pending.fullscreen_mode == .None && c.pending.parent == .Some(group) && c.pending.workspace == .Some(ws)
+            assert s.tree.workspaces_map.get_view(ws) is .Some(w) && w.fullscreen == .Some(group) && w.tiling.is_empty()
+            assert s.view_outputs(b, 2) == [1u64] && s.tree.check_invariants() is .None
+            // Without an output, a hidden group only takes the mode. So does a window that is hidden by itself, in any case.
+            s.taskbar(.{ view: 2, action: .UnsetFullscreen })
+            assert s.tree.containers_map.get_view(group) is .Some(g) && g.pending.fullscreen_mode == .None && s.tree.check_invariants() is .None
+            assert !s.run("[app_id=b] scratchpad show; [app_id=b] scratchpad show; [app_id=a] move scratchpad").contains("false")
+            s.taskbar(.{ view: 2, action: .SetFullscreen { output: .None } })
+            s.taskbar(.{ view: 1, action: .SetFullscreen { output: .Some("HEADLESS-1") } })
+            for x in [group, s.views.lookup(1) ?? k] { assert s.tree.container_is_scratchpad_hidden(x) && s.tree.containers_map.get_view(x) is .Some(c) && c.pending.fullscreen_mode == .Workspace }
+            s.taskbar(.{ view: 2, action: .UnsetFullscreen })
+            assert s.tree.containers_map.get_view(group) is .Some(g) && g.pending.fullscreen_mode == .None && s.tree.check_invariants() is .None
+        }
+    }
+}
+
+test "a taskbar makes the window itself fullscreen where the move wraps it in a group" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
+        let outputs = two_outputs()
+        let s = Session.open(.None, mut outputs)?
+        s.map(1, 1, (0, 0), "a", "a", false, .None)?
+        s.settings.layout = .Tabbed
+        s.apply_policy()
+        s.taskbar(.{ view: 1, action: .SetFullscreen { output: .Some("HEADLESS-1") } })
+        assert sketch(s) == "1[] 2[T[a]]" && s.view_state(1).1 && s.tree.check_invariants() is .None
+    }
+}
+
+/// The published links of a window, and that nothing published names one that is elsewhere.
+priv fn placed(s: Session, view: u64, ws: std.SlotMap.Key<bloodward.tree.Workspace>) -> bool {
+    let (.Some(k), .Some(w)) = (s.views.lookup(view), s.tree.workspaces_map.get_view(ws)) else { return false }
+    for root in w.current.tiling { if !(s.tree.containers_map.get_view(root) is .Some(c) && c.current.workspace == .Some(ws) && c.current.parent is .None) { return false } }
+    let .Some(c) = s.tree.containers_map.get_view(k) else { return false }
+    let listed = if c.current.parent is .Some(p) { s.tree.containers_map.get_view(p) is .Some(g) && g.current.workspace == .Some(ws) && g.current.children.contains(k) } else { w.current.tiling.contains(k) }
+    c.current.workspace == .Some(ws) && c.current.parent == c.pending.parent && listed
+}
+
+test "a window that maps behind a fullscreen one is published in its place" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
+        for mode in ["fullscreen enable", "fullscreen enable global"] {
+            let outputs = two_outputs()
+            let (s, b) = (Session.open(.None, mut outputs)?, bloodward.tree.Barrier.new())
+            defer bloodward.tree.Barrier.close(move b, mut s.tree)
+            s.map(1, 1, (0, 0), "a", "a", false, .None)?
+            assert !s.run(mode).contains("false")
+            publish_all(mut s, mut b)
+            b.configures.clear()
+            let .Some(ws) = s.tree.focused_workspace() else { assert false; return }
+            s.map(2, 1, (0, 0), "b", "b", false, .None)?
+            b.commit_dirty(mut s.tree, 1, true)
+            assert b.deadline() is .None && placed(s, 1, ws) && placed(s, 2, ws) && s.view_state(1) == (true, true)
+            // One that covers only the workspace keeps the layout away: as in Sway, there is no box or border yet, and nothing to tell the client.
+            let .Some(k) = s.views.lookup(2) else { assert false; return }
+            assert mode != "fullscreen enable" || b.configures.is_empty() && s.tree.containers_map.get_view(k) is .Some(c) && c.current.geom == .{} && c.current.border == .None && c.pending.border == .Normal
+            // It leaves again, and another comes while a transaction is in flight.
+            s.follow(.{ view: 2, change: .Unmap }, 0, (0, 0), mut b, 1)?
+            publish_all(mut s, mut b)
+            assert !s.tree.containers_map.contains(k)
+            assert !s.run("fullscreen disable").contains("false")
+            b.commit_dirty(mut s.tree, 3, true)
+            assert b.deadline() is .Some(_) && !s.run(mode).contains("false")
+            s.map(3, 1, (0, 0), "c", "c", false, .None)?
+            publish_all(mut s, mut b)
+            assert placed(s, 1, ws) && placed(s, 3, ws)
+            assert !s.run("fullscreen disable").contains("false")
+            publish_all(mut s, mut b)
+            assert s.views.lookup(3) is .Some(x) && s.tree.containers_map.get_view(x) is .Some(c) && c.current == c.pending && c.current.geom.width == 640.0 && c.current.border == .Normal
+        }
+    }
+}
+
+test "dialogs float, and take the size that their client draws" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
+        let outputs = two_outputs()
+        let (s, b) = (Session.open(.None, mut outputs)?, bloodward.tree.Barrier.new())
+        defer bloodward.tree.Barrier.close(move b, mut s.tree)
+        assert !s.run("default_floating_border pixel 3").contains("false")
+        s.map(1, 1, (0, 0), "tiled", "app", false, .None)?
+        s.map(2, 1, (400, 300), "dialog", "app", false, .None, .Dialog { parent: 1 })?
+        let .Some(k) = s.views.lookup(2) else { assert false; return }
+        assert s.is_tiled(1) && !s.is_tiled(2) && sketch(s) == "1[tiled dialog:406x306] 2[]"
+        assert s.tree.containers_map.get_view(k) is .Some(c) && c.pending.border == .Pixel && c.pending.border_thickness == 3
+        // Nothing is on screen yet, and the configure that waits to go out has the new size.
+        assert !s.client_resized(2, 40, 30, mut b, 0) && !s.client_resized(1, 40, 30, mut b, 0)
+        assert sketch(s) == "1[tiled dialog:46x36] 2[]" && b.configures.any({ c => c.container == k && c.content.width == 40.0 && c.content.height == 30.0 })
+        for due in [1u64, 2, 3] { b.expire(mut s.tree, due * bloodward.tree.TXN_TIMEOUT_NS) }
+        b.configures.clear()
+        assert b.deadline() is .None && s.client_resized(2, 50, 60, mut b, 1) && b.configures.is_empty() && s.tree.containers_map.get_view(k) is .Some(c) && c.current.content.width == 50.0
+        // It may show over the window that it belongs to.
+        assert !s.run("[title=tiled] focus; fullscreen enable").contains("false")
+        for (popups, seen) in [("ignore", false), ("smart", true)] { assert !s.run("popup_during_fullscreen $popups").contains("false") && s.tree.view_is_visible(k) == seen }
+        assert !s.run("[title=dialog] focus").contains("false") && s.view_state(2) == (true, false) && s.view_state(1) == (false, true)
+        s.follow(.{ view: 2, change: .Parent(.None) }, 1, (0, 0), mut b, 2)?
+        assert !s.tree.view_is_visible(k) && !s.run("popup_during_fullscreen leave_fullscreen").contains("false")
+        s.map(3, 1, (400, 300), "other", "app", false, .None, .Dialog { parent: 1 })?
+        assert s.view_state(3) == (true, false) && s.view_state(1) == (false, false)
+        // One that joins a floating group leaves it at once.
+        assert !s.run("split v").contains("false")
+        s.map(4, 1, (400, 300), "last", "app", false, .None, .Fixed)?
+        assert sketch(s) == "1[tiled dialog:56x66 V[app]:406x306 last:406x306] 2[]"
+    }
+}
+
 test "urgency ends a while after the focus, unless something else ends it first" {
     provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
         let outputs = two_outputs()
@@ -951,6 +1228,18 @@ test "urgency ends a while after the focus, unless something else ends it first"
         assert !s.run("urgent disable; workspace 3; [app_id=a] urgent enable").contains("false")
         s.settle(6)
         assert s.deadline() is .None && s.tree.containers_map.get_view(k) is .Some(c) && c.urgent
+    }
+}
+
+test "criteria tell the latest urgent window from the oldest" {
+    provide { bloodward.wayland.xkb.Xkb, std.sys.Host, bloodward.ffi.Pango } {
+        let outputs = two_outputs()
+        let s = Session.open(.None, mut outputs)?
+        for (v, name) in [(1u64, "a"), (2, "b"), (3, "c")] { s.map(v, 1, (0, 0), name, name, false, .None)? }
+        assert !s.run("[app_id=b] urgent enable; [app_id=a] urgent enable; [urgent=latest] mark new; [urgent=oldest] mark old").contains("false")
+        let names = Vec.new<str>()
+        for mark in ["new", "old"] { if s.tree.container_by_mark(mark) is .Some(k) { names.push(s.tree.title_text(k)) } }
+        assert names == ["a", "b"]
     }
 }
 

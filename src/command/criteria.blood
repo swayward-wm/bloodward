@@ -162,7 +162,7 @@ pub struct CriteriaView {
     pub pid: u64 = 0, pub x11: Option<CriteriaX11> = .None,
     pub sandbox_engine: Option<str> = .None, pub sandbox_app_id: Option<str> = .None,
     pub sandbox_instance_id: Option<str> = .None, pub tag: Option<str> = .None,
-    /// Monotonic timestamp in nanoseconds; absent means not urgent.
+    /// Grows with each window that becomes urgent; absent means not urgent.
     pub urgent_at: Option<u64> = .None,
 }
 pub struct CriteriaNode {
@@ -268,7 +268,7 @@ pub fn Criteria.select(c: Criteria, nodes: [CriteriaNode], focused: Option<u64>)
 
 /// Snapshot stable keys for a semicolon group; revalidate before each use.
 /// View owners can supply X11/sandbox properties and urgency timestamps via
-/// metadata keyed by container ID; the Phase 1 tree only stores an urgent bit.
+/// metadata keyed by container ID.
 pub fn criteria_targets(c: Criteria, t: bloodward.tree.Tree, seat: std.SlotMap.Key<bloodward.tree.Seat>, metadata: Map<u64, CriteriaView> = Map.new<u64, CriteriaView>(), unattached: Option<std.SlotMap.Key<bloodward.tree.Container>> = .None) -> Vec<std.SlotMap.Key<bloodward.tree.Container>> {
     let (nodes, out, focus) = (Vec.new<CriteriaNode>(), Vec.new<std.SlotMap.Key<bloodward.tree.Container>>(), Option<u64>.None)
     let focused = t.seat_focus(seat)
@@ -280,7 +280,7 @@ pub fn criteria_targets(c: Criteria, t: bloodward.tree.Tree, seat: std.SlotMap.K
         let view: Option<CriteriaView> = if n.view_id.is_some() {
             .Some(metadata.lookup(n.id) ?? CriteriaView {
                 title: .Some(n.title.clone()), app_id: .Some(n.app_id.clone()),
-                pid: if n.pid > 0 { n.pid.to_u64() } else { 0 }, urgent_at: if n.urgent { .Some(0) } else { .None },
+                pid: if n.pid > 0 { n.pid.to_u64() } else { 0 }, urgent_at: if n.urgent { .Some(n.urgent_order) } else { .None },
             })
         } else { .None }
         nodes.push(CriteriaNode { id: n.id, view, marks: n.marks.clone(), workspace: ws, floating: n.scratchpad || t.container_is_floating(k) })

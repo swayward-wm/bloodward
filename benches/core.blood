@@ -1,0 +1,54 @@
+// The Phase 2 kernels, with the budgets of docs/specs/03-hw-protocols.md Gate 6.
+namespace bloodward.benches
+
+/// One workspace with 50 windows: ten groups of five in every layout, with marks and titles.
+priv fn session_50() -> bloodward.command.Session fails { bloodward.tree.TreeError } {
+    let s = bloodward.command.Session { tree: bloodward.tree.Tree.new(), config_path: "", config_text: "" }
+    let out = s.tree.add_output("HEADLESS-1", .{ width: 3840, height: 2160 }, true)?
+    let ws = s.tree.open_workspace(.Some(out), "1")?
+    for g in 0..10u64 {
+        let layout = [bloodward.tree.Layout.Horiz, .Vert, .Tabbed, .Stacked][g % 4]
+        let group = s.tree.create_group(layout)?
+        s.tree.insert_tiling(ws, group, g)?
+        for i in 0..5u64 {
+            let k = s.tree.create_view(g * 5 + i, "window $i of group $g", "org.example.app$i")?
+            s.tree.insert_child(group, k, i)?
+            s.tree.mark_add(k, "m$g-$i")?
+            s.tree.set_focus(mut s.arranger, s.tree.default_seat, .Container(k))?
+        }
+    }
+    s.tree.arrange_root(mut s.arranger)
+    s
+}
+
+/// Lays out the whole workspace. Budget: 15 us.
+pub fn bench_tree_layout_50(mut b: std.perf.Bencher) -> u64 {
+    let .Some(s) = (try session_50()).ok() else { return 0 }
+    let (ws, n) = (s.tree.workspaces_map.keys_view()[0], 0u64)
+    while b.step() {
+        s.tree.arrange_workspace(mut s.arranger, ws)
+        s.tree.dirty_nodes.clear()
+        n = n.wrapping_add(1)
+    }
+    n
+}
+
+/// Splits a command line and compiles its criteria. Budget: 5 us. Nearly all of it goes to `pkg/regex`,
+/// which takes about twice as long for a pattern with anchors and escapes.
+pub fn bench_cmd_parse_criteria(mut b: std.perf.Bencher) -> u64 {
+    let (line, n) = (r#"[app_id="foot" title="window"] move container to workspace 3"#, 0u64)
+    while b.step() {
+        let end = bloodward.command.command_end(line, 0)
+        let .Ok(c) = (try bloodward.command.parse_criteria(line[0..end])) else { return 0 }
+        n = n.wrapping_add(c.raw.len() + bloodward.command.word_spans(line[c.raw.len()..end]).len())
+    }
+    n
+}
+
+/// Writes the whole GET_TREE reply. Budget: 80 us.
+pub fn bench_ipc_get_tree_json(mut b: std.perf.Bencher) -> u64 {
+    let .Some(s) = (try session_50()).ok() else { return 0 }
+    let n = 0u64
+    while b.step() { n = n.wrapping_add((bloodward.ipc.query(s, bloodward.ipc.GET_TREE, "") ?? "").len()) }
+    n
+}

@@ -27,12 +27,21 @@ priv fn drain(q: u64, mut s: wayland.State, mut session: command.Session, mut ba
     batch
 }
 
+/// The time that frame callbacks carry.
+priv fn clock_ms() -> u32 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000 & 0xffff_ffff).to_u32() }
+
 /// Lays windows out after a batch of changes, and sends each the configure it needs.
 priv fn publish(mut s: wayland.State, mut session: command.Session, mut barrier: tree.Barrier) needs { wayland.xkb.Xkb, wl.Shim, wayland.Peer, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, ffi.Pango } {
     protocols.xdg_shell.reap(mut s)
+    Vec.drain_with(std.mem.take(mut s.toplevels.requests)) { move r => session.taskbar(move r) }
     session.sync(mut s.shell, mut barrier, std.sys.Clock.now())
-    protocols.xdg_shell.set_states(mut s.shell) { view => session.view_state(view) }
+    protocols.xdg_shell.set_states(mut s.shell) { view => let (active, fullscreen) = session.view_state(view); .{ active, fullscreen, tiled: session.is_tiled(view) } }
+    protocols.foreign_toplevel.sync(mut s) { view => session.view_outputs(barrier, view) }
+    // A client that waits for a frame callback would not answer a configure before the next frame.
+    // ref: sway/desktop/transaction.c:transaction_commit, sway/desktop/xdg_shell.c:handle_commit
+    for view in std.mem.take(mut barrier.unseen) { protocols.xdg_shell.frame_done(mut s, view, clock_ms()) }
     for c in std.mem.take(mut barrier.configures) {
+        protocols.xdg_shell.frame_done(mut s, c.view_id, clock_ms())
         if protocols.xdg_shell.resize(mut s, c.view_id, c.content.width.to_i32(), c.content.height.to_i32()) is .Some(serial) { barrier.configured(c, serial) }
     }
     protocols.xdg_shell.flush_configures(mut s)
@@ -64,7 +73,7 @@ priv fn run(q: u64, wayland_fd: i32, signals: std.sys.SignalWatcher, mut s: wayl
             if ev.token.raw == FD_WAYLAND { let _ = wl.Shim.dispatch() }
             if ev.token.raw == FD_SIGNAL { session.running = false }
         }
-        if timers.take_fired(SLOT_FRAME) { wayland.compositor.tick(mut s, (std.sys.Clock.now() / 1_000_000 & 0xffff_ffff).to_u32()) }
+        if timers.take_fired(SLOT_FRAME) { wayland.compositor.tick(mut s, clock_ms()) }
         if timers.take_fired(SLOT_TRANSACTION) { barrier.expire(mut session.tree, std.sys.Clock.now()) }
         more = ipc_server.turn(mut session, mut poller, FD_IPC, ready)?
     }
@@ -121,7 +130,46 @@ priv fn start(args: command.Args) -> u8 needs { wl.Shim, wayland.Peer, ffi.Pango
         std.sys.Stdio.write_out("$path\n")?
         return 0
     }
+    if args.self_test_layout_1000 {
+        let fault = try { self_test_layout(1000)? } catch { tree.Refused.Failure(why) | tree.Refused.Invalid(why) => .Some(why), e => fail e }
+        if fault is .Some(why) { std.sys.Stdio.eprintln("bloodward: self-test: $why"); return 1 }
+        return 0
+    }
     boot(true, args.config)?
+}
+
+/// Opens windows on workspaces of 50, in groups of every layout and with some that float, then
+/// closes them in another order. Answers what is wrong with the tree after any step.
+priv fn self_test_layout(count: u64) -> Option<str> fails { tree.TreeError, tree.Refused } {
+    let (t, a, b, now) = (tree.Tree.new(), tree.Arranger.new(25), tree.Barrier.new(), 0u64)
+    defer tree.Barrier.close(move b, mut t)
+    let out = t.add_output("SELF-TEST", .{ width: 3840, height: 2160 }, true)?
+    let ws = t.open_workspace(.Some(out), "0")?
+    let keys: Vec<std.SlotMap.Key<tree.Container>> = []
+    for i in 0..2 * count {
+        if i < count {
+            if i % 50 == 0 && i > 0 { ws = t.open_workspace(.Some(out), "${i / 50}")? }
+            let k = t.create_view(i, "window $i", "self-test")?
+            let near = t.focus_inactive(ws)
+            if near is .Container(n) && i % 50 != 0 { t.add_sibling(n, k)? } else { let _ = t.add_tiling(ws, k, 0)? }
+            t.set_focus(mut a, t.default_seat, .Container(k))?
+            if i % 7 == 3 { t.split_node(mut a, .Container(k), .Some([tree.Layout.Horiz, .Vert, .Tabbed, .Stacked][i / 7 % 4]))? }
+            if i % 11 == 5 { t.floating_enable(mut a, .Container(k))? }
+            keys.push(k)
+        } else {
+            let k = keys[i * 7 % count] // 7 and the count share no factor, so this takes each once
+            let parent: Option<std.SlotMap.Key<tree.Container>> = if t.containers_map.get_view(k) is .Some(c) { c.pending.parent } else { .None }
+            t.destroy_container(mut a, k)?
+            if parent is .Some(p) { t.reap(mut a, p)? }
+        }
+        t.arrange_root(mut a)
+        now = now + tree.TXN_TIMEOUT_NS
+        b.commit_dirty(mut t, now, true)
+        b.expire(mut t, now + tree.TXN_TIMEOUT_NS)
+        b.configures.clear()
+        if t.check_invariants() is .Some(why) { return .Some("step $i: $why") }
+    }
+    if t.containers_map.is_empty() { .None } else { .Some("${t.containers_map.len()} containers are left") }
 }
 
 pub fn main() -> u8 {

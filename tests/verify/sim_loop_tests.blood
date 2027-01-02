@@ -17,14 +17,22 @@ priv fn sim_shown(t: bloodward.tree.Tree, b: bloodward.tree.Barrier) -> Map<bloo
 priv fn sim_wanted(t: bloodward.tree.Tree, b: bloodward.tree.Barrier) -> Map<bloodward.tree.NodeRef, SimNode> {
     let (out, kids, order) = (Map.new<bloodward.tree.NodeRef, SimNode>(), Map.new<bloodward.tree.NodeRef, std.SlotMap.Key<bloodward.tree.Container>>(), if t.seats_map.get_view(t.default_seat) is .Some(s) { s.focus_stack.clone() } else { [] }); let head = order.get_cloned(0)
     for n in order { if n is .Container(k) && !t.container_is_floating(k) && t.containers_map.get_view(k) is .Some(c) { if c.pending.parent is .Some(p) { let _ = kids.ensure(.Container(p), k) } else if c.pending.workspace is .Some(w) { let _ = kids.ensure(.Workspace(w), k) } } }
-    for k in t.outputs_map.keys_view() { if t.outputs_map.get_view(k) is .Some(o) && o.lifecycle != .Destroying && (b.shown.contains(.Output(k)) || !o.workspaces.is_empty()) { out.insert(.Output(k), SimNode { state: .Output(.{ workspaces: o.workspaces.clone(), active_workspace: o.active_workspace }), active: .None }) } }
+    for k in t.outputs_map.keys_view() { if t.outputs_map.get_view(k) is .Some(o) && o.lifecycle != .Destroying && (b.shown.contains(.Output(k)) || !o.workspaces.is_empty()) { out.insert(.Output(k), SimNode { state: .Output(.{ rect: o.rect, workspaces: o.workspaces.clone(), active_workspace: o.active_workspace }), active: .None }) } }
     for k in t.workspaces_map.keys_view() { let n = bloodward.tree.NodeRef.Workspace(k); if t.workspaces_map.get_view(k) is .Some(w) && !w.destroying { out.insert(n, SimNode { state: .Workspace(.{ fullscreen: w.fullscreen, rect: w.rect, layout: w.layout, focused: head == .Some(n), output: w.output, floating: w.floating.clone(), tiling: w.tiling.clone() }), active: kids.lookup(n) }) } }
     for k in t.containers_map.keys_view() { let n = bloodward.tree.NodeRef.Container(k); if t.containers_map.get_view(k) is .Some(c) && !c.destroying { out.insert(n, SimNode { state: .Container(.{ focused: head == .Some(n), ..c.pending.clone() }), active: kids.lookup(n) }) } }
     out }
+/// The layout leaves out what a fullscreen window covers, so as in Sway its box can wait for a later transaction. A dialog shows over its parent.
+priv fn sim_covered(t: bloodward.tree.Tree, n: bloodward.tree.NodeRef) -> bool {
+    let .Container(k) = n else { return false }; let .Some(c) = t.containers_map.get_view(k) else { return false }; if t.in_fullscreen(k) { return false }
+    let fs = if t.fullscreen_global is .None && c.pending.workspace is .Some(w) && t.workspaces_map.get_view(w) is .Some(x) { x.fullscreen } else { t.fullscreen_global }
+    fs is .Some(f) && !t.is_dialog_of(k, f) }
+/// A container without what the layout gives it. All else, such as its place in the tree, has to be on screen even if it is covered.
+priv fn sim_unplaced(n: Option<SimNode>) -> Option<SimNode> {
+    if n is .Some(x) && x.state is .Container(c) { .Some(SimNode { state: .Container(.{ geom: .{}, content: .{}, border_top: true, border_bottom: true, border_left: true, border_right: true, ..c.clone() }), active: x.active }) } else { n.clone() } }
 /// With nothing in flight, the screen shows the tree as it is, and nothing else.
 priv fn sim_behind(t: bloodward.tree.Tree, b: bloodward.tree.Barrier) -> Option<str> {
-    if b.deadline() is .Some(_) { return .None }; let (now, want) = (sim_shown(t, b), sim_wanted(t, b)); if now == want { return .None }
-    for n in want.keys_view() { if now.get_cloned(n) != want.get_cloned(n) { return .Some("never published: $n") } }; .Some("still on screen: ${now.keys().filter { n => !want.contains(n) }}") }
+    if b.deadline() is .Some(_) { return .None }; if b.fullscreen_global != t.fullscreen_global { return .Some("never published: what covers all") }; let (now, want) = (sim_shown(t, b), sim_wanted(t, b)); if now == want { return .None }
+    for n in want.keys_view() { let (is, ought) = (now.get_cloned(n), want.get_cloned(n)); if is != ought && !(sim_covered(t, n) && sim_unplaced(is) == sim_unplaced(ought)) { return .Some("never published: $n") } }; let extra = now.keys().filter { n => !want.contains(n) }; if extra.is_empty() { .None } else { .Some("still on screen: $extra") } }
 /// What is wrong after a turn of the loop.
 priv fn sim_fault(s: Sim, b: bloodward.tree.Barrier, now: u64) -> Option<str> {
     if s.t.check_invariants() is .Some(why) { return .Some(why) }
@@ -36,12 +44,18 @@ priv fn sim_fault(s: Sim, b: bloodward.tree.Barrier, now: u64) -> Option<str> {
     for w in s.t.workspaces_map.keys_view() { if s.t.workspaces_map.get_view(w) is .Some(x) { for list in [x.current.tiling.clone(), x.current.floating.clone()] { for k in list { if !(s.t.containers_map.get_view(k) is .Some(c) && c.current.workspace == .Some(w) && c.current.parent is .None) { return .Some("torn workspace") } } } } }
     for k in s.t.containers_map.keys_view() { if s.t.containers_map.get_view(k) is .Some(c) { for kid in c.current.children { if !(s.t.containers_map.get_view(kid) is .Some(x) && x.current.parent == .Some(k) && x.current.workspace == c.current.workspace) { return .Some("torn group") } } } }
     .None }
+/// A window maps as in `Session.map`: beside the focused one, without the focus if something fullscreen is there, and sometimes as a dialog.
+priv fn sim_map(mut s: Sim, w: std.SlotMap.Key<bloodward.tree.Workspace>, k: std.SlotMap.Key<bloodward.tree.Container>, kind: u64) fails { bloodward.tree.TreeError } {
+    let near = s.t.focus_inactive(w); if near is .Container(n) && kind > 1 { s.t.add_sibling(n, k)? } else { let _ = s.t.add_tiling(w, k, kind)? }
+    if near is .Container(n) && kind > 5 { let _ = (try s.t.containers_map.update(k) { mut c => c.dialog_of = .Some(n) }).ok(); s.t.float_window(mut s.a, k)? }
+    if s.t.containers_map.get_view(k) is .Some(c) && c.pending.parent is .Some(p) { s.t.arrange_container(mut s.a, p) } else { s.t.arrange_workspace(mut s.a, w) }
+    if s.t.fullscreen_global is .None && s.t.workspaces_map.get_view(w) is .Some(x) && x.fullscreen is .None { s.t.set_focus(mut s.a, s.t.default_seat, .Container(k))? } }
 priv fn sim_command(mut s: Sim, mut d: std.Tape) fails { bloodward.tree.TreeError, bloodward.tree.Refused } {
     let (seat, name) = (s.t.default_seat, "${d.pick(6) + 1}"); let here = s.t.seat_focus(seat) ?? .Root; let way = [bloodward.tree.Direction.Left, .Right, .Up, .Down][d.pick(4)]
     let all = s.t.containers_map.keys_view().to_vec().filter { k => s.t.container_is_view(k) }; s.what = d.pick(24); let ws = s.t.focused_workspace(); let con = if here is .Container(k) { Option.Some(k) } else { Option<std.SlotMap.Key<bloodward.tree.Container>>.None }
     if here == .Root && s.what < 20 { return } // nothing is plugged in
     match s.what {
-        0 | 1 | 2 | 3 | 4 if all.len() < 9 => if ws is .Some(w) { let k = s.t.create_view(s.serial.to_u64(), "w", "w")?; let _ = (try s.t.containers_map.update(k) { mut c => c.natural_width = 300; c.natural_height = 200 }).ok(); let _ = s.t.add_tiling(w, k, d.pick(3))?; s.t.arrange_workspace(mut s.a, w); s.t.set_focus(mut s.a, seat, .Container(k))? },
+        0 | 1 | 2 | 3 | 4 if all.len() < 9 => if ws is .Some(w) { let k = s.t.create_view(s.serial.to_u64(), "w", "w")?; let _ = (try s.t.containers_map.update(k) { mut c => c.natural_width = 300; c.natural_height = 200 }).ok(); sim_map(mut s, w, k, d.pick(8))? },
         0 | 1 | 2 | 3 | 4 | 5 | 6 => { if all.is_empty() { return }; let k = all[d.pick(all.len())]; let .Some(c) = s.t.containers_map.get_view(k) else { return }; let (p, w) = (c.pending.parent, c.pending.workspace)
             s.t.destroy_container(mut s.a, k)?; if p is .Some(g) { s.t.reap(mut s.a, g)? } else if w is .Some(x) { s.t.consider_destroy(mut s.a, x)? }; s.t.arrange_root(mut s.a) },
         7 | 8 => { let _ = s.t.switch_workspace(mut s.a, .Named(name), true)? }, 9 => s.t.move_container(mut s.a, here, .Workspace(.Named(name)), true)?, 10 => if con is .Some(k) { if s.t.container_is_floating(k) || s.t.container_is_scratchpad_hidden(k) { s.t.floating_move_by(mut s.a, k, way, 300)? } else { let _ = s.t.move_direction(mut s.a, k, way)? } }, 11 => { let _ = s.t.focus_direction(mut s.a, here, way, true)? },

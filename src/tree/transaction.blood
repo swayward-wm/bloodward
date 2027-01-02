@@ -11,14 +11,16 @@ namespace bloodward.tree
 /// ref: sway/server.c:server_init (txn_timeout_ms)
 pub const TXN_TIMEOUT_NS: u64 = 200_000_000
 
-/// ref: include/sway/output.h:sway_output_state
-@derive(Eq) pub struct OutputState { pub workspaces: Vec<std.SlotMap.Key<Workspace>> = [], pub active_workspace: Option<std.SlotMap.Key<Workspace>> = .None }
+/// Sway moves the outputs themselves as it applies, so its state has no `rect`.
+/// ref: include/sway/output.h:sway_output_state, sway/desktop/transaction.c:arrange_root
+@derive(Eq) pub struct OutputState { pub rect: Rect = Rect {}, pub workspaces: Vec<std.SlotMap.Key<Workspace>> = [], pub active_workspace: Option<std.SlotMap.Key<Workspace>> = .None }
 
 /// A client must be told its new box. The sender also sends it frame callbacks, so that it
 /// can draw while its old buffer is on screen.
 @derive(Copy) pub struct Configure { pub epoch: u64, pub container: std.SlotMap.Key<Container>, pub view_id: u64, pub content: FRect }
 
-priv enum Snapshot { Root, Output(OutputState), Workspace(WorkspaceState), Container(ContainerState) }
+/// The root's state is the window that covers every output.
+priv enum Snapshot { Root(Option<std.SlotMap.Key<Container>>), Output(OutputState), Workspace(WorkspaceState), Container(ContainerState) }
 
 /// One node's frozen state.
 /// ref: sway/desktop/transaction.c:sway_transaction_instruction
@@ -47,9 +49,13 @@ pub linear struct Barrier {
     /// The last transaction applied. The scene is stale when this changes.
     pub applied: u64 = 0
     pub configures: Vec<Configure> = []
+    /// Views whose last commit was not the one that `waiters` wants. Nobody will see that buffer, so
+    /// each needs a frame callback now, to draw the next one.
+    pub unseen: Vec<u64> = []
     /// Published state that the tree has no field for.
     pub outputs: Map<std.SlotMap.Key<Output>, OutputState> = Map.new<std.SlotMap.Key<Output>, OutputState>()
     pub active_children: Map<NodeRef, std.SlotMap.Key<Container>> = Map.new<NodeRef, std.SlotMap.Key<Container>>()
+    pub fullscreen_global: Option<std.SlotMap.Key<Container>> = .None
     /// Nodes on screen. Each is pinned until the transaction that removes it is applied, so a
     /// destroyed window keeps its last frame for as long as its old neighbours do.
     shown: Set<NodeRef> = Set.new<NodeRef>()
@@ -75,7 +81,20 @@ pub fn Barrier.commit_dirty(mut b: Barrier, mut t: Tree, now: u64, server_reques
         taken.server_request = server_request || (if old is .Some(i) { b.next[i].server_request } else { false })
         if old is .Some(i) { b.next[i] = move taken } else { pin(mut t, n); b.next.push(move taken) }
     }
+    for k in std.mem.replace(mut t.relinked, []) { b.queue_links(mut t, k) }
     b.progress(mut t, now)
+}
+/// Freezes the links of a container, on top of the newest state that is queued, in flight or published.
+priv fn Barrier.queue_links(mut b: Barrier, mut t: Tree, k: std.SlotMap.Key<Container>) {
+    let (n, .Some(c)) = (NodeRef.Container(k), t.containers_map.get_view(k)) else { return }
+    if c.destroying { return } // `commit_dirty` has it
+    let (old, base) = (b.next.find_index { i => i.node == n }, c.current.clone())
+    if b.flight is .Some(f) { for i in f.instructions { if i.node == n && i.state is .Container(s) { base = s.clone() } } }
+    if old is .Some(i) && b.next[i].state is .Container(s) { base = s.clone() }
+    let state = Snapshot.Container(.{ workspace: c.pending.workspace, parent: c.pending.parent, children: c.pending.children.clone(), ..base })
+    if old is .Some(i) { b.next[i].state = move state; return }
+    b.next.push(Instruction { node: n, state: move state, active: active_child(t, n) })
+    pin(mut t, n)
 }
 
 /// Marks the nodes that a new focus order changes: those that gain or lose the focus, and
@@ -106,11 +125,13 @@ pub fn Barrier.configured(mut b: Barrier, c: Configure, serial: u32) {
 }
 
 /// Call for every commit of a mapped surface, with the configure serial that it consumed;
-/// an ack alone proves nothing. Returns whether the barrier was waiting for this commit. If
-/// not, the user will never see that buffer, so the client needs a frame callback.
+/// an ack alone proves nothing. Returns whether the barrier was waiting for this commit.
 /// ref: sway/desktop/transaction.c:transaction_notify_view_ready_by_serial
 pub fn Barrier.committed(mut b: Barrier, mut t: Tree, k: std.SlotMap.Key<Container>, serial: u32, now: u64) -> bool {
-    let .Some(i) = b.waiters.find_index { w => w.container == k && w.serial == .Some(serial) } else { return false }
+    let .Some(i) = b.waiters.find_index { w => w.container == k && w.serial == .Some(serial) } else {
+        if b.waiters.any({ w => w.container == k }) && t.containers_map.get_view(k) is .Some(c) && c.view_id is .Some(view) { b.unseen.push(view) }
+        return false
+    }
     let _ = b.waiters.try_remove(i)
     b.progress(mut t, now)
     true
@@ -156,7 +177,7 @@ priv fn Barrier.promote(mut b: Barrier, t: Tree, now: u64) -> PendingTxnToken {
         // ref: sway/desktop/transaction.c:should_configure. Clients do not learn their position.
         if c.destroying || !i.server_request || (from.width == new.width && from.height == new.height) { continue }
         b.configures.push(Configure { epoch: b.epoch, container: k, view_id, content: new })
-        if is_visible(t, k) { b.waiters.push(Waiter { container: k }) }
+        if t.view_is_visible(k) { b.waiters.push(Waiter { container: k }) }
     }
     PendingTxnToken { epoch: b.epoch, deadline: now + TXN_TIMEOUT_NS, instructions: move list }
 }
@@ -167,7 +188,8 @@ priv fn Barrier.apply(mut b: Barrier, move f: PendingTxnToken, mut t: Tree) {
     for i in mut f.instructions {
         let n = i.node
         if i.active is .Some(k) { b.active_children.insert(n, k) } else { let _ = b.active_children.remove(n) }
-        match (n, std.mem.replace(mut i.state, .Root)) {
+        match (n, std.mem.replace(mut i.state, .Root(.None))) {
+            (.Root, .Root(fs)) => b.fullscreen_global = fs,
             (.Output(k), .Output(s)) => b.outputs.insert(k, move s),
             (.Workspace(k), .Workspace(s)) => { let _ = try_upd<Workspace>(mut t.workspaces_map, k) { mut w => w.current = s.clone() } },
             (.Container(k), .Container(s)) => { let _ = try_upd<Container>(mut t.containers_map, k) { mut c => c.current = s.clone() } },
@@ -194,11 +216,11 @@ priv fn release(move f: PendingTxnToken, mut t: Tree) {
 priv fn snapshot(mut t: Tree, n: NodeRef) -> Option<Instruction> {
     let focused = t.seat_focus(t.default_seat) == .Some(n)
     match n {
-        .Root => .Some(Instruction { node: n, state: .Root }),
+        .Root => .Some(Instruction { node: n, state: .Root(t.fullscreen_global) }),
         .Output(k) => {
             let _ = try_upd<Output>(mut t.outputs_map, k) { mut o => o.dirty = false }
             let .Some(o) = t.outputs_map.get_view(k) else { return .None }
-            .Some(Instruction { node: n, state: .Output(OutputState { workspaces: o.workspaces.clone(), active_workspace: o.active_workspace }), tombstone: o.lifecycle == .Destroying })
+            .Some(Instruction { node: n, state: .Output(OutputState { rect: o.rect, workspaces: o.workspaces.clone(), active_workspace: o.active_workspace }), tombstone: o.lifecycle == .Destroying })
         },
         .Workspace(k) => {
             let _ = try_upd<Workspace>(mut t.workspaces_map, k) { mut w => w.dirty = false }
@@ -245,18 +267,42 @@ priv fn unpin(mut t: Tree, n: NodeRef) {
     }
 }
 
-/// Whether the user would see this window. Transient windows over a fullscreen parent are not
-/// known to the tree yet.
+/// ref: sway/tree/container.c:container_is_fullscreen_or_child
+pub fn Tree.in_fullscreen(t: Tree, k: std.SlotMap.Key<Container>) -> bool {
+    let at = Option.Some(k)
+    while at is .Some(c) { if fullscreen_of(t, c) != .None { return true }; at = parent_con(t, c) }
+    false
+}
+/// Whether the last transaction that was applied put this window on screen. `view_is_visible` is about
+/// the next one.
+/// ref: sway/desktop/transaction.c:arrange_root, arrange_output, arrange_children
+pub fn Barrier.shows(b: Barrier, t: Tree, k: std.SlotMap.Key<Container>) -> bool {
+    let .Some(view) = t.containers_map.get_view(k) else { return false }
+    let ws: Option<WorkspaceState> = if view.current.workspace is .Some(wk) && t.workspaces_map.get_view(wk) is .Some(w) { .Some(w.current.clone()) } else { .None }
+    let on_top = ws is .Some(w) && w.output is .Some(ok) && b.outputs.get_view(ok) is .Some(o) && o.active_workspace == view.current.workspace
+    let fs = if b.fullscreen_global is .None && ws is .Some(w) { w.fullscreen } else { b.fullscreen_global }
+    let at = Option.Some(k)
+    while at is .Some(x) {
+        // What is fullscreen is drawn on its own, even from a tab that is not shown.
+        if fs == .Some(x) { return on_top || b.fullscreen_global is .Some(_) }
+        let .Some(c) = t.containers_map.get_view(x) else { return false }
+        let (owner, layout) = if c.current.parent is .Some(p) { (NodeRef.Container(p), if t.containers_map.get_view(p) is .Some(g) { g.current.layout } else { Layout.None }) }
+            else if ws is .Some(w) && view.current.workspace is .Some(wk) && w.tiling.contains(x) { (NodeRef.Workspace(wk), w.layout) } else { (NodeRef.Root, Layout.None) }
+        if (layout == .Tabbed || layout == .Stacked) && b.active_children.lookup(owner) != .Some(x) { return false }
+        at = c.current.parent
+    }
+    on_top && (fs is .None || fs is .Some(f) && shows_over(t, k, f))
+}
+/// Whether the user would see this window.
 /// ref: sway/tree/view.c:view_is_visible
-priv fn is_visible(t: Tree, k: std.SlotMap.Key<Container>) -> bool {
+pub fn Tree.view_is_visible(t: Tree, k: std.SlotMap.Key<Container>) -> bool {
     let .Some(view) = t.containers_map.get_view(k) else { return false }
     if view.destroying { return false }
-    let (at, sticky, fullscreen, global) = (Option.Some(k), false, false, false)
+    let (at, sticky, global) = (Option.Some(k), false, false)
     while at is .Some(ck) {
         let .Some(c) = t.containers_map.get_view(ck) else { return false }
         let floating = t.container_is_floating(ck)
         sticky = floating && c.is_sticky // the outermost container decides
-        fullscreen = fullscreen || c.pending.fullscreen_mode != .None
         global = global || c.pending.fullscreen_mode == .Global
         let layout = parent_layout(t, ck)
         if (layout == .Tabbed || layout == .Stacked) && tiled_owner(t, ck) is .Some(p) && active_child(t, p) != .Some(ck) { return false }
@@ -265,7 +311,8 @@ priv fn is_visible(t: Tree, k: std.SlotMap.Key<Container>) -> bool {
     let .Some(wk) = view.pending.workspace else { return global }
     let .Some(w) = t.workspaces_map.get_view(wk) else { return false }
     let on_top = w.output is .Some(ok) && t.outputs_map.get_view(ok) is .Some(o) && o.active_workspace == .Some(wk)
-    (sticky || on_top) && (fullscreen || (t.fullscreen_global is .None && w.fullscreen is .None))
+    let fs = if t.fullscreen_global is .Some(_) { t.fullscreen_global } else { w.fullscreen }
+    (sticky || on_top) && (fs is .None || t.in_fullscreen(k) || fs is .Some(f) && shows_over(t, k, f))
 }
 
 test "barrier publishes the whole tree and lets go of it" {
@@ -274,9 +321,9 @@ test "barrier publishes the whole tree and lets go of it" {
     let (one, two) = (fixture_view(mut t, ws, .Normal, 2)?, fixture_view(mut t, ws, .Normal, 2)?)
     t.seat_set_focus(t.default_seat, .Container(two))?
     t.arrange_root(mut a)
-    assert is_visible(t, two) && !is_visible(t, one)
+    assert t.view_is_visible(two) && !t.view_is_visible(one)
     t.set_fullscreen(one, .Workspace)?
-    assert !is_visible(t, two) && !is_visible(t, one) // a hidden tab stays hidden
+    assert !t.view_is_visible(two) && !t.view_is_visible(one) // a hidden tab stays hidden
     t.set_fullscreen(one, .None)?
 
     let (b, out) = (Barrier.new(), t.outputs[0])

@@ -93,7 +93,6 @@ priv fn Options.set(mut o: Options, name: str, a: [str]) fails { bloodward.tree.
             _ => fail bloodward.tree.Refused.Invalid("Invalid threshold specified"),
         },
         "force_display_urgency_hint" => {
-            // Sway refuses only what a long cannot hold, and wraps the rest to an int.
             let (n, unit) = c_int(a[0]) catch { std.Overflow { .. } => fail bloodward.tree.Refused.Invalid("timeout integer invalid") }
             if unit == a[0] || (unit != "" && unit != "ms") { fail bloodward.tree.Refused.Invalid("timeout integer invalid") }
             if a.len() > 1 && a[1] != "ms" { fail bloodward.tree.Refused.Invalid("Expected 'force_display_urgency_hint <timeout> [ms]'") }
@@ -132,28 +131,18 @@ priv fn client_colors(a: [str], indicator: u32) -> BorderColors fails { bloodwar
     }
 }
 priv fn client_color(part: str, word: str) -> Color fails { bloodward.tree.Refused } {
-    let .Some(hex) = rgba(word) else { fail bloodward.tree.Refused.Invalid("Invalid $part color $word") }
-    .{ rgba: (std.num.parse_u64_radix(hex[1..hex.len()], 16) ?? 0).to_u32() }
+    color(word) ?? fail bloodward.tree.Refused.Invalid("Invalid $part color $word")
+}
+priv fn color(word: str) -> Option<Color> {
+    let .Some(hex) = rgba(word) else { return .None }
+    .Some(.{ rgba: (std.num.parse_u64_radix(hex[1..hex.len()], 16) ?? 0).to_u32() })
 }
 priv fn refusal(why: bloodward.tree.Refused) -> CommandResult { match why { .Failure(text) => failed(text), .Invalid(text) => invalid(text) } }
-/// The settings that session.blood and pointer.blood look up by name, as they spell them.
-/// Goes once those two read the fields.
-priv fn option_value(o: Options, name: str, fallback: str) -> str {
-    match name {
-        "focus_wrapping" => match o.focus_wrapping { .No => "no", .Yes => "yes", .Force => "force", .Workspace => "workspace" },
-        "mouse_warping" => match o.mouse_warping { .None => "none", .Output => "output", .Container => "container" },
-        "workspace_auto_back_and_forth" => if o.auto_back_and_forth { "yes" } else { "no" },
-        "force_display_urgency_hint" => "${o.urgent_timeout}",
-        "floating_minimum_size" => "${o.floating_minimum.width} x ${o.floating_minimum.height}",
-        "floating_maximum_size" => "${o.floating_maximum.width} x ${o.floating_maximum.height}",
-        _ => fallback.clone(),
-    }
-}
 
 // ---- settings that change the tree, outputs, bars and devices
 
 /// The number that a word starts with, and the rest of it: the whole word if there is no number, which then is 0.
-/// As strtol reads it, but one that an i32 cannot hold fails.
+/// As `(int)strtol` reads it: a long goes round to fit an int, and only what a long cannot hold fails.
 priv fn c_int(word: str) -> (i32, str) fails { std.Overflow } {
     let start = 0u64
     while start < word.len() && std.bytes.is_space(word.byte(start)) { start = start + 1 }
@@ -161,8 +150,8 @@ priv fn c_int(word: str) -> (i32, str) fails { std.Overflow } {
     let end = sign
     while end < word.len() && std.text.is_ascii_digit(word.byte(end)) { end = end + 1 }
     if end == sign { return (0, word.clone()) }
-    let n = std.num.parse_i32(word[if word.byte(start) == '+' { sign } else { start }..end]) catch { std.Malformed { .. } => 0, e => fail e }
-    (n, word[end..word.len()].clone())
+    let n = std.num.parse_i64(word[if word.byte(start) == '+' { sign } else { start }..end]) catch { std.Malformed { .. } => 0, e => fail e }
+    ((n & 0xffff_ffff).to_u32().cast_signed(), word[end..word.len()].clone())
 }
 pub fn Session.apply_arranger_config(mut s: Session) {
     s.arranger.smart_gaps = s.settings.smart_gaps
@@ -187,21 +176,25 @@ pub fn Session.setting_command(mut s: Session, name: str, args: [str], at: Targe
     }
     if name == "font" {
         let font = join_words(args)
-        let .Ok(m) = (try bloodward.ffi.measure_font(font)) else { return invalid("Invalid font '$font'") }
-        let result = s.settings.configure_setting(name, args, mut bar, false)
-        if result.success {
-            s.arranger.titlebar_height = m.titlebar_height(s.settings.title_padding.1)
-            s.tree.arrange_root(mut s.arranger)
+        let m = bloodward.ffi.measure_font(font) catch {
+            bloodward.ffi.FontError.InvalidFamily => return failed("Invalid font family."),
+            bloodward.ffi.FontError.InvalidSize => return failed("Invalid font size."),
         }
+        let result = s.settings.configure_setting(name, args, mut bar, false)
+        let height = m.titlebar_height(s.settings.title_padding.1)
+        // ref: sway/config.c:config_update_font_height
+        if result.success && s.arranger.titlebar_height != height { s.arranger.titlebar_height = height; s.tree.arrange_root(mut s.arranger) }
         return result
     }
     let old_padding = s.settings.title_padding.1
     let result = s.settings.configure_setting(name, args, mut bar, false)
     if !result.success { return result }
     match name {
-        "titlebar_padding" => {
+        // Even under a window that covers all outputs.
+        // ref: sway/commands/titlebar_padding.c, titlebar_border_thickness.c
+        "titlebar_padding" | "titlebar_border_thickness" => {
             s.arranger.titlebar_height += 2 * (s.settings.title_padding.1 - old_padding)
-            s.tree.arrange_root(mut s.arranger)
+            for o in s.tree.outputs.clone() { if s.tree.outputs_map.get_view(o) is .Some(out) && out.active_workspace is .Some(ws) { s.tree.arrange_workspace(mut s.arranger, ws) } }
         },
         "smart_gaps" | "smart_borders" | "hide_edge_borders" => { s.apply_arranger_config(); s.tree.arrange_root(mut s.arranger) },
         _ => (),
@@ -218,22 +211,13 @@ priv fn Session.output_command(mut s: Session, args: [str], at: Target) -> Comma
         let .Some(o) = s.tree.outputs_map.get_view(k) else { return failed("Unknown output") }
         selector = o.name.clone()
         if args[0] == "--" {
-            for physical in s.physical_outputs { if physical.name == selector && physical.description != "" { selector = physical.description.clone(); break } }
+            for physical in s.physical_outputs { if physical.name == selector { selector = physical.identifier.clone(); break } }
         }
     }
     let cooked = args.to_vec()
     cooked[0] = selector
-    if !s.settings.output(cooked, false, s.physical_outputs) { return invalid("Invalid output subcommand") }
-    let last = s.settings.outputs.len() - 1
-    let rule = s.settings.outputs[last]
-    let unsupported = if setting_value(rule.settings, "unplug", "") == "yes" { "unplugging" }
-        else if setting_value(rule.settings, "modeline", "") != "" { "custom DRM modelines" }
-        else { "" }
-    if !unsupported.is_empty() {
-        s.settings.outputs.truncate(last)
-        return failed("Output $unsupported requires a backend")
-    }
-    s.settings.outputs[last].live_name = true
+    s.settings.output(cooked, s.physical_outputs) catch { why => return refusal(why) }
+    s.settings.outputs[s.settings.outputs.len() - 1].live_name = true
     s.apply_outputs()
 }
 /// Gives every output its configured place, and switches it on or off.
@@ -281,138 +265,173 @@ priv fn clamp_outer(g: bloodward.tree.SideGaps, inner: i32, partial: bool = fals
     .{ top: clamp_gap(g.top, -inner, partial), bottom: clamp_gap(g.bottom, -inner, partial),
        left: clamp_gap(g.left, -inner, partial), right: clamp_gap(g.right, -inner, partial) }
 }
-priv fn SessionConfig.output(mut c: SessionConfig, a: [str], reading: bool, physical: [bloodward.wayland.output.Output] = []) -> bool {
-    if a[0] == "-" || a[0] == "--" { return false }
-    let o = OutputConfig { selector: a[0].clone() }
-    let i = 1u64
-    while i < a.len() {
-        let key = std.text.ascii_lower_str(a[i])
-        if key == "unplug" {
-            if o.selector == "*" || physical.is_empty() { return false }
-            put_setting(mut o.settings, "unplug", "yes")
-            i = i + 1; continue
-        }
-        if one_of(key, "enable disable toggle") {
-            let was = true
-            for old in c.outputs { if old.selector == "*" || old.selector == o.selector { was = old.enabled ?? was } }
-            o.enabled = .Some(key == "enable" || (key == "toggle" && !(o.enabled ?? was)))
-            i = i + 1; continue
-        }
-        if i + 1 == a.len() { return false }
-        let value = a[i + 1]
-        let v = std.text.ascii_lower_str(value)
-        match key {
-            "mode" | "resolution" | "res" => {
-                if value == "--custom" && i + 2 < a.len() { i = i + 1 }
-                let mode = parse_mode(a[i + 1], a, mut i) catch { std.Malformed { .. } => return false, std.Overflow { .. } => return false }
-                o.mode = .Some(mode)
-            },
-            "scale" => {
-                let scale = std.num.parse_f64(value) catch { std.Malformed { .. } => return false }
-                let rounded = (scale * 120.0).round() / 120.0
-                if !rounded.is_finite() || rounded <= 0.0 { return false }
-                o.scale = .Some(rounded)
-            },
-            "position" | "pos" => {
-                let pair = std.text.split(value, ",")
-                if !reading && pair.len() != 1 { return false }
-                if pair.len() != 2 && (pair.len() != 1 || i + 2 >= a.len()) { return false }
-                let .Some(x) = integer(pair[0]) else { return false }
-                let .Some(y) = integer(if pair.len() == 2 { pair[1] } else { a[i + 2] }) else { return false }
-                o.position = .Some((x, y)); if pair.len() == 1 { i = i + 1 }
-            },
-            "transform" => {
-                let index = transform_index(v)
-                if index < 0 { return false }
-                if i + 2 < a.len() && one_of(a[i + 2], "clockwise anticlockwise") {
-                    let previous = -1i32
-                    for out in physical {
-                        if out.name == o.selector || out.description == o.selector { previous = transform_index(output_rule(c, out).transform ?? "normal"); break }
-                    }
-                    if previous < 0 || o.selector == "*" { return false }
-                    let inversion = (a[i + 2] == "anticlockwise") != (previous >= 4)
-                    let step = if inversion { 4 - index % 4 } else { index % 4 }
-                    index = (previous + step) % 4 + (if (previous >= 4) != (index >= 4) { 4 } else { 0 })
-                    i = i + 1
-                }
-                o.transform = .Some(TRANSFORMS[index.to_u64()].clone())
-            },
-            "power" | "dpms" => {
-                if !valid_boolean(v) { return false }
-                let was = true
-                for old in c.outputs { if old.selector == "*" || old.selector == o.selector { was = old.power ?? was } }
-                o.power = .Some(boolean(v, o.power ?? was))
-            },
-            "adaptive_sync" | "allow_tearing" | "hdr" => {
-                if !valid_boolean(v) { return false }
-                put_setting(mut o.settings, key, v)
-            },
-            "render_bit_depth" | "scale_filter" | "subpixel" | "max_render_time" => {
-                if !(match key {
-                    "render_bit_depth" => one_of(v, "6 8 10"), "scale_filter" => one_of(v, "smart linear nearest"),
-                    "subpixel" => one_of(v, "rgb bgr vrgb vbgr none"), _ => v == "off" || (integer(v) ?? -1) >= 0,
-                }) { return false }
-                put_setting(mut o.settings, key, v)
-            },
-            "color_profile" => {
-                let start = i + 1
-                if v == "--device-primaries" { i = i + 1 }
-                if i + 1 >= a.len() || !one_of(a[i + 1], "gamma22 srgb icc") { return false }
-                if a[i + 1] == "icc" { if i + 2 >= a.len() { return false }; i = i + 1 }
-                put_setting(mut o.settings, key, join_words(a[start..i + 2]))
-            },
-            "modeline" => {
-                if i + 11 >= a.len() { return false }
-                for j in i + 1..i + 10 { if !(try std.num.parse_f64(a[j])).ok().is_some() { return false } }
-                if !one_of(a[i + 10], "+hsync -hsync") || !one_of(a[i + 11], "+vsync -vsync") { return false }
-                put_setting(mut o.settings, key, join_words(a[i + 1..i + 12])); i = i + 10
-            },
-            "bg" | "background" => {
-                let end = i + 2
-                if end >= a.len() { return false }
-                let solid = std.text.ascii_lower_str(a[end]) == "solid_color"
-                if solid && rgba(value).is_none() { return false }
-                if !solid {
-                    while end < a.len() {
-                        match std.text.ascii_lower_str(a[end]) { "stretch" | "center" | "fill" | "fit" | "tile" => break, _ => end = end + 1 }
-                    }
-                    if end == a.len() { return false }
-                    if end + 1 < a.len() && a[end + 1].starts_with("#") { end = end + 1 }
-                }
-                o.background = .Some(join_words(a[i + 1..end + 1])); i = end - 1
-            },
-            _ => return false,
-        }
-        i = i + 2
-    }
-    if i != a.len() { return false }
+/// `output NAME SUBCOMMAND...`. Nothing is kept unless every part is valid. `physical` has the outputs
+/// that exist, of which there are none while a config is read.
+/// ref: sway/commands/output.c:cmd_output
+priv fn SessionConfig.output(mut c: SessionConfig, a: [str], physical: [bloodward.wayland.output.Output] = []) fails { bloodward.tree.Refused } {
+    if a[0] == "-" || a[0] == "--" { fail bloodward.tree.Refused.Failure("Current output alias (${a[0]}) cannot be used in the config") }
+    let (o, i) = (OutputConfig { selector: a[0].clone() }, 1u64)
+    while i < a.len() { i = i + 1 + c.output_part(mut o, a[i], a[i + 1..a.len()], physical)? }
     c.outputs.push(o)
-    true
 }
-priv const TRANSFORMS: [str; 8] = ["normal", "90", "180", "270", "flipped", "flipped-90", "flipped-180", "flipped-270"]
-priv fn transform_index(v: str) -> i32 {
-    if v == "0" { return 0 }
-    for i in 0..TRANSFORMS.len() { if TRANSFORMS[i] == v { return i.to_i32() } }
-    -1
+/// Reads one subcommand and answers how many of `a` it took.
+/// ref: sway/commands/output/*.c
+priv fn SessionConfig.output_part(c: SessionConfig, mut o: OutputConfig, name: str, a: [str], physical: [bloodward.wayland.output.Output]) -> u64 fails { bloodward.tree.Refused } {
+    let (key, all) = (std.text.ascii_lower_str(name), o.selector == "*")
+    let found = physical.find_index { p => std.text.eq_ignore_ascii_case(p.name, o.selector) || p.identifier == o.selector }
+    // What the config says so far about the output that it names, for commands that turn that around.
+    let now: Option<OutputConfig> = if found is .Some(i) && !all { .Some(output_rule(c, physical[i].name, physical[i].identifier)) } else { .None }
+    match key {
+        "enable" | "disable" => { o.enabled = .Some(key == "enable"); return 0 },
+        "toggle" => {
+            if all { fail bloodward.tree.Refused.Invalid("Cannot apply toggle to all outputs.") }
+            let .Some(was) = now else { fail bloodward.tree.Refused.Failure("Cannot apply toggle to unknown output ${o.selector}") }
+            o.enabled = .Some(!(was.enabled ?? true))
+            return 0
+        },
+        "unplug" => {
+            if all { fail bloodward.tree.Refused.Invalid("Won't unplug all outputs") }
+            if now is .None { fail bloodward.tree.Refused.Invalid("Cannot unplug unknown output ${o.selector}") }
+            fail bloodward.tree.Refused.Failure("Output unplugging requires a backend")
+        },
+        _ => (),
+    }
+    let missing = match key {
+        "mode" | "resolution" | "res" => "mode argument.", "position" | "pos" => "position argument.", "scale" | "transform" | "scale_filter" | "subpixel" | "modeline" => "$key argument."
+        "max_render_time" => "max render time argument.", "render_bit_depth" => "bit depth argument.", "color_profile" => "color_profile first argument."
+        "power" | "dpms" => "power argument", "adaptive_sync" | "allow_tearing" | "hdr" => "$key argument", "bg" | "background" => "background file or color specification."
+        _ => fail bloodward.tree.Refused.Invalid("Invalid output subcommand: $name."),
+    }
+    if a.is_empty() { fail bloodward.tree.Refused.Invalid("Missing $missing") }
+    let value = a[0]
+    match key {
+        "mode" | "resolution" | "res" => {
+            let custom = value == "--custom" && a.len() > 1
+            let (mode, used) = parse_mode(a[if custom { 1 } else { 0 }..a.len()])?
+            if mode.0 > 0 && mode.1 > 0 { o.mode = .Some(mode) } // or else the output picks its own
+            return used + if custom { 1 } else { 0 }
+        },
+        "scale" => {
+            let scale = (try std.num.parse_f64(value)).ok() ?? fail bloodward.tree.Refused.Invalid("Invalid scale.")
+            if !scale.is_finite() { fail bloodward.tree.Refused.Invalid("Invalid scale.") }
+            let rounded = (scale * 120.0).round() / 120.0
+            if rounded > 0.0 { o.scale = .Some(rounded) } // or else the output picks its own
+        },
+        "position" | "pos" => {
+            let pair = std.text.split(value, ",")
+            let x = integer(pair[0]) ?? fail bloodward.tree.Refused.Invalid("Invalid position x.")
+            if pair.len() == 1 && a.len() == 1 { fail bloodward.tree.Refused.Invalid("Missing position argument (y).") }
+            let y = integer(if pair.len() == 1 { a[1] } else { value[pair[0].len() + 1..value.len()] }) ?? fail bloodward.tree.Refused.Invalid("Invalid position y.")
+            o.position = .Some((x, y))
+            return if pair.len() == 1 { 2 } else { 1 }
+        },
+        "transform" => {
+            let turn = Transform.parse(value) ?? fail bloodward.tree.Refused.Invalid("Invalid output transform.")
+            let relative = a.len() > 1 && one_of(a[1], "clockwise anticlockwise")
+            if relative {
+                if all { fail bloodward.tree.Refused.Invalid("Cannot apply relative transform to all outputs.") }
+                let .Some(was) = now else { fail bloodward.tree.Refused.Invalid("Cannot apply relative transform to unknown output ${o.selector}") }
+                turn = (was.transform ?? .Normal).then(turn, a[1] == "anticlockwise")
+            }
+            o.transform = .Some(turn)
+            return if relative { 2 } else { 1 }
+        },
+        "power" | "dpms" | "adaptive_sync" | "allow_tearing" | "hdr" => {
+            let was = false
+            if std.text.eq_ignore_ascii_case(value, "toggle") && key != "allow_tearing" {
+                if all { fail bloodward.tree.Refused.Invalid("Cannot apply toggle to all outputs") }
+                let .Some(old) = now else { fail bloodward.tree.Refused.Failure("Cannot apply toggle to unknown output ${o.selector}") }
+                was = match key { "adaptive_sync" => old.adaptive_sync ?? false, "hdr" => old.hdr ?? false, _ => old.power ?? true }
+            }
+            let on = Option.Some(boolean(value, was))
+            match key { "adaptive_sync" => o.adaptive_sync = on, "allow_tearing" => o.allow_tearing = on, "hdr" => o.hdr = on, _ => o.power = on }
+        },
+        "scale_filter" => o.scale_filter = .Some(match value {
+            "smart" => .Smart, "linear" => .Linear, "nearest" => .Nearest, _ => fail bloodward.tree.Refused.Invalid("Invalid output scale_filter."),
+        }),
+        "subpixel" => o.subpixel = .Some(match value {
+            "rgb" => .Rgb, "bgr" => .Bgr, "vrgb" => .Vrgb, "vbgr" => .Vbgr, "none" => .None, _ => fail bloodward.tree.Refused.Invalid("Invalid output subpixel."),
+        }),
+        "render_bit_depth" => o.render_bit_depth = .Some(match value {
+            "6" => .Six, "8" => .Eight, "10" => .Ten, _ => fail bloodward.tree.Refused.Invalid("Invalid bit depth. Must be a value in (6|8|10)."),
+        }),
+        "max_render_time" => {
+            let limit = if value == "off" { 0 } else { integer(value) ?? -1 }
+            if limit < 0 || (limit == 0 && value != "off") { fail bloodward.tree.Refused.Invalid("Invalid max render time.") }
+            o.max_render_time = .Some(limit)
+        },
+        "color_profile" => {
+            let primaries = value == "--device-primaries" && a.len() > 1
+            let rest = a[if primaries { 1 } else { 0 }..a.len()]
+            o.color_profile = .Some(match rest[0] {
+                "gamma22" => .Gamma22 { device_primaries: primaries }, "srgb" => .Srgb { device_primaries: primaries },
+                "icc" => {
+                    if rest.len() < 2 { fail bloodward.tree.Refused.Invalid("Invalid color profile specification: icc type requires a file") }
+                    if primaries { fail bloodward.tree.Refused.Invalid("Invalid color profile specification: --device-primaries cannot be used with icc") }
+                    .Icc { path: rest[1].clone() }
+                },
+                _ => fail bloodward.tree.Refused.Invalid("Invalid color profile specification: first argument should be gamma22|icc|srgb"),
+            })
+            return if primaries || rest[0] == "icc" { 2 } else { 1 }
+        },
+        "modeline" => {
+            let numbers = a.len() == 11 && a[0..9].find_index({ word => (try std.num.parse_f64(word)).ok() is .None }) is .None
+            if !numbers || !one_of(a[9], "+hsync -hsync") || !one_of(a[10], "+vsync -vsync") { fail bloodward.tree.Refused.Invalid("Invalid modeline") }
+            fail bloodward.tree.Refused.Failure("Output custom DRM modelines requires a backend")
+        },
+        _ => {
+            if a.len() < 2 { fail bloodward.tree.Refused.Invalid("Missing background scaling mode or `solid_color`.") }
+            if std.text.eq_ignore_ascii_case(a[1], "solid_color") {
+                o.background = .Some(.Solid(color(value) ?? fail bloodward.tree.Refused.Invalid("Colors should be of the form #RRGGBB")))
+                return 2
+            }
+            for at in 0..a.len() {
+                let .Some(mode) = BackgroundMode.parse(a[at]) else { continue }
+                if at == 0 { fail bloodward.tree.Refused.Invalid("Missing background file") }
+                // Sway warns about a color that it cannot read, and goes on without.
+                let colored = at + 1 < a.len() && a[at + 1].starts_with("#")
+                o.background = .Some(.Picture { path: join_words(a[0..at]), mode, bare: if colored { color(a[at + 1]) } else { .None } })
+                return at + (if colored { 2 } else { 1 })
+            }
+            fail bloodward.tree.Refused.Invalid("Missing background scaling mode.")
+        },
+    }
+    1
 }
-priv fn parse_mode(word: str, a: [str], mut i: u64) -> (i32, i32, i32) fails { std.Malformed, std.Overflow } {
-    let fields = std.text.split(word, "x")
-    let w = std.num.parse_i32(fields[0])?
-    let (h, hz) = (0i32, 0i32)
-    if fields.len() == 2 {
-        let size = std.text.split(fields[1], "@")
-        h = std.num.parse_i32(size[0])?
-        if size.len() > 2 { fail std.Malformed { at: 0 } }
-        if size.len() == 2 {
-            let freq = std.text.ascii_lower_str(size[1])
-            if !freq.ends_with("hz") { fail std.Malformed { at: 0 } }
-            let f = std.num.parse_f64(freq[0..freq.len() - 2])? * 1000.0
-            if !f.is_finite() || f <= 0.0 || f > 2147483647.0 { fail std.Malformed { at: 0 } }
-            hz = f.to_i32()
-        }
-    } else if fields.len() == 1 && i + 2 < a.len() { h = std.num.parse_i32(a[i + 2])?; i = i + 1 }
-    if w <= 0 || h <= 0 { fail std.Malformed { at: 0 } }
-    (w, h, hz)
+priv fn BackgroundMode.parse(word: str) -> Option<BackgroundMode> {
+    .Some(match std.text.ascii_lower_str(word) { "stretch" => .Stretch, "center" => .Center, "fill" => .Fill, "fit" => .Fit, "tile" => .Tile, _ => return .None })
+}
+/// Four turns, then the same four of the mirror image.
+priv const TRANSFORMS: [Transform; 8] = [.Normal, .Turn90, .Turn180, .Turn270, .Flipped, .Flipped90, .Flipped180, .Flipped270]
+priv fn Transform.index(t: Transform) -> u64 { for i in 0..8u64 { if TRANSFORMS[i] == t { return i } }; 0 }
+priv fn Transform.parse(word: str) -> Option<Transform> {
+    .Some(match word {
+        "normal" | "0" => .Normal, "90" => .Turn90, "180" => .Turn180, "270" => .Turn270,
+        "flipped" => .Flipped, "flipped-90" => .Flipped90, "flipped-180" => .Flipped180, "flipped-270" => .Flipped270, _ => return .None,
+    })
+}
+/// Turns what `t` already turned, `back` or forth.
+priv fn Transform.then(t: Transform, by: Transform, back: bool) -> Transform {
+    let (old, new) = (t.index(), by.index())
+    let step = if back != (old >= 4) { 4 - new % 4 } else { new % 4 }
+    TRANSFORMS[(old + step) % 4 + (if (old >= 4) != (new >= 4) { 4 } else { 0 })]
+}
+/// `WIDTHxHEIGHT[@RATEHz]` or `WIDTH HEIGHT`, and how many words that took.
+/// ref: sway/commands/output/mode.c:output_cmd_mode
+priv fn parse_mode(a: [str]) -> ((i32, i32, i32), u64) fails { bloodward.tree.Refused } {
+    let (w, rest) = c_int(a[0]) catch { std.Overflow { .. } => fail bloodward.tree.Refused.Invalid("Invalid mode width.") }
+    if rest.is_empty() {
+        if a.len() == 1 { fail bloodward.tree.Refused.Invalid("Missing mode argument (height).") }
+        return ((w, integer(a[1]) ?? fail bloodward.tree.Refused.Invalid("Invalid mode height."), 0), 2)
+    }
+    if !rest.starts_with("x") { fail bloodward.tree.Refused.Invalid("Invalid mode width.") }
+    let (h, rate) = c_int(rest[1..rest.len()].clone()) catch { std.Overflow { .. } => fail bloodward.tree.Refused.Invalid("Invalid mode height.") }
+    if rate.is_empty() { return ((w, h, 0), 1) }
+    if !rate.starts_with("@") { fail bloodward.tree.Refused.Invalid("Invalid mode height.") }
+    let hz = std.text.ascii_lower_str(rate[1..rate.len()].clone())
+    let f = if hz.ends_with("hz") { (try std.num.parse_f64(hz[0..hz.len() - 2])).ok() ?? -1.0 } else { -1.0 }
+    if !(f >= 0.0 && f * 1000.0 <= 2147483647.0) { fail bloodward.tree.Refused.Invalid("Invalid mode refresh rate.") }
+    ((w, h, (f * 1000.0).to_i32()), 1)
 }
 
 priv fn bar_keyword(word: str) -> bool {
@@ -528,10 +547,8 @@ priv fn rgba(word: str) -> Option<str> {
     .Some("#$hex${if hex.len() == 6 { "ff" } else { "" }}")
 }
 
-priv fn integer(value: str) -> Option<i32> {
-    let s = if value.starts_with("+") { value[1..value.len()] } else { value }
-    (try std.num.parse_i32(s)).ok()
-}
+/// A word that is a number and nothing else.
+priv fn integer(value: str) -> Option<i32> { if (try c_int(value)) is .Ok((n, "")) && !value.is_empty() { .Some(n) } else { .None } }
 priv fn pixel(value: str) -> Option<i32> {
     let s = std.text.ascii_lower_str(value)
     if s.ends_with("px") { integer(s[0..s.len() - 2]) } else { integer(s) }
@@ -556,8 +573,7 @@ priv fn cooked_words(args: [str]) -> Vec<str> {
 
 pub fn SessionConfig.configure_setting(mut c: SessionConfig, name: str, a: [str], mut bar: Option<u64>, reading: bool) -> CommandResult {
     let bad = invalid("Invalid $name command")
-    if a.is_empty() { return bad }
-    let v = std.text.ascii_lower_str(a[0])
+    let v = if a.is_empty() { "" } else { std.text.ascii_lower_str(a[0]) }
     match name {
         "font" => {
             let value = join_words(a)
@@ -568,31 +584,35 @@ pub fn SessionConfig.configure_setting(mut c: SessionConfig, name: str, a: [str]
             c.pango_markup = pango
         },
         "default_border" | "default_floating_border" | "new_window" | "new_float" => {
-            let border: bloodward.tree.Border = match v { "normal" => .Normal, "pixel" => .Pixel, "none" => .None, _ => return bad }
             let floating = name == "default_floating_border" || name == "new_float"
+            let own = if floating { "default_floating_border" } else { "default_border" }
+            if arity_error(own, .AtLeast(1), a.len()) is .Some(why) { return invalid(why) }
+            let border: bloodward.tree.Border = match a[0] { "normal" => .Normal, "pixel" => .Pixel, "none" => .None, _ => return invalid("Expected '$own <none|normal|pixel>' or '$own <normal|pixel> <px>'") }
             let old = if floating { c.floating_border } else { c.border }
             let width = if a.len() == 2 { (try c_int(a[1])).ok().map({ move n => n.0 }) ?? old.1 } else { old.1 }
             if floating { c.floating_border = (border, width) } else { c.border = (border, width) }
         },
         "gaps" => return c.gaps(a),
-        "output" => if !c.output(a, reading) { return bad },
+        "output" => c.output(a) catch { why => return refusal(why) },
         "bar" => return c.bar_command(a, mut bar, reading),
         "input" | "seat" => return c.device_command(name, a, reading),
         "smart_gaps" => { c.smart_gaps = if v == "inverse_outer" { .InverseOuter } else if boolean(v, c.smart_gaps == .On) { .On } else { .Off } },
         "smart_borders" => { c.smart_borders = if v == "no_gaps" { .NoGaps } else if boolean(v, c.smart_borders == .On) { .On } else { .Off } },
         "hide_edge_borders" => {
-            let i = if v == "--i3" && a.len() > 1 { 1 } else { 0 }
+            let usage = "Expected 'hide_edge_borders [--i3] none|vertical|horizontal|both|smart|smart_no_gaps"
+            let i = if a[0] == "--i3" { 1u64 } else { 0 }
+            if i == a.len() { return invalid(usage) }
             c.hide_edges = match a[i] {
                 "none" => .None, "vertical" => .Vertical, "horizontal" => .Horizontal, "both" => .Both,
                 "smart" | "smart_no_gaps" => { c.smart_borders = if a[i] == "smart" { .On } else { .NoGaps }; .None },
-                _ => return bad,
+                _ => return invalid(usage),
             }
             c.hide_lone_tab = i == 1
         },
         "workspace_layout" => { c.layout = match v { "default" => .None, "tabbed" => .Tabbed, "stacking" => .Stacked, _ => return bad } },
         "default_orientation" => { c.orientation = match v { "auto" => .None, "horizontal" => .Horiz, "vertical" => .Vert, _ => return bad } },
         "titlebar_border_thickness" => {
-            let .Some(n) = integer(v) else { return bad }
+            let .Some(n) = integer(v) else { return failed("Invalid size specified") }
             if n < 0 || n > c.title_padding.1 { return failed("Invalid size specified") }
             c.title_border = n
         },
@@ -616,6 +636,12 @@ priv fn SessionConfig.device_command(mut c: SessionConfig, name: str, a: [str], 
     let args = a[2..a.len()]
     let v = if args.is_empty() { "" } else { std.text.ascii_lower_str(args[0]) }
     let n = args.len()
+    let want: CommandArguments = match key {
+        "calibration_matrix" => .Exactly(6), "map_to_region" => .Exactly(4), "map_from_region" => .Exactly(2), "tool_mode" | "cursor" => .AtLeast(2)
+        "map_to_output" | "repeat_delay" | "repeat_rate" | "xkb_switch_layout" | "fallback" | "keyboard_grouping" | "pointer_constraint" | "shortcuts_inhibitor" => .Exactly(1)
+        _ => .AtLeast(1)
+    }
+    if arity_error(key, want, n) is .Some(why) { return invalid(why) }
     let valid = if name == "input" {
         match key {
             "accel_profile" => n == 1 && one_of(v, "adaptive flat"),
@@ -628,7 +654,6 @@ priv fn SessionConfig.device_command(mut c: SessionConfig, name: str, a: [str], 
             "scroll_button" => n == 1 && ((integer(v) ?? -1) >= 0 || one_of(v, "disable none") || args[0].starts_with("BTN_")),
             "repeat_delay" | "repeat_rate" | "rotation_angle" => n == 1 && (integer(v) ?? -1) >= 0,
             "calibration_matrix" | "pointer_accel" | "scroll_factor" => {
-                if n != (if key == "calibration_matrix" { 6 } else { 1 }) { return invalid("Invalid input $key command") }
                 for word in args {
                     let .Some(f) = (try std.num.parse_f64(word)).ok() else { return invalid("Invalid input $key value") }
                     if !f.is_finite() || (key == "pointer_accel" && (f < -1.0 || f > 1.0)) || (key == "scroll_factor" && f < 0.0) { return invalid("Invalid input $key value") }
@@ -636,7 +661,6 @@ priv fn SessionConfig.device_command(mut c: SessionConfig, name: str, a: [str], 
                 true
             },
             "map_from_region" => {
-                if n != 2 { return invalid("Invalid input map_from_region command") }
                 let .Some((x1, y1, mm1)) = region_point(args[0]) else { return failed("Invalid top-left coordinates") }
                 let .Some((x2, y2, mm2)) = region_point(args[1]) else { return failed("Invalid bottom-right coordinates") }
                 if x1 > x2 || y1 > y2 { return failed("Invalid rectangle") }
@@ -722,8 +746,7 @@ test "command settings parse into typed options, and a refused one changes nothi
         ("title_align", "x", "!Expected 'title_align left|center|right'"), ("floating_modifier", "Hyper", "!Invalid modifier"), ("floating_modifier", "Mod1 up", "!Usage: floating_modifier <mod> [inverse|normal]")
         ("floating_minimum_size", "1 by 2", "!Expected 'floating_minimum_size <width> x <height>'"), ("tiling_drag_threshold", "5px", "!Invalid threshold specified")
         ("tiling_drag_threshold", "2147483648", "!Invalid threshold specified"), ("tiling_drag_threshold", "9999999999999999999999999", "!Invalid threshold specified"), ("tiling_drag_threshold", "-1", "!Invalid threshold specified")
-        ("force_display_urgency_hint", "2147483648", "!timeout integer invalid"), ("force_display_urgency_hint", "9999999999999999999999999ms", "!timeout integer invalid")
-        ("floating_maximum_size", "2147483648 x 5", "!Expected 'floating_maximum_size <width> x <height>'"), ("floating_maximum_size", "5 x -2147483649", "!Expected 'floating_maximum_size <width> x <height>'")
+        ("force_display_urgency_hint", "9999999999999999999999999ms", "!timeout integer invalid")
         ("force_display_urgency_hint", "ms", "!timeout integer invalid"), ("force_display_urgency_hint", "5 s", "!Expected 'force_display_urgency_hint <timeout> [ms]'")
         ("client.focused", "#000000 #fff #000000", "!Invalid background color #fff"), ("gaps", "bogus 1", "!Expected 'gaps inner|outer|horizontal|vertical|top|right|bottom|left <px>'")
     ]
@@ -738,4 +761,37 @@ test "command settings parse into typed options, and a refused one changes nothi
     }
     assert c.options.tiling_drag_threshold == std.i32.MAX && c.options.urgent_timeout == std.i32.MAX && c.options.floating_maximum == .{ width: std.i32.MAX, height: std.i32.MIN }
     assert c.options.mouse_warping is .Container && c.options.colors.focused == ClientColors {}.focused && c.gaps_outer == .{}
+}
+
+test "command output settings parse into typed fields, and a refused one keeps none" {
+    let c = SessionConfig {}
+    let physical: Vec<bloodward.wayland.output.Output> = [.{ number: 1, name: "HEADLESS-1", description: "", identifier: "Acme", width: 1280, height: 720, refresh_mhz: 0, scale: 1 }]
+    let set = "HEADLESS-1 scale_filter nearest subpixel vbgr render_bit_depth 10 max_render_time 7 adaptive_sync on allow_tearing yes hdr toggle color_profile --device-primaries srgb transform flipped-90 bg My Pic.png FIT #010203"
+    c.output(raw_words(set), physical)?
+    let r = output_rule(c, "HEADLESS-1", "Acme")
+    assert r.scale_filter == .Some(.Nearest) && r.subpixel == .Some(.Vbgr) && r.render_bit_depth == .Some(.Ten) && r.max_render_time == .Some(7) && r.transform == .Some(.Flipped90)
+    assert r.adaptive_sync == .Some(true) && r.allow_tearing == .Some(true) && r.hdr == .Some(true) && r.color_profile == .Some(.Srgb { device_primaries: true })
+    assert r.background == .Some(.Picture { path: "My Pic.png", mode: .Fit, bare: .Some(.{ rgba: 0x010203ff }) })
+    // A later rule replaces only what it sets, and `*` clears that for the identifier.
+    c.output(raw_words("Acme subpixel none color_profile icc /x.icc"), physical)?
+    c.output(raw_words("* max_render_time off adaptive_sync toggled bg #0a0b0c solid_color"), physical)?
+    c.output(raw_words("HEADLESS-1 hdr toggle allow_tearing toggle"), physical)?
+    r = output_rule(c, "HEADLESS-1", "Acme")
+    assert r.subpixel == .Some(.None) && r.color_profile == .Some(.Icc { path: "/x.icc" }) && r.scale_filter == .Some(.Nearest)
+    assert r.max_render_time == .Some(0) && r.adaptive_sync == .Some(false) && r.hdr == .Some(false) && r.allow_tearing == .Some(true) && r.background == .Some(.Solid(.{ rgba: 0x0a0b0cff }))
+    // ref: sway/commands/output/transform.c, wlroots/types/output/transform.c:wlr_output_transform_compose
+    for (old, by, way, want) in [(Transform.Normal, "90", "clockwise", Transform.Turn90), (.Turn90, "90", "anticlockwise", .Normal), (.Flipped90, "90", "clockwise", .Flipped), (.Flipped, "90", "anticlockwise", .Flipped90), (.Turn270, "flipped", "clockwise", .Flipped270)] {
+        c.outputs = [.{ selector: "HEADLESS-1", transform: .Some(old) }]
+        c.output(["HEADLESS-1", "transform", by.clone(), way.clone()], physical)?
+        assert output_rule(c, "HEADLESS-1", "Acme").transform == .Some(want)
+    }
+    c.outputs.clear()
+    for (args, want) in [
+        ("scale_filter blurry", "Invalid output scale_filter."), ("subpixel rbg", "Invalid output subpixel."), ("render_bit_depth 12", "Invalid bit depth. Must be a value in (6|8|10)."), ("max_render_time 0", "Invalid max render time."), ("transform 45", "Invalid output transform.")
+        ("color_profile p3", "Invalid color profile specification: first argument should be gamma22|icc|srgb"), ("color_profile --device-primaries icc x", "Invalid color profile specification: --device-primaries cannot be used with icc"), ("color_profile icc", "Invalid color profile specification: icc type requires a file")
+        ("bg x.png", "Missing background scaling mode or `solid_color`."), ("bg fill x", "Missing background file"), ("bg x.png wide", "Missing background scaling mode."), ("bg red solid_color", "Colors should be of the form #RRGGBB")
+    ] {
+        let why = try { c.output(raw_words("X hdr on $args"), physical)?; "" } catch { bloodward.tree.Refused.Invalid(text) | bloodward.tree.Refused.Failure(text) => text }
+        assert why == want && c.outputs.is_empty()
+    }
 }

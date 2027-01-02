@@ -271,10 +271,14 @@ priv fn Server.settle(mut sv: Server, mut p: std.sys.Poller, k: std.SlotMap.Key<
 /// ref: sway/ipc-server.c:ipc_client_handle_command
 priv fn Server.handle(mut sv: Server, mut s: bloodward.command.Session, k: std.SlotMap.Key<Client>, kind: u32, body: [u8]) needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
     // Sway reads a payload as a C string.
-    let text = body[0..std.bytes.find_byte(body, 0, body.len(), 0)]
+    let end = std.bytes.find_byte(body, 0, body.len(), 0)
+    let text = body[0..end]
     let reply: Option<str> = match kind {
         RUN_COMMAND => {
-            let json = if std.bytes.is_valid_utf8(text) { s.run(std.text.from_utf8_lossy(text), .Idle) } else { INVALID_UTF8 }
+            // But it splits a command list at the first NUL before the end.
+            let line = body.to_vec()
+            if end < line.len() { line[end] = ';'; line.truncate(std.bytes.find_byte(line, end, line.len(), 0)) }
+            let json = if std.bytes.is_valid_utf8(line) { s.run(std.text.from_utf8_lossy(line), .Idle) } else { INVALID_UTF8 }
             sv.drain_events(mut s)
             .Some(json)
         },

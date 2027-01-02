@@ -57,6 +57,7 @@ pub fn Tree.set_fullscreen(mut t: Tree, k: std.SlotMap.Key<Container>, mode: Ful
     if prepare_fullscreen(mut t, k, mode)? { finish_fullscreen_entry(mut t, k, mode) }
 }
 
+priv fn set_global(mut t: Tree, k: Option<std.SlotMap.Key<Container>>) { t.fullscreen_global = k; t.mark_dirty(.Root) }
 priv fn prepare_fullscreen(mut t: Tree, k: std.SlotMap.Key<Container>, mode: FullscreenMode) -> bool fails { TreeError } {
     if !t.is_live_container(k) { fail TreeError.NotFound {} }
     if fullscreen_of(t, k) == mode { return false }
@@ -69,7 +70,7 @@ priv fn prepare_fullscreen(mut t: Tree, k: std.SlotMap.Key<Container>, mode: Ful
         c.saved_geom = c.pending.geom
         if mode == .Workspace { c.pending.fullscreen_mode = .Workspace }
     }
-    if mode == .Global { t.fullscreen_global = .Some(k) }
+    if mode == .Global { set_global(mut t, .Some(k)) }
     else if ws is .Some(wk) { edit_ws(mut t, wk) { mut w => w.fullscreen = .Some(k) } }
     true
 }
@@ -88,7 +89,7 @@ priv fn exit_fullscreen(mut t: Tree, k: std.SlotMap.Key<Container>) {
     let (mode, ws, saved, floating) = (c.pending.fullscreen_mode, c.pending.workspace, c.saved_geom, floats(t, k))
     if mode == .None { return }
     if floating { edit(mut t, k) { mut c => c.pending.geom = saved } }
-    if mode == .Global { if t.fullscreen_global == .Some(k) { t.fullscreen_global = .None } }
+    if mode == .Global { if t.fullscreen_global == .Some(k) { set_global(mut t, .None) } }
     else if ws is .Some(wk) {
         edit_ws(mut t, wk) { mut w => if w.fullscreen == .Some(k) { w.fullscreen = .None } }
         if floating && output_of(t, .Workspace(wk)) != output_under(t, saved) {

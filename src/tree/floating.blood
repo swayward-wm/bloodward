@@ -38,6 +38,9 @@ priv fn wrap_workspace(mut t: Tree, ws: std.SlotMap.Key<Workspace>) -> std.SlotM
 /// The floating group that `k` is in, or `k` itself if it is in none.
 priv fn float_root(t: Tree, k: std.SlotMap.Key<Container>) -> std.SlotMap.Key<Container> { if in_floating(t, k) { top_of(t, k) } else { k } }
 
+/// Floats a window by itself, even out of a floating group. Arrange its workspace after this.
+/// ref: sway/tree/view.c:view_map
+pub fn Tree.float_window(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) fails { TreeError } { set_floating(mut t, mut a, k, true)? }
 /// Arrange the workspace after this.
 /// ref: sway/tree/container.c:container_set_floating
 priv fn set_floating(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, on: bool) fails { TreeError } {
@@ -73,7 +76,7 @@ priv fn tile_beside_focus(mut t: Tree, k: std.SlotMap.Key<Container>, ws: std.Sl
         return
     }
     let (w, h, at) = (size_of(t, n, true), size_of(t, n, false), (t.sibling_index(n) ?? 0) + 1)
-    if !t.container_is_view(n) { t.insert_child(n, k, std.u64.MAX)? } else if parent_con(t, n) is .Some(p) { t.insert_child(p, k, at)? } else { t.insert_tiling(ws, k, at)? }
+    if !t.container_is_view(n) { t.add_child(n, k)? } else if parent_con(t, n) is .Some(p) { t.insert_child(p, k, at)? } else { t.insert_tiling(ws, k, at)? }
     edit(mut t, k) { mut c => c.pending.geom.width = w; c.pending.geom.height = h }
 }
 
@@ -88,6 +91,12 @@ priv fn fit_frame(mut t: Tree, k: std.SlotMap.Key<Container>, titlebar: i32) {
         let top = if border == .Normal && !full { titlebar.to_f64() } else { edge }
         c.pending.geom = .{ x: g.x - edge, y: g.y - top, width: g.width + edge * 2.0, height: g.height + top + edge }
     }
+}
+/// Draws the frame of a floating window around the size that its client chose, whatever the limits.
+/// ref: sway/tree/view.c:view_update_size
+pub fn Tree.floating_client_size(mut t: Tree, a: Arranger, k: std.SlotMap.Key<Container>, width: i32, height: i32) {
+    edit(mut t, k) { mut c => c.pending.content.width = width.to_f64(); c.pending.content.height = height.to_f64() }
+    fit_frame(mut t, k, a.titlebar_height)
 }
 /// Sizes the client of a window, or a whole group, within the configured limits.
 priv fn set_size(mut t: Tree, k: std.SlotMap.Key<Container>, width: f64, height: f64, titlebar: i32) {
@@ -252,7 +261,7 @@ pub fn Tree.sticky_disable(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Cont
 pub fn Tree.sticky_toggle(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>) fails { TreeError } { stick(mut t, mut a, k, .None)? }
 priv fn stick(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Container>, want: Option<bool>) fails { TreeError } {
     if !t.is_live_container(k) { fail TreeError.NotFound {} }
-    edit(mut t, k) { mut c => c.is_sticky = want ?? !c.is_sticky }
+    let _ = try_upd<Container>(mut t.containers_map, k) { mut c => c.is_sticky = want ?? !c.is_sticky }
     let root = top_of(t, k)
     if !(t.containers_map.get_view(root) is .Some(c) && c.is_sticky && floats(t, root)) { return }
     let .Some(old) = ws_of(t, root) else { return } // hidden in the scratchpad

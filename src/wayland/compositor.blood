@@ -83,8 +83,8 @@ pub fn on_surface(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.
     let _ = s.surfaces.objects.put(me.raw, move surface)
     if req is .Commit {
         bloodward.wayland.subcompositor.commit(mut s, me.raw)
-        let buffered = has_buffer(s, me.raw)
-        bloodward.protocols.xdg_shell.on_commit(mut s, client, me.raw, buffered)
+        let size = buffer_size(s, me.raw)
+        bloodward.protocols.xdg_shell.on_commit(mut s, client, me.raw, size)
     }
 }
 
@@ -169,14 +169,22 @@ pub fn wants_frame(s: bloodward.wayland.State) -> bool {
 }
 
 pub fn tick(mut s: bloodward.wayland.State, ms: u32) needs { bloodward.wl.Shim } {
-    s.surfaces.objects.for_each_mut(|_, mut obj| {
-        for frame in obj.ready { frame.send_done(ms); bloodward.wl.Shim.destroy(frame.raw) }
-        obj.ready.clear()
-    })
+    s.surfaces.objects.for_each_mut(|_, mut obj| obj.frame_done(ms))
+}
+/// Answers the frame callbacks of one surface ahead of the next `tick`.
+pub fn frame_done(mut s: bloodward.wayland.State, surface: u64, ms: u32) needs { bloodward.wl.Shim } {
+    let .Some(obj) = s.surfaces.objects.remove(surface) else { return }
+    obj.frame_done(ms)
+    let _ = s.surfaces.objects.put(surface, move obj)
+}
+priv fn Surface.frame_done(mut obj: Surface, ms: u32) needs { bloodward.wl.Shim } {
+    for frame in obj.ready { frame.send_done(ms); bloodward.wl.Shim.destroy(frame.raw) }
+    obj.ready.clear()
 }
 
-pub fn has_buffer(s: bloodward.wayland.State, surface: u64) -> bool {
-    if s.surfaces.objects.get_view(surface) is .Some(obj) { obj.attachment.buffer is .Some(_) } else { false }
+/// How large a surface is on screen, or `.None` while it has no buffer.
+pub fn buffer_size(s: bloodward.wayland.State, surface: u64) -> Option<(i32, i32)> {
+    if s.surfaces.objects.get_view(surface) is .Some(obj) && obj.attachment.buffer is .Some(b) { .Some((b.width / obj.scale, b.height / obj.scale)) } else { .None }
 }
 
 test "surface commit retains an unchanged buffer and detaches on explicit null" {

@@ -48,7 +48,7 @@ pub fn Tree.output_layout(mut t: Tree, mut a: Arranger, k: std.SlotMap.Key<Outpu
     upd_req<Output>(mut t.outputs_map, k) { mut o => o.rect = rect; o.usable_area = area }?
     t.mark_dirty(.Output(k))
     t.rect = layout_box(t)
-    arrange_all(mut t, mut a, [.Some(.Output(k))])
+    t.arrange_output(mut a, k) // even under a window that covers all outputs, as `arrange_layers` does in Sway
 }
 
 // ---- on and off

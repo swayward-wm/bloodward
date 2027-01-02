@@ -24,22 +24,6 @@ pub fn TreeVerb.parse(name: str) -> Option<TreeVerb> {
     }
 }
 
-/// What commands set on one window for protocols and rendering to read.
-@derive(Copy) pub struct ViewOptions {
-    pub idle: IdleInhibit = .None
-    pub tearing: Tearing = .ByClient
-    pub shortcuts: ShortcutsInhibit = .BySeat
-    pub urgent_requests: UrgentRequests = .Allow
-    /// In milliseconds; 0 is off.
-    pub max_render_time: i32 = 0
-}
-/// ref: include/sway/desktop/idle_inhibit_v1.h:sway_idle_inhibit_mode
-@derive(Copy, Eq) pub enum IdleInhibit { None, Focus, Fullscreen, Open, Visible }
-/// ref: include/sway/tree/view.h:sway_view_tearing_mode
-@derive(Copy, Eq) pub enum Tearing { ByClient, Allow, Deny }
-@derive(Copy, Eq) pub enum ShortcutsInhibit { BySeat, Enable, Disable }
-@derive(Copy, Eq) pub enum UrgentRequests { Allow, Deny }
-
 /// Runs one tree command. `words` still have their quotes.
 pub fn Session.tree_command(mut s: Session, verb: TreeVerb, words: [str], at: Target) -> CommandResult needs { bloodward.wayland.xkb.Xkb, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, bloodward.ffi.Pango } {
     let args: Vec<str> = []
@@ -118,7 +102,7 @@ pub fn Session.tree_command(mut s: Session, verb: TreeVerb, words: [str], at: Ta
             },
             .InhibitIdle => {
                 let k = view(s, at, "Only views can have idle inhibitors")?
-                let mode: IdleInhibit = match args[0] {
+                let mode: bloodward.tree.IdleInhibit = match args[0] {
                     "focus" => .Focus, "fullscreen" => .Fullscreen, "open" => .Open, "none" => .None, "visible" => .Visible,
                     _ => fail bloodward.tree.Refused.Invalid("Expected `inhibit_idle focus|fullscreen|open|none|visible`"),
                 }
@@ -126,13 +110,13 @@ pub fn Session.tree_command(mut s: Session, verb: TreeVerb, words: [str], at: Ta
             },
             .ShortcutsInhibitor => {
                 let k = view(s, at, "Only views can have shortcuts inhibitors")?
-                let mode: ShortcutsInhibit = match args[0] { "enable" => .Enable, "disable" => .Disable, _ => fail bloodward.tree.Refused.Invalid("Expected `shortcuts_inhibitor enable|disable`") }
+                let mode: bloodward.tree.ShortcutsInhibit = match args[0] { "enable" => .Enable, "disable" => .Disable, _ => fail bloodward.tree.Refused.Invalid("Expected `shortcuts_inhibitor enable|disable`") }
                 s.set_option(k) { mut o => o.shortcuts = mode }
             },
             .AllowTearing => {
                 let k = view(s, at, "Tearing can only be allowed on views")?
                 // sway-quirk: sway/commands/allow_tearing.c:cmd_allow_tearing@88869399 `toggle` always denies.
-                let mode: Tearing = match Switch.parse(args[0]) { .On => .Allow, .Off | .Flip => .Deny }
+                let mode: bloodward.tree.Tearing = match Switch.parse(args[0]) { .On => .Allow, .Off | .Flip => .Deny }
                 s.set_option(k) { mut o => o.tearing = mode }
             },
             .MaxRenderTime => {
@@ -168,10 +152,8 @@ priv fn view(s: Session, at: Target, why: str) -> std.SlotMap.Key<bloodward.tree
     if !s.tree.container_is_view(k) { fail bloodward.tree.Refused.Invalid(why.clone()) }
     k
 }
-priv fn Session.set_option(mut s: Session, k: std.SlotMap.Key<bloodward.tree.Container>, change: |mut ViewOptions| -> ()) {
-    let o = s.view_options.lookup(k) ?? ViewOptions {}
-    change(mut o)
-    s.view_options.insert(k, o)
+priv fn Session.set_option(mut s: Session, k: std.SlotMap.Key<bloodward.tree.Container>, change: |mut bloodward.tree.ViewOptions| -> ()) {
+    let _ = (try s.tree.containers_map.update(k) { mut c => change(mut c.options) }).ok()
 }
 pub fn Session.workspace_at(s: Session, n: bloodward.tree.NodeRef) -> Option<std.SlotMap.Key<bloodward.tree.Workspace>> {
     match n {
@@ -484,7 +466,7 @@ priv fn resize_command(mut s: Session, words: [str], at: Target) fails { bloodwa
 /// ref: sway/commands/resize.c:cmd_resize_set
 priv fn parse_resize_set(mut args: Vec<str>) -> (bloodward.tree.Amount, bloodward.tree.Amount) fails { bloodward.tree.Refused } {
     let usage = "Expected 'resize set [width] <width> [px|ppt]' or 'resize set height <height> [px|ppt]' or 'resize set [width] <width> [px|ppt] [height] <height> [px|ppt]'"
-    let keep = bloodward.tree.Amount { n: 0 }
+    let keep = bloodward.tree.Amount { n: 0, unit: .Px }
     if args.len() >= 2 && args[1] != "height" { let _ = take_word(mut args, "width") }
     let width = if args[0] == "height" { Option.Some(keep) } else { take_amount(mut args) }
     let .Some(width) = width else { fail bloodward.tree.Refused.Invalid(usage) }
@@ -713,7 +695,8 @@ test "tree commands reach the tree" {
         ] { assert !s.run(line).contains("false") && sketch(s) == want && s.tree.check_invariants() is .None }
         let .Some(k) = s.views.lookup(2) else { assert false; return }
         assert !s.run("[app_id=b] inhibit_idle focus, allow_tearing toggle, shortcuts_inhibitor disable, max_render_time 7, urgent deny, title_format <%title>").contains("false")
-        let o = s.view_options.lookup(k) ?? ViewOptions {}
+        let .Some(c) = s.tree.containers_map.get_view(k) else { assert false; return }
+        let o = c.options
         assert o.idle == .Focus && o.tearing == .Deny && o.shortcuts == .Disable && o.max_render_time == 7 && o.urgent_requests == .Deny && s.tree.title_text(k) == "<b>"
         assert s.run("[workspace=2] kill").contains("true") && s.closing == [1u64]
         // Words that no screen has room for must not overflow anything.

@@ -142,7 +142,9 @@ in-flight transaction; mutating while it waits changes only the next set.
 Pin any tombstones and saved buffers until apply/release, including when a view
 unmaps while waiting. Pending hierarchy/geometry are deliberately available to
 IPC before apply; use current border and committed titlebar/visibility facts
-where Sway does, not an all-current or all-pending clone.
+where Sway does, not an all-current or all-pending clone. A container's links
+(workspace, parent, children) are published even while a fullscreen window keeps
+the layout away from it; its box and border then wait for the layout, as in Sway.
 
 On promotion compare current and instruction content dimensions; configure
 server-requested changed live views (not merely position-changed xdg views);

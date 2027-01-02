@@ -35,6 +35,8 @@ pub struct Policy {
     pub floating_min_height: i32 = 50
     pub floating_max_width: i32 = 0
     pub floating_max_height: i32 = 0
+    /// `popup_during_fullscreen smart`.
+    pub dialogs_over_fullscreen: bool = true
     /// `force_display_urgency_hint` in milliseconds.
     pub urgent_timeout: i32 = 500
     pub pango_markup: bool = false
@@ -88,7 +90,7 @@ priv fn parent_of(t: Tree, n: NodeRef) -> Option<NodeRef> {
 priv fn inside(t: Tree, n: NodeRef, outer: NodeRef) -> bool {
     let at = Option.Some(n)
     while at is .Some(x) {
-        if outer == .Root && x is .Container(k) && t.fullscreen_global == .Some(k) { return true }
+        if outer == .Root && x is .Container(k) && fullscreen_of(t, k) == .Global { return true }
         at = parent_of(t, x)
         if at == .Some(outer) { return true }
     }
@@ -160,17 +162,25 @@ priv fn sync_active(mut t: Tree) {
         t.mark_dirty(.Output(k))
     }
 }
-/// The fullscreen container that hides `k`. Transient windows are not exempt yet: no protocol
-/// tells us a window's parent.
+/// Whether `k` is a dialog of `of`, or a dialog of one.
+/// ref: sway/desktop/xdg_shell.c:is_transient_for
+pub fn Tree.is_dialog_of(t: Tree, k: std.SlotMap.Key<Container>, of: std.SlotMap.Key<Container>) -> bool {
+    let at = Option.Some(k)
+    while at is .Some(x) { at = if t.containers_map.get_view(x) is .Some(c) { c.dialog_of } else { .None }; if at == .Some(of) { return true } }
+    false
+}
+/// ref: sway/tree/container.c:container_is_transient_for
+priv fn shows_over(t: Tree, k: std.SlotMap.Key<Container>, fs: std.SlotMap.Key<Container>) -> bool { t.policy.dialogs_over_fullscreen && t.is_dialog_of(k, fs) }
+/// The fullscreen container that hides `k`.
 /// ref: sway/tree/container.c:container_obstructing_fullscreen_container
 priv fn obstructing(t: Tree, k: std.SlotMap.Key<Container>) -> Option<std.SlotMap.Key<Container>> {
     if ws_of(t, k) is .Some(wk) && t.workspaces_map.get_view(wk) is .Some(w) && w.fullscreen is .Some(fs) {
         let at = Option.Some(k)
         // Global ownership is already set while the new owner takes focus.
         while at is .Some(x) { if fullscreen_of(t, x) != .None || t.fullscreen_global == .Some(x) { break }; at = parent_con(t, x) }
-        if at is .None { return .Some(fs) }
+        if at is .None { return if shows_over(t, k, fs) { .None } else { .Some(fs) } }
     }
-    if t.fullscreen_global is .Some(fs) && fs != k && !t.has_ancestor(k, fs) { .Some(fs) } else { .None }
+    if t.fullscreen_global is .Some(fs) && fs != k && !t.has_ancestor(k, fs) && !shows_over(t, k, fs) { .Some(fs) } else { .None }
 }
 
 // ---- moving the focus
@@ -216,7 +226,7 @@ priv fn refocus_from(mut t: Tree, mut a: Arranger, seat: std.SlotMap.Key<Seat>, 
         for f in floating { if t.containers_map.get_view(f) is .Some(c) && c.is_sticky { t.add_floating(to, f)? } }
     }
     if con is .Some(k) && t.containers_map.get_view(k) is .Some(c) && c.urgent && !c.urgent_timer {
-        if hides is .Some(_) && hides != ws && t.policy.urgent_timeout > 0 { edit(mut t, k) { mut c => c.urgent_timer = true }; t.note_change(move .UrgencyExpires { window: k, timeout: t.policy.urgent_timeout }) } else { t.set_urgent(k, false) }
+        if hides is .Some(_) && hides != ws && t.policy.urgent_timeout > 0 { let _ = try_upd<Container>(mut t.containers_map, k) { mut c => c.urgent_timer = true }; t.note_change(move .UrgencyExpires { window: k, timeout: t.policy.urgent_timeout }) } else { t.set_urgent(k, false) }
     }
     if hides is .Some(h) { t.consider_destroy(mut a, h)? }
     if a.smart_gaps != .Off && ws is .Some(k) { t.arrange_workspace(mut a, k) }

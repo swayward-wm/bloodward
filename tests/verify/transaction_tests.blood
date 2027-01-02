@@ -5,7 +5,7 @@ namespace bloodward.verify_tests
 @derive(Copy, Eq, Hash) priv struct TxnWin { cur: u8 = 0, fly: u8 = 3, next: u8 = 3, waited: bool = false, owes: u8 = 0, told_big: bool = false, alive: bool = true, kept: bool = true }
 // `b` is off screen while `hidden`. To bound the graph it never moves, and it acks and commits in one step.
 @derive(Copy, Eq, Hash) priv struct TxnState { a: TxnWin, b: TxnWin, hidden: bool = false }
-@derive(Copy, Eq) priv enum TxnAct { Edit(bool, u8), Ack, Commit(bool), Close(bool), Flip, Early, Expire }
+@derive(Copy, Eq) priv enum TxnAct { Edit(bool, u8), Link(bool), Ack, Commit(bool), Close(bool), Flip, Early, Expire }
 priv struct TxnModel { bug: str = "" } // the invariant to break
 priv fn latest(w: TxnWin) -> u8 { if w.next != 3 { w.next } else if w.fly != 3 { w.fly } else { w.cur } }
 priv fn land(w: TxnWin, visible: bool) -> TxnWin { // the flight is published and the queue takes off, as one window sees it
@@ -17,17 +17,19 @@ priv fn put(s: TxnState, a: bool, w: TxnWin) -> TxnState {
     let n = if a { TxnState { a: w, ..s } } else { TxnState { b: w, ..s } }
     while !n.a.waited && !n.b.waited && (n.a.fly != 3 || n.b.fly != 3 || n.a.next != 3 || n.b.next != 3) { n = TxnState { a: land(n.a, true), b: land(n.b, !n.hidden), ..n } }; n
 }
-impl verify.Named<TxnAct> for TxnModel { fn action_name(_m: Self, a: TxnAct) -> str { match a { .Edit(w, g) => "edit_${w}_$g", .Ack => "ack", .Commit(w) => "commit_$w", .Close(w) => "close_$w", .Flip => "flip", .Early => "early", .Expire => "expire" } } }
+impl verify.Named<TxnAct> for TxnModel { fn action_name(_m: Self, a: TxnAct) -> str { match a { .Edit(w, g) => "edit_${w}_$g", .Link(w) => "link_$w", .Ack => "ack", .Commit(w) => "commit_$w", .Close(w) => "close_$w", .Flip => "flip", .Early => "early", .Expire => "expire" } } }
 impl verify.Model<TxnState, TxnAct> for TxnModel {
     fn init(_m: Self, mut out: Vec<TxnState>) { out.push(TxnState { a: .{}, b: .{} }) }
     fn actions(_m: Self, s: TxnState, mut out: Vec<TxnAct>) {
-        for a in [true, false] { let w = if a { s.a } else { s.b }; if w.alive { out.push(.Commit(a)); out.push(.Close(a)); for g in 0u8..3 { if g != latest(w) && (a || g != 1) { out.push(.Edit(a, g)) } } } }
+        for a in [true, false] { let w = if a { s.a } else { s.b }; if w.alive { out.push(.Commit(a)); out.push(.Close(a)); out.push(.Link(a)); for g in 0u8..3 { if g != latest(w) && (a || g != 1) { out.push(.Edit(a, g)) } } } }
         out.push(.Flip); if s.a.owes == 1 || s.a.owes == 3 { out.push(.Ack) }; if s.a.waited || s.b.waited { out.push(.Early); out.push(.Expire) }
     }
     fn step(m: Self, s: TxnState, act: TxnAct) -> Option<TxnState> {
-        let a = !(act is .Edit(false, _) | .Commit(false) | .Close(false)); let w = if a { s.a } else { s.b }
+        let a = !(act is .Edit(false, _) | .Link(false) | .Commit(false) | .Close(false)); let w = if a { s.a } else { s.b }
         .Some(match act {
             .Edit(_, g) => put(s, a, if m.bug == "flight_changed" && w.fly != 3 { TxnWin { fly: g, ..w } } else { TxnWin { next: g, ..w } }),
+            // Another place in the tree is published with the newest box, and not with one that the layout has yet to settle.
+            .Link(_) => put(s, a, TxnWin { next: latest(w), ..w }),
             .Ack => put(s, a, TxnWin { owes: 2, waited: w.waited && m.bug != "ready_early", ..w }),
             .Commit(_) => if w.owes == 2 || (w.owes == 1 && !a) { put(s, a, TxnWin { owes: 0, told_big: false, waited: false, ..w }) } else { put(s, a, TxnWin { owes: std.num.min(w.owes, 1), ..w }) },
             .Close(_) => put(s, a, TxnWin { alive: false, owes: 0, told_big: false, next: latest(w), waited: w.waited && m.bug == "waits_for_dead", kept: m.bug != "pin", ..w }),
@@ -50,10 +52,11 @@ priv fn txn_sut() -> TxnSut fails { bloodward.tree.TreeError, std.NotFound } {
     match move std.hot.try_box_new<bloodward.tree.Barrier>(move b) { .Ok(barrier) => TxnSut { t: move t, barrier, wins }, .Err(back) => { back.close(mut t); fail std.NotFound {} } }
 }
 priv fn txn_step(mut s: TxnSut, act: TxnAct, mut b: bloodward.tree.Barrier) fails { bloodward.tree.TreeError, std.NotFound } {
-    let i = if act is .Edit(false, _) | .Commit(false) | .Close(false) { 1u64 } else { 0u64 }; let k = s.wins[i]; s.now = s.now + 1
+    let i = if act is .Edit(false, _) | .Link(false) | .Commit(false) | .Close(false) { 1u64 } else { 0u64 }; let k = s.wins[i]; s.now = s.now + 1
     if act is .Ack || (act is .Commit(false) && s.owes[1] == 1) { s.acked[i] = s.sent[i]; s.owes[i] = 2 }
     match act {
         .Edit(_, g) => { s.t.containers_map.update(k) { mut c => c.pending.content = txn_box(g) }?; s.t.mark_dirty(.Container(k)); b.commit_dirty(mut s.t, s.now, true) }, .Ack => (),
+        .Link(_) => { let .Some(c) = s.t.containers_map.get_view(k) else { return }; let settled = c.pending.content; s.t.containers_map.update(k) { mut c => c.pending.content = txn_box((txn_code(settled) + 1) % 3) }?; s.t.relink(k); b.commit_dirty(mut s.t, s.now, true); s.t.containers_map.update(k) { mut c => c.pending.content = settled }? },
         .Commit(_) => { if b.committed(mut s.t, k, s.acked[i], s.now) && s.owes[i] != 2 { fail std.NotFound {} }; if s.owes[i] == 2 { s.owes[i] = 0; s.big[i] = false } else if s.owes[i] == 3 { s.owes[i] = 1 } },
         .Close(_) => { s.t.begin_destroy_container(k)?; b.commit_dirty(mut s.t, s.now, true); s.owes[i] = 0; s.big[i] = false },
         .Flip => { let o = s.t.outputs[1]; s.t.outputs_map.update(o) { mut x => x.active_workspace = if x.active_workspace is .Some(_) { .None } else { .Some(x.workspaces[0]) } }?; s.t.mark_dirty(.Output(o)); b.commit_dirty(mut s.t, s.now, true) },

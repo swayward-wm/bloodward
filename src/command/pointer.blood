@@ -7,6 +7,7 @@ namespace bloodward.command
 
 /// ref: wlroots/util/box.c:wlr_box_contains_point
 priv fn holds(r: bloodward.tree.FRect, p: Pointer) -> bool { p.x >= r.x && p.x < r.x + r.width && p.y >= r.y && p.y < r.y + r.height }
+priv fn overlaps(a: bloodward.tree.FRect, b: bloodward.tree.FRect) -> bool { a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height }
 priv fn float_box(r: bloodward.tree.Rect) -> bloodward.tree.FRect { .{ x: r.x.to_f64(), y: r.y.to_f64(), width: r.width.to_f64(), height: r.height.to_f64() } }
 /// The boxes of the outputs that are on.
 priv fn screens(t: bloodward.tree.Tree) -> Vec<bloodward.tree.FRect> {
@@ -19,17 +20,17 @@ priv fn screens(t: bloodward.tree.Tree) -> Vec<bloodward.tree.FRect> {
 /// after some changes of the focus only. With `inside`, `container` warps within the window too.
 /// ref: sway/input/seat.c:seat_consider_warp_to_focus, sway/input/cursor.c:cursor_warp_to_container, sway/commands/focus.c:focus_mode
 fn Session.warp_pointer(mut s: Session, inside: bool) {
-    let mode = std.text.ascii_lower_str(option_value(s.settings.options, "mouse_warping", "output"))
+    let mode = s.settings.options.mouse_warping
     let .Some(focus) = s.tree.seat_focus(s.tree.default_seat) else { return }
-    if mode == "none" { return }
-    if mode == "output" && s.workspace_at(focus) is .Some(ws) && s.tree.workspaces_map.get_view(ws) is .Some(w) &&
+    if mode == .None { return }
+    if mode == .Output && s.workspace_at(focus) is .Some(ws) && s.tree.workspaces_map.get_view(ws) is .Some(w) &&
         w.output is .Some(k) && s.tree.outputs_map.get_view(k) is .Some(o) && holds(float_box(o.rect), s.pointer) { return }
     let to = match focus {
         .Container(k) => {
             let .Some(c) = s.tree.containers_map.get_view(k) else { return }
             let g = c.pending.geom
             // Sway looks for the pointer in whole pixels.
-            if !(inside && mode == "container") && holds(.{ x: g.x.trunc(), y: g.y.trunc(), width: g.width.trunc(), height: g.height.trunc() }, s.pointer) { return }
+            if !(inside && mode == .Container) && holds(.{ x: g.x.trunc(), y: g.y.trunc(), width: g.width.trunc(), height: g.height.trunc() }, s.pointer) { return }
             g
         },
         .Workspace(k) => { let .Some(w) = s.tree.workspaces_map.get_view(k) else { return }; float_box(w.rect) },
