@@ -1,108 +1,410 @@
 namespace bloodward.wayland.data_device
 
-// Selections and drags need the serial of an input event. Headless sends none, so every
-// set_selection and start_drag is stale: checked for protocol errors, then dropped.
-// A dropped drag cancels its source, as Sway does.
-// No wl_data_offer is ever created.
-// ref: wlroots/types/data_device/wlr_data_device.c:wlr_seat_request_set_selection
-// ref: sway/sway/input/seat.c:handle_request_start_drag
+const COPY: u32 = bloodward.wl.WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
+const MOVE: u32 = bloodward.wl.WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE
+const ASK: u32 = bloodward.wl.WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK
+/// Actions, `finish` and the later source events all came with version 3.
+const ACTIONS_SINCE: i32 = 3
 
-/// An absent entry is fresh. A cancelled source is inert regardless of its prior use.
-@derive(Copy)
-enum SourceState { DragActionsSet, Selection, Cancelled }
+/// A source is for one selection or one drag. A spent one was used up or cancelled: it stays
+/// inert until its client destroys it.
+/// ref: wlroots/types/data_device/wlr_data_source.c:data_source_set_actions
+@derive(Copy, Eq) enum Use {
+    Fresh
+    DragActions(u32) // has set its actions, so it can only be dragged
+    Selection
+    Drag(u32) // the actions it allows
+    Spent
+}
+struct Source {
+    mimes: Vec<str> = []
+    use: Use = .Fresh
+    told: u32 = 0 // the action in its last `action` event for this target
+}
+
+/// The actions that a drag target wants.
+@derive(Copy) struct Wish { actions: u32 = 0, preferred: u32 = 0 }
+@derive(Copy) enum OfferKind { Selection, Hovering(Wish), Dropped(Wish) }
+/// Only offers that still lead to a source are kept. A request on any other is ignored.
+/// A client may have several devices, and so several offers of one drag. Each settles for itself,
+/// and at most one is dropped.
+@derive(Copy) struct Offer {
+    source: bloodward.wl.WlDataSource
+    device: u64
+    version: i32
+    kind: OfferKind
+    accepted: bool = false
+    action: u32 = 0
+}
+/// Whether the target would take the drop. Before version 3, `accept` only gave feedback.
+/// ref: wayland/protocol/wayland.xml:wl_data_offer.accept
+priv fn Offer.agreed(o: Offer) -> bool { o.action != 0 && (o.accepted || o.version < ACTIONS_SINCE) }
+
+@derive(Copy) struct Selection { source: bloodward.wl.WlDataSource, serial: u32 }
+
+/// What keeps a drag going. It ends when this is let go.
+@derive(Copy, Eq) pub enum Grip { Button(u32), Finger(i32) }
+/// Without a source the drag is the client's own business, and no other client hears of it.
+@derive(Copy) pub struct Drag {
+    client: u64
+    source: Option<bloodward.wl.WlDataSource>
+    pub icon: Option<bloodward.wl.WlSurface>
+    pub grip: Grip
+    focus: Option<bloodward.wayland.seat.Focus> = .None
+}
 
 pub struct State {
-    sources: Map<u64, SourceState>
+    devices: Vec<bloodward.wayland.seat.Object> = []
+    sources: Map<u64, Source> = Map.new<u64, Source>()
+    offers: Map<u64, Offer> = Map.new<u64, Offer>()
+    selection: Option<Selection> = .None
+    pub drag: Option<Drag> = .None
 }
-pub fn State.new() -> State { State { sources: Map.new<u64, SourceState>() } }
+pub fn State.new() -> State { State {} }
 
 pub fn advertise() needs { bloodward.wl.Shim } { let _ = bloodward.wl.Shim.global(bloodward.wl.WL_DATA_DEVICE_MANAGER, 3, 0) }
 
-/// The shim has already created the new source or device, and neither starts with an event.
 pub fn on_manager(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlDataDeviceManager, move req: bloodward.wl.WlDataDeviceManagerRequest) needs { bloodward.wl.Shim } {
-    if req is .Release { bloodward.wl.Shim.destroy(me.raw) }
-}
-
-/// Marks a source as the selection. False if it is a drag source.
-priv fn State.select(mut d: State, source: Option<bloodward.wl.WlDataSource>) -> bool {
-    let .Some(src) = source else { return true }
-    match d.sources.get_cloned(src.raw) {
-        .Some(.DragActionsSet) => false,
-        .Some(.Cancelled) | .Some(.Selection) => true,
-        .None => { let _ = d.sources.insert(src.raw, .Selection); true },
-    }
-}
-
-/// Makes a source inert. False if it already was, so the client hears `cancelled` once.
-/// ref: wlroots/types/data_device/wlr_data_source.c:client_data_source_destroy
-priv fn State.cancel(mut d: State, source: u64) -> bool {
-    if d.sources.get_cloned(source) is .Some(.Cancelled) { return false }
-    let _ = d.sources.insert(source, .Cancelled)
-    true
-}
-
-/// False if `actions` has unknown bits, was already set, or comes after the source was used.
-/// ref: wlroots/types/data_device/wlr_data_source.c:data_source_set_actions
-priv fn State.set_actions(mut d: State, source: u64, actions: u32) -> bool {
-    let all = bloodward.wl.WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY | bloodward.wl.WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE | bloodward.wl.WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK
-    match d.sources.get_cloned(source) {
-        .Some(.Cancelled) => true,
-        .None if actions & ~all == 0 => { let _ = d.sources.insert(source, .DragActionsSet); true },
-        _ => false,
-    }
-}
-
-pub fn on_device(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlDataDevice, move req: bloodward.wl.WlDataDeviceRequest) needs { bloodward.wl.Shim } {
     match req {
-        .StartDrag { source, .. } => {
-            if source is .Some(src) && s.data.cancel(src.raw) { src.send_cancelled() }
-        }
-        .SetSelection { source, .. } => {
-            if !s.data.select(source) && source is .Some(src) {
-                bloodward.wayland.reject(mut s, client, src.raw, bloodward.wl.WL_DATA_SOURCE_ERROR_INVALID_SOURCE, c"cannot set drag-and-drop source as selection")
-            }
-        }
+        .CreateDataSource { id } => s.data.sources.insert(id.raw, Source {}),
+        .GetDataDevice { id, .. } => {
+            s.data.devices.push(.{ raw: id.raw, client })
+            if bloodward.wayland.seat.heard(mut s) is .Some(f) && f.client == client { send_selection(mut s, id) }
+        },
         .Release => bloodward.wl.Shim.destroy(me.raw),
     }
 }
 
+// Sources
+
+priv fn State.use_of(d: State, source: u64) -> Use { if d.sources.get_view(source) is .Some(src) { src.use } else { .Spent } }
+priv fn State.set_use(mut d: State, source: u64, use: Use) { let _ = d.sources.modify(source) { src => src.use = use } }
+
+/// False if `actions` has unknown bits, was already set, or comes after the source was used.
+priv fn State.set_actions(mut d: State, source: u64, actions: u32) -> bool {
+    match d.use_of(source) {
+        .Spent => true,
+        .Fresh if actions & ~(COPY | MOVE | ASK) == 0 => { d.set_use(source, .DragActions(actions)); true },
+        _ => false,
+    }
+}
+
 pub fn on_source(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlDataSource, move req: bloodward.wl.WlDataSourceRequest) needs { bloodward.wl.Shim } {
-    match req {
-        .Offer { .. } => {}
+    match move req {
+        .Offer { mime_type } => {
+            let _ = s.data.sources.modify(me.raw) { src => if !src.mimes.contains(mime_type) { src.mimes.push(mime_type.clone()) } }
+        },
         .Destroy => bloodward.wl.Shim.destroy(me.raw),
         .SetActions { dnd_actions } => {
             if !s.data.set_actions(me.raw, dnd_actions) {
                 bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_DATA_SOURCE_ERROR_INVALID_ACTION_MASK, c"invalid set_actions")
             }
-        }
+        },
     }
 }
 
-pub fn on_offer(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlDataOffer, move req: bloodward.wl.WlDataOfferRequest) needs { bloodward.wl.Shim, std.os.Libc } {
-    if req is .Receive { fd, .. } { std.os.close_quiet(std.os.from_raw(fd)) }
-    if req is .Destroy { bloodward.wl.Shim.destroy(me.raw) }
+/// Uses a source up. Whatever it was for ends, and so do its offers.
+/// ref: wlroots/types/data_device/wlr_data_source.c:wlr_data_source_destroy
+priv fn spend(mut s: bloodward.wayland.State, source: bloodward.wl.WlDataSource) needs { bloodward.wl.Shim } {
+    s.data.set_use(source.raw, .Spent)
+    if s.data.drag is .Some(d) && d.source == .Some(source) { end_drag(mut s) }
+    s.data.offers.retain { _, o => o.source != source }
+    if s.data.selection is .Some(held) && held.source == source {
+        s.data.selection = .None
+        if bloodward.wayland.seat.heard(mut s) is .Some(f) { offer_selection(mut s, f.client) }
+    }
+}
+/// The client hears `cancelled` once.
+priv fn cancel(mut s: bloodward.wayland.State, source: bloodward.wl.WlDataSource) needs { bloodward.wl.Shim } {
+    if s.data.use_of(source.raw) == .Spent { return }
+    spend(mut s, source)
+    source.send_cancelled()
 }
 
+// Requests on the device
+
+pub fn on_device(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlDataDevice, move req: bloodward.wl.WlDataDeviceRequest) needs { bloodward.wl.Shim } {
+    match req {
+        .StartDrag { source, origin, icon, serial } => start_drag(mut s, client, me, source, origin, icon, serial),
+        .SetSelection { source, serial } => set_selection(mut s, client, source, serial),
+        .Release => bloodward.wl.Shim.destroy(me.raw),
+    }
+}
+
+/// ref: wlroots/types/data_device/wlr_data_device.c:data_device_set_selection, wlr_seat_request_set_selection
+priv fn set_selection(mut s: bloodward.wayland.State, client: u64, source: Option<bloodward.wl.WlDataSource>, serial: u32) needs { bloodward.wl.Shim } {
+    if source is .Some(src) {
+        match s.data.use_of(src.raw) {
+            .Fresh => s.data.set_use(src.raw, .Selection),
+            .Selection | .Spent => {}
+            .DragActions(_) | .Drag(_) => {
+                bloodward.wayland.reject(mut s, client, src.raw, bloodward.wl.WL_DATA_SOURCE_ERROR_INVALID_SOURCE, c"cannot set drag-and-drop source as selection")
+                return
+            },
+        }
+    }
+    if !s.seat.gave(client, serial) { return }
+    let old = s.data.selection
+    if old is .Some(held) && serial.wrapping_sub(held.serial) > std.u32.MAX / 2 { return } // a newer one won
+    s.data.selection = if source is .Some(src) && s.data.use_of(src.raw) == .Selection { .Some(Selection { source: src, serial }) } else { .None }
+    if old is .Some(held) {
+        if source == .Some(held.source) { return }
+        cancel(mut s, held.source)
+    }
+    if bloodward.wayland.seat.heard(mut s) is .Some(f) { offer_selection(mut s, f.client) }
+}
+
+/// ref: wlroots/types/data_device/wlr_data_device.c:data_device_start_drag
+priv fn start_drag(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlDataDevice, source: Option<bloodward.wl.WlDataSource>, origin: bloodward.wl.WlSurface, icon: Option<bloodward.wl.WlSurface>, serial: u32) needs { bloodward.wl.Shim } {
+    if icon is .Some(image) && !bloodward.wayland.compositor.take_role(mut s, image.raw, .DragIcon) {
+        bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_DATA_DEVICE_ERROR_ROLE, c"drag icon already has another role")
+        return
+    }
+    let allowed = COPY // what a source older than `set_actions` means
+    if source is .Some(src) {
+        match s.data.use_of(src.raw) {
+            .Fresh => {}
+            .DragActions(actions) => { allowed = actions },
+            .Spent => { return },
+            .Selection | .Drag(_) => {
+                bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_DATA_DEVICE_ERROR_USED_SOURCE, c"source was already used")
+                return
+            },
+        }
+    }
+    let button = bloodward.wayland.pointer.grabbed(s, origin, serial)
+    let finger = bloodward.wayland.touch.grabbed(s, origin, serial)
+    let grip: Option<Grip> = if button is .Some(b) { .Some(.Button(b)) } else if finger is .Some((id, _, _)) { .Some(.Finger(id)) } else { .None }
+    if s.data.drag is .Some(_) || bloodward.wayland.seat.admit(s, origin) is .None { grip = .None } // locked since the press
+    let .Some(held) = grip else {
+        // sway-quirk: a drag that no press explains cancels its source.
+        // ref: sway/sway/input/seat.c:handle_request_start_drag
+        if source is .Some(src) { cancel(mut s, src) }
+        return
+    }
+    if source is .Some(src) { s.data.set_use(src.raw, .Drag(allowed)) }
+    if held is .Button(_) { bloodward.wayland.pointer.start_drag(mut s) }
+    s.data.drag = .Some(Drag { client, source, icon, grip: held })
+    if finger is .Some((_, x, y)) && button is .None { hover(mut s, .Some(origin), x, y) }
+}
+
+// The selection
+
+/// Gives a client that has the keyboard focus the current selection. Its older offers go inert.
+/// ref: wlroots/types/data_device/wlr_data_device.c:seat_client_send_selection
+pub fn offer_selection(mut s: bloodward.wayland.State, client: u64) needs { bloodward.wl.Shim } {
+    s.data.offers.retain { _, o => !(o.kind is .Selection) }
+    for d in s.data.devices.clone() { if d.client == client { send_selection(mut s, .{ raw: d.raw }) } }
+}
+priv fn send_selection(mut s: bloodward.wayland.State, device: bloodward.wl.WlDataDevice) needs { bloodward.wl.Shim } {
+    device.send_selection(if s.data.selection is .Some(held) { s.data.make_offer(device, held.source, .Selection) } else { .None })
+}
+
+/// Creates an offer on `device` and names the types of its source.
+/// ref: wlroots/types/data_device/wlr_data_offer.c:data_offer_create
+priv fn State.make_offer(mut d: State, device: bloodward.wl.WlDataDevice, source: bloodward.wl.WlDataSource, kind: OfferKind) -> Option<bloodward.wl.WlDataOffer> needs { bloodward.wl.Shim } {
+    let .Some(src) = d.sources.get_view(source.raw) else { return .None }
+    let raw = bloodward.wl.Shim.create(device.raw, bloodward.wl.WL_DATA_OFFER)
+    if raw == 0 { return .None }
+    let offer = bloodward.wl.WlDataOffer { raw }
+    device.send_data_offer(offer)
+    for mime in src.mimes { offer.send_offer(mime) }
+    d.offers.insert(raw, Offer { source, device: device.raw, version: bloodward.wl.Shim.version(raw), kind })
+    .Some(offer)
+}
+
+// The drag in progress
+
+/// The drag is over `surface`, or over nothing that may have input.
+/// ref: wlroots/types/data_device/wlr_drag.c:drag_set_focus
+pub fn hover(mut s: bloodward.wayland.State, surface: Option<bloodward.wl.WlSurface>, x: f64, y: f64) needs { bloodward.wl.Shim } {
+    let .Some(drag) = s.data.drag else { return }
+    let next: Option<bloodward.wayland.seat.Focus> = if surface is .Some(w) { bloodward.wayland.seat.admit(s, w) } else { .None }
+    if drag.source is .None && next is .Some(f) && f.client != drag.client { next = .None }
+    if next == drag.focus { return }
+    leave(mut s, drag)
+    s.data.drag = .Some(Drag { focus: next, ..drag })
+    let .Some(f) = next else { return }
+    let serial = s.seat.serial_for(f.client)
+    for d in s.data.devices.clone() {
+        if d.client != f.client { continue }
+        let device = bloodward.wl.WlDataDevice { raw: d.raw }
+        let offer: Option<bloodward.wl.WlDataOffer> = if drag.source is .Some(src) { s.data.make_offer(device, src, .Hovering(Wish {})) } else { .None }
+        if offer is .Some(o) && drag.source is .Some(src) {
+            if s.data.use_of(src.raw) is .Drag(allowed) { o.send_source_actions(allowed) }
+            s.data.negotiate(o)
+        }
+        device.send_enter(serial, f.surface, bloodward.wayland.seat.fixed(x), bloodward.wayland.seat.fixed(y), offer)
+    }
+}
+
+/// Takes the drag off its focus. What was agreed there is void, but a dropped offer lives on.
+priv fn leave(mut s: bloodward.wayland.State, drag: Drag) needs { bloodward.wl.Shim } {
+    let .Some(f) = drag.focus else { return }
+    s.data.offers.retain { _, o => !(o.kind is .Hovering(_)) }
+    for d in s.data.devices { if d.client == f.client { bloodward.wl.WlDataDevice { raw: d.raw }.send_leave() } }
+    let .Some(src) = drag.source else { return }
+    if s.data.offers.values_view().to_vec().any({ o => o.source == src }) { return }
+    let _ = s.data.sources.modify(src.raw) { it => it.told = 0 }
+}
+
+pub fn motion(s: bloodward.wayland.State, time: u32, x: f64, y: f64) needs { bloodward.wl.Shim } {
+    let .Some(drag) = s.data.drag else { return }
+    let .Some(f) = drag.focus else { return }
+    if bloodward.wayland.seat.admit(s, f.surface) is .None { return } // the session was locked since
+    for d in s.data.devices { if d.client == f.client { bloodward.wl.WlDataDevice { raw: d.raw }.send_motion(time, bloodward.wayland.seat.fixed(x), bloodward.wayland.seat.fixed(y)) } }
+}
+
+/// The grip let go: drops on the first device of the focus that agreed to take the data, and
+/// cancels if none did. `leave` then makes the other offers inert. wlroots drops on every device,
+/// but the source hears of one action only, so two could copy and move the same data.
+/// ref: wlroots/types/data_device/wlr_drag.c:drag_handle_pointer_button, drag_drop
+pub fn release(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
+    let .Some(Drag { source: .Some(source), focus: .Some(f), .. }) = s.data.drag else { abort(mut s); return }
+    let offers = s.data.offers.values_view().to_vec()
+    let taker = offers.find_index { o => o.kind is .Hovering(_) && o.agreed() }
+    if bloodward.wayland.seat.admit(s, f.surface) is .None { taker = .None }
+    let .Some(i) = taker else { abort(mut s); return }
+    let Offer { device, action, .. } = offers[i]
+    s.data.offers.for_each_mut(|_, mut o| if o.kind is .Hovering(wish) && o.device == device { o.kind = .Dropped(wish) })
+    s.data.tell(source, action)
+    bloodward.wl.WlDataDevice { raw: device }.send_drop()
+    source.send_dnd_drop_performed()
+    end_drag(mut s)
+}
+
+/// Gives the drag up. Before version 3, `cancelled` was for selections only.
+pub fn abort(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
+    let .Some(drag) = s.data.drag else { return }
+    let .Some(source) = drag.source else { end_drag(mut s); return }
+    if bloodward.wl.Shim.version(source.raw) >= ACTIONS_SINCE { cancel(mut s, source) } else { spend(mut s, source) }
+}
+
+priv fn end_drag(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
+    let .Some(drag) = s.data.drag else { return }
+    s.data.drag = .None
+    leave(mut s, drag)
+}
+
+// Requests on an offer
+
+/// The action for a transfer: the target's favourite if the source allows it, else the first that
+/// both allow.
+/// ref: wlroots/types/data_device/wlr_data_offer.c:data_offer_choose_action
+priv fn choose(allowed: u32, wish: Wish) -> u32 {
+    let both = allowed & wish.actions
+    if wish.preferred & both != 0 { return wish.preferred }
+    for action in [COPY, MOVE, ASK] { if both & action != 0 { return action } }
+    0
+}
+
+/// Settles the action after the target's wish changed, and tells both sides if it is a new one.
+/// ref: wlroots/types/data_device/wlr_data_offer.c:data_offer_update_action
+priv fn State.negotiate(mut d: State, me: bloodward.wl.WlDataOffer) needs { bloodward.wl.Shim } {
+    let .Some(offer) = d.offers.get_cloned(me.raw) else { return }
+    let (.Hovering(wish) | .Dropped(wish)) = offer.kind else { return }
+    let .Drag(allowed) = d.use_of(offer.source.raw) else { return }
+    let action = choose(allowed, if offer.version >= ACTIONS_SINCE { wish } else { Wish { actions: COPY } })
+    if offer.action == action { return }
+    d.offers.insert(me.raw, Offer { action, ..offer })
+    d.tell(offer.source, action)
+    me.send_action(action)
+}
+priv fn State.tell(mut d: State, source: bloodward.wl.WlDataSource, action: u32) needs { bloodward.wl.Shim } {
+    if d.sources.get_view(source.raw) is .Some(src) && src.told == action { return }
+    let _ = d.sources.modify(source.raw) { src => src.told = action }
+    source.send_action(action)
+}
+
+/// ref: wlroots/types/data_device/wlr_data_offer.c:data_offer_handle_set_actions
+priv fn bad_actions(kind: OfferKind, wish: Wish) -> Option<(u32, std.ffi.CStr)> {
+    if wish.actions & ~(COPY | MOVE | ASK) != 0 { return .Some((bloodward.wl.WL_DATA_OFFER_ERROR_INVALID_ACTION_MASK, c"invalid action mask")) }
+    let single = wish.preferred == 0 || wish.preferred == COPY || wish.preferred == MOVE || wish.preferred == ASK
+    if !single || wish.preferred & ~wish.actions != 0 { return .Some((bloodward.wl.WL_DATA_OFFER_ERROR_INVALID_ACTION, c"invalid preferred action")) }
+    if kind is .Selection { .Some((bloodward.wl.WL_DATA_OFFER_ERROR_INVALID_OFFER, c"set_actions is for drag-and-drop offers")) } else { .None }
+}
+
+/// Whether a target may say that it has all it wants: after the drop, with a type accepted and a
+/// real action agreed on.
+/// ref: wlroots/types/data_device/wlr_data_offer.c:data_offer_handle_finish
+priv fn Offer.can_finish(o: Offer) -> bool { o.kind is .Dropped(_) && o.accepted && (o.action == COPY || o.action == MOVE) }
+
+pub fn on_offer(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlDataOffer, move req: bloodward.wl.WlDataOfferRequest) needs { bloodward.wl.Shim, std.os.Libc } {
+    let known = s.data.offers.get_cloned(me.raw)
+    if req is .Receive { mime_type, fd } {
+        if known is .Some(offer) && bloodward.wayland.seat.serves(s, client) { offer.source.send_send(mime_type, fd) } // libwayland sends a duplicate
+        std.os.close_quiet(std.os.from_raw(fd))
+        return
+    }
+    if req is .Destroy { bloodward.wl.Shim.destroy(me.raw); return }
+    let .Some(offer) = known else { return }
+    match move req {
+        .Accept { mime_type, .. } => {
+            if offer.kind is .Selection { return }
+            offer.source.send_target(mime_type)
+            s.data.offers.insert(me.raw, Offer { accepted: mime_type is .Some(_), ..offer })
+        },
+        .SetActions { dnd_actions, preferred_action } => {
+            let wish = Wish { actions: dnd_actions, preferred: preferred_action }
+            if bad_actions(offer.kind, wish) is .Some((code, why)) { bloodward.wayland.reject(mut s, client, me.raw, code, why); return }
+            s.data.offers.insert(me.raw, Offer { kind: if offer.kind is .Dropped(_) { .Dropped(wish) } else { .Hovering(wish) }, ..offer })
+            s.data.negotiate(me)
+        },
+        .Finish => {
+            if !offer.can_finish() { bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_DATA_OFFER_ERROR_INVALID_FINISH, c"premature finish"); return }
+            offer.source.send_dnd_finished()
+            spend(mut s, offer.source)
+        },
+        .Receive { .. } | .Destroy => {} // handled above
+    }
+}
+
+// Lifetimes
+
 pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
-    if iface == bloodward.wl.WL_DATA_SOURCE { let _ = s.data.sources.remove(raw) }
+    if iface == bloodward.wl.WL_DATA_DEVICE {
+        s.data.devices.retain { d => d.raw != raw }
+        s.data.offers.retain { _, o => o.device != raw || !(o.kind is .Hovering(_)) } // nothing can drop there now
+    }
+    if iface == bloodward.wl.WL_DATA_SOURCE { spend(mut s, .{ raw }); let _ = s.data.sources.remove(raw) }
+    if iface == bloodward.wl.WL_DATA_OFFER && s.data.offers.remove(raw) is .Some(offer) && offer.kind is .Dropped(_) {
+        // A target older than `finish` says it is done by destroying the offer. A newer one gave up.
+        // ref: wlroots/types/data_device/wlr_data_offer.c:data_offer_destroy
+        if offer.version < ACTIONS_SINCE { offer.source.send_dnd_finished(); spend(mut s, offer.source) } else { cancel(mut s, offer.source) }
+    }
+}
+
+pub fn surface_gone(mut s: bloodward.wayland.State, surface: bloodward.wl.WlSurface) needs { bloodward.wl.Shim } {
+    let .Some(drag) = s.data.drag else { return }
+    if drag.icon == .Some(surface) { s.data.drag = .Some(Drag { icon: .None, ..drag }) }
+    if drag.focus is .Some(f) && f.surface == surface { hover(mut s, .None, 0.0, 0.0) }
+}
+
+/// A drag with a source already ended with that source.
+pub fn client_gone(mut s: bloodward.wayland.State, client: u64) needs { bloodward.wl.Shim } {
+    if s.data.drag is .Some(d) && d.client == client { end_drag(mut s) }
 }
 
 test "a data source is for a drag or a selection, not both" {
     let d = State.new()
-    assert d.set_actions(1, 3)
-    assert !d.set_actions(1, 3)
-    assert !d.select(.Some(.{ raw: 1 }))
-    assert d.select(.Some(.{ raw: 2 }))
-    assert !d.set_actions(2, 1)
+    for raw in 1..5u64 { d.sources.insert(raw, Source {}) }
+    assert d.set_actions(1, COPY | MOVE) && !d.set_actions(1, COPY)
+    assert d.use_of(1) == .DragActions(COPY | MOVE)
+    d.set_use(2, .Selection)
+    assert !d.set_actions(2, COPY)
     assert !d.set_actions(3, 8)
-    assert d.set_actions(4, 0) && !d.select(.Some(.{ raw: 4 })) // A valid zero mask still designates a drag source.
-    assert d.select(.None)
+    assert d.set_actions(4, 0) && d.use_of(4) == .DragActions(0) // a zero mask still means a drag
+    d.set_use(1, .Spent)
+    assert d.set_actions(1, 8) && d.use_of(1) == .Spent // an inert source takes anything
 }
-test "a rejected drag cancels its source once and makes it inert" {
-    let d = State.new()
-    assert d.set_actions(1, 3)
-    assert d.cancel(1)
-    assert !d.cancel(1)
-    assert d.set_actions(1, 8)
-    assert d.select(.Some(.{ raw: 1 }))
+test "a drag settles on an action both sides allow" {
+    assert choose(COPY | MOVE, Wish { actions: COPY | MOVE, preferred: MOVE }) == MOVE
+    assert choose(COPY | MOVE, Wish { actions: COPY | MOVE }) == COPY
+    assert choose(MOVE, Wish { actions: COPY | MOVE, preferred: COPY }) == MOVE
+    assert choose(MOVE, Wish { actions: COPY }) == 0
+    assert bad_actions(.Hovering(Wish {}), Wish { actions: 8 }) is .Some(_)
+    assert bad_actions(.Hovering(Wish {}), Wish { actions: COPY, preferred: MOVE }) is .Some(_)
+    assert bad_actions(.Hovering(Wish {}), Wish { actions: 3, preferred: 3 }) is .Some(_)
+    assert bad_actions(.Selection, Wish { actions: COPY }) is .Some(_)
+    assert bad_actions(.Dropped(Wish {}), Wish { actions: COPY, preferred: COPY }) is .None
 }

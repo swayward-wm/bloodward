@@ -1,27 +1,29 @@
 namespace bloodward.wayland.subcompositor
 
+/// Whether a commit waits for the parent's. A desynchronized child still waits while any of its
+/// ancestors is synchronized.
+@derive(Copy, Eq) enum Mode { Sync, Desync }
 @derive(Copy)
-priv struct Link { id: u64, parent: u64, sync: bool }
-@derive(Copy)
-priv struct Place { surface: u64, x: i32, y: i32 }
-priv struct Stack { pending: Vec<Place>, cached: Option<Vec<Place>>, current: Vec<Place> }
+priv struct Link { id: u64, parent: u64, mode: Mode }
+/// A surface and where it sits: relative to its parent in a `Stack`, to the root in `layers`.
+@derive(Copy, Eq, Show)
+pub struct Place { pub surface: u64, pub x: i32, pub y: i32 }
+priv struct Stack { pending: Vec<Place>, current: Vec<Place> } // commits that wait carry their own order
 
 pub struct State {
     links: Map<u64, Link> // child -> live relation
     children: Map<u64, u64> // role object -> child
-    roles: Map<u64, u64> // child -> most recent role object, possibly destroyed
     stacks: Map<u64, Stack> // parent is a marker between the below and above children
 }
-pub fn State.new() -> State { State { links: Map.new(), children: Map.new(), roles: Map.new(), stacks: Map.new() } }
+pub fn State.new() -> State { State { links: Map.new(), children: Map.new(), stacks: Map.new() } }
 
 pub fn advertise() needs { bloodward.wl.Shim } { let _ = bloodward.wl.Shim.global(bloodward.wl.WL_SUBCOMPOSITOR, 1, 0) }
 
-pub fn on_subcompositor(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlSubcompositor, move req: bloodward.wl.WlSubcompositorRequest) needs { bloodward.wl.Shim } {
+pub fn on_subcompositor(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlSubcompositor, move req: bloodward.wl.WlSubcompositorRequest) needs { bloodward.wl.Shim, std.os.Libc } {
     match req {
         .Destroy => bloodward.wl.Shim.destroy(me.raw),
         .GetSubsurface { id, surface, parent } => {
-            let role = s.subsurfaces.roles.get_cloned(surface.raw) ?? 0
-            if bloodward.wl.Shim.version(role) != 0 || bloodward.wl.Shim.version(surface.raw) == 0 {
+            if s.subsurfaces.links.contains(surface.raw) || !bloodward.wayland.compositor.take_role(mut s, surface.raw, .Subsurface) {
                 bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE, c"surface cannot take a subsurface role")
                 return
             }
@@ -30,22 +32,21 @@ pub fn on_subcompositor(mut s: bloodward.wayland.State, client: u64, me: bloodwa
                 let .Some(link) = s.subsurfaces.links.get_cloned(ancestor) else { break }
                 ancestor = link.parent
             }
-            if ancestor == surface.raw || bloodward.wl.Shim.version(parent.raw) == 0 {
+            if ancestor == surface.raw || bloodward.wayland.compositor.client_of(s.surfaces, parent.raw) is .None {
                 bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_SUBCOMPOSITOR_ERROR_BAD_PARENT, c"invalid subsurface parent")
                 return
             }
-            let _ = s.subsurfaces.roles.put(surface.raw, id.raw)
-            let _ = s.subsurfaces.links.put(surface.raw, Link { id: id.raw, parent: parent.raw, sync: true })
+            let _ = s.subsurfaces.links.put(surface.raw, Link { id: id.raw, parent: parent.raw, mode: .Sync })
             let _ = s.subsurfaces.children.put(id.raw, surface.raw)
             let marker = Place { surface: parent.raw, x: 0, y: 0 }
-            let stack = s.subsurfaces.stacks.remove(parent.raw) ?? Stack { pending: [marker], cached: .None, current: [marker] }
+            let stack = s.subsurfaces.stacks.remove(parent.raw) ?? Stack { pending: [marker], current: [marker] }
             stack.pending.push(Place { surface: surface.raw, x: 0, y: 0 })
             let _ = s.subsurfaces.stacks.put(parent.raw, move stack)
         },
     }
 }
 
-pub fn on_subsurface(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlSubsurface, move req: bloodward.wl.WlSubsurfaceRequest) needs { bloodward.wl.Shim } {
+pub fn on_subsurface(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlSubsurface, move req: bloodward.wl.WlSubsurfaceRequest) needs { bloodward.wl.Shim, std.os.Libc } {
     if req is .Destroy {
         bloodward.wl.Shim.destroy(me.raw)
         detach_role(mut s, me.raw)
@@ -56,9 +57,9 @@ pub fn on_subsurface(mut s: bloodward.wayland.State, client: u64, me: bloodward.
     if link.id != me.raw { return }
     match req {
         .SetSync | .SetDesync => {
-            let sync = req is .SetSync
-            let _ = s.subsurfaces.links.put(child, Link { id: me.raw, parent: link.parent, sync })
-            if !sync && !synchronized(s.subsurfaces, child) { apply_tree(mut s, child, true) }
+            let mode = if req is .SetSync { Mode.Sync } else { Mode.Desync }
+            s.subsurfaces.links.insert(child, Link { mode, ..link })
+            if !synchronized(s.subsurfaces, child) { unlock(mut s, child) }
         },
         _ => {
             let .Some(stack) = s.subsurfaces.stacks.remove(link.parent) else { return }
@@ -93,74 +94,239 @@ priv fn edit_stack(mut list: Vec<Place>, child: u64, req: bloodward.wl.WlSubsurf
 priv fn synchronized(s: State, surface: u64) -> bool {
     let child = surface
     while s.links.get_cloned(child) is .Some(link) {
-        if link.sync { return true }
+        if link.mode == .Sync { return true }
         child = link.parent
     }
     false
 }
 
-pub fn commit(mut s: bloodward.wayland.State, surface: u64) needs { bloodward.wl.Shim } {
-    if s.subsurfaces.stacks.remove(surface) is .Some(stack) {
-        stack.cached = .Some(stack.pending.clone())
-        let _ = s.subsurfaces.stacks.put(surface, move stack)
-    }
-    if !synchronized(s.subsurfaces, surface) { apply_tree(mut s, surface, false) }
+/// Whose commit a surface's own waits for, if it is synchronized.
+pub fn holder(s: State, surface: u64) -> Option<u64> {
+    if !synchronized(s, surface) { return .None }
+    if s.links.get_cloned(surface) is .Some(link) { .Some(link.parent) } else { .None }
+}
+/// The order that a commit of this surface makes current, and then does.
+pub fn order_of(s: State, surface: u64) -> Option<Vec<Place>> { if s.stacks.get_view(surface) is .Some(stack) { .Some(stack.pending.clone()) } else { .None } }
+pub fn restack(mut s: State, surface: u64, list: Vec<Place>) { let _ = s.stacks.modify(surface) { stack => stack.current = list.clone() } }
+
+/// The live children of a surface, in no order that matters.
+priv fn children_of(s: State, surface: u64) -> Vec<u64> {
+    let .Some(stack) = s.stacks.get_view(surface) else { return [] }
+    let out: Vec<u64> = []
+    for place in stack.pending { if place.surface != surface { out.push(place.surface) } }
+    out
 }
 
-// A synchronized ancestor forces its descendants to latch too. Use a worklist rather
-// than recursing down a client-controlled tree. On desync, visit newly unlocked branches.
-priv fn apply_tree(mut s: bloodward.wayland.State, root: u64, unlock: bool) needs { bloodward.wl.Shim } {
-    let todo: Vec<(u64, bool)> = [(root, false)]
-    while todo.try_pop() is .Some((parent, forced)) {
-        let committed = bloodward.wayland.compositor.apply_cached(mut s.surfaces, parent)
-        if s.subsurfaces.stacks.remove(parent) is .Some(stack) {
-            if move stack.cached is .Some(list) { stack.current = move list }
-            stack.cached = .None
-            for place in stack.pending {
-                if s.subsurfaces.links.get_cloned(place.surface) is .Some(link) && link.parent == parent {
-                    let latch = forced || (committed && link.sync)
-                    if latch || (unlock && !link.sync) { todo.push((place.surface, latch)) }
-                }
-            }
-            let _ = s.subsurfaces.stacks.put(parent, move stack)
+/// A commit takes along what its descendants committed before it, and nothing later: each of their
+/// commits waits for one named ancestor, and moves up when that one commits. Use a worklist rather
+/// than recursing down a client-controlled tree.
+/// ref: wlroots/types/wlr_subcompositor.c:subsurface_handle_parent_commit
+pub fn commit(mut s: bloodward.wayland.State, surface: u64) needs { bloodward.wl.Shim, std.os.Libc } {
+    let by = holder(s.subsurfaces, surface)
+    let todo = children_of(s.subsurfaces, surface)
+    while todo.try_pop() is .Some(child) {
+        bloodward.wayland.compositor.pass_on(mut s, child, surface, by)
+        todo.append_move(children_of(s.subsurfaces, child))
+    }
+}
+
+/// `root` no longer waits for an ancestor, and neither do the desynchronized branches below it.
+/// Applies what only those ancestors held back.
+/// ref: wlroots/types/wlr_subcompositor.c:subsurface_handle_set_desync
+priv fn unlock(mut s: bloodward.wayland.State, root: u64) needs { bloodward.wl.Shim, std.os.Libc } {
+    // Each surface comes with its nearest free ancestor, or itself. `bound` has those still waiting.
+    let (todo, bound, at) = ([(root, root)].to_vec(), Set.new<u64>(), 0u64)
+    while at < todo.len() {
+        let (surface, free) = todo[at]
+        at += 1
+        bloodward.wayland.compositor.settle(mut s, surface, { by => by == free || bound.contains(by) })
+        for child in children_of(s.subsurfaces, surface) {
+            if surface == free && s.subsurfaces.links.get_cloned(child) is .Some(link) && link.mode == .Desync { todo.push((child, child)) }
+            else { let _ = bound.insert(child); todo.push((child, free)) }
         }
     }
+}
+
+@derive(Copy) enum Visit { Expand(Place), Emit(Place) }
+
+/// Every surface that a root shows, itself included, from the bottom up. A subsurface without a
+/// buffer hides its whole subtree.
+/// ref: wlroots/types/wlr_subcompositor.c:subsurface_consider_map
+pub fn layers(s: bloodward.wayland.State, root: u64) -> Vec<Place> {
+    let (out, todo) = (Vec.new<Place>(), Vec.new<Visit>())
+    todo.push(.Expand(Place { surface: root, x: 0, y: 0 }))
+    while todo.try_pop() is .Some(visit) {
+        match visit {
+            .Emit(p) => out.push(p),
+            .Expand(p) => {
+                if bloodward.wayland.compositor.shown(s.surfaces, p.surface) is .None { continue }
+                let .Some(stack) = s.subsurfaces.stacks.get_view(p.surface) else { out.push(p); continue }
+                for i in 0..stack.current.len() {
+                    let q = stack.current[stack.current.len() - 1 - i]
+                    let at = Place { surface: q.surface, x: p.x.saturating_add(q.x), y: p.y.saturating_add(q.y) }
+                    todo.push(if q.surface == p.surface { .Emit(at) } else { .Expand(at) })
+                }
+            },
+        }
+    }
+    out
+}
+
+/// The topmost surface of a tree that takes input at a point, and that point within it.
+/// ref: wlroots/types/wlr_compositor.c:wlr_surface_surface_at
+pub fn surface_at(s: bloodward.wayland.State, root: u64, x: f64, y: f64) -> Option<(bloodward.wl.WlSurface, f64, f64)> {
+    let all = layers(s, root)
+    while all.try_pop() is .Some(p) {
+        let (sx, sy) = (x - p.x.to_f64(), y - p.y.to_f64())
+        if bloodward.wayland.compositor.takes_input(s, p.surface, sx, sy) { return .Some((.{ raw: p.surface }, sx, sy)) }
+    }
+    .None
 }
 
 priv fn remove_place(mut list: Vec<Place>, surface: u64) {
     if index_of(list, surface) is .Some(i) { let _ = list.try_remove(i) }
 }
 
-priv fn detach(mut s: bloodward.wayland.State, child: u64) needs { bloodward.wl.Shim } {
+priv fn detach(mut s: bloodward.wayland.State, child: u64) needs { bloodward.wl.Shim, std.os.Libc } {
     let .Some(link) = s.subsurfaces.links.remove(child) else { return }
     if s.subsurfaces.stacks.remove(link.parent) is .Some(stack) {
         remove_place(mut stack.pending, child)
         remove_place(mut stack.current, child)
-        if move stack.cached is .Some(list) {
-            remove_place(mut list, child)
-            stack.cached = .Some(move list)
-        } else { stack.cached = .None }
         let _ = s.subsurfaces.stacks.put(link.parent, move stack)
     }
-    apply_tree(mut s, child, true)
+    bloodward.wayland.compositor.drop_child(mut s.surfaces, link.parent, child)
+    unlock(mut s, child)
 }
 
-pub fn surface_gone(mut s: bloodward.wayland.State, raw: u64) needs { bloodward.wl.Shim } {
-    let _ = s.subsurfaces.roles.remove(raw)
+pub fn surface_gone(mut s: bloodward.wayland.State, raw: u64) needs { bloodward.wl.Shim, std.os.Libc } {
     detach(mut s, raw)
     if s.subsurfaces.stacks.remove(raw) is .Some(stack) {
         for place in stack.pending { if place.surface != raw { detach(mut s, place.surface) } }
     }
 }
 
-priv fn detach_role(mut s: bloodward.wayland.State, raw: u64) needs { bloodward.wl.Shim } {
+priv fn detach_role(mut s: bloodward.wayland.State, raw: u64) needs { bloodward.wl.Shim, std.os.Libc } {
     let .Some(child) = s.subsurfaces.children.get_cloned(raw) else { return }
     if s.subsurfaces.links.get_cloned(child) is .Some(link) && link.id == raw { detach(mut s, child) }
 }
 
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim, std.os.Libc } {
     if iface == bloodward.wl.WL_SUBSURFACE {
         detach_role(mut s, raw)
         let _ = s.subsurfaces.children.remove(raw)
     }
+}
+
+/// Names the visible tree of surface 1 from the bottom up.
+priv fn order(s: bloodward.wayland.State) -> Vec<u64> { layers(s, 1).map { p => p.surface } }
+priv fn show(mut s: bloodward.wayland.State, raw: u64, buffer: u64) needs { bloodward.wl.Shim, std.os.Libc } {
+    bloodward.wayland.compositor.on_surface(mut s, 9, .{ raw }, .Attach { buffer: .Some(.{ raw: buffer }), x: 0, y: 0 })
+    bloodward.wayland.compositor.on_surface(mut s, 9, .{ raw }, .Commit)
+}
+
+/// Surfaces 1 to 4, where 2 and 3 are children of 1 through the objects 12 and 13, and 4 is a
+/// child of 2 through 14. Buffers 21 and 22 measure 8x8 and 4x4.
+priv fn family() -> bloodward.wayland.State needs { bloodward.wl.Shim, std.os.Libc } {
+    let s = bloodward.wayland.State.new(false)
+    for raw in 1..5u64 { bloodward.wayland.compositor.on_compositor(mut s, 9, .{ raw: 30 }, .CreateSurface { id: .{ raw } }) }
+    for (raw, size) in [(21u64, 8i32), (22, 4)] { s.shm.buffers.insert(raw, .{ pool: 0, offset: 0, layout: .{ width: size, height: size, stride: size * 4, format: .Argb8888 }, object: .Alive }) }
+    for (child, parent) in [(2u64, 1u64), (3, 1), (4, 2)] { on_subcompositor(mut s, 9, .{ raw: 31 }, .GetSubsurface { id: .{ raw: 10 + child }, surface: .{ raw: child }, parent: .{ raw: parent } }) }
+    s
+}
+priv fn width(s: bloodward.wayland.State, raw: u64) -> Option<i32> { if bloodward.wayland.compositor.buffer_size(s, raw) is .Some((w, _)) { .Some(w) } else { .None } }
+
+test "subsurface stacking and position wait for the parent's commit" {
+    provide { bloodward.wl.Shim, std.os.Libc } {
+        let s = family()
+        for raw in [4u64, 2, 3] { show(mut s, raw, 22) }
+        show(mut s, 1, 21)
+        assert order(s) == [1, 2, 4, 3]
+        on_subsurface(mut s, 9, .{ raw: 13 }, .PlaceBelow { sibling: .{ raw: 1 } })
+        on_subsurface(mut s, 9, .{ raw: 12 }, .SetPosition { x: 2, y: 3 })
+        on_subsurface(mut s, 9, .{ raw: 14 }, .SetPosition { x: 1, y: 1 })
+        bloodward.wayland.compositor.on_surface(mut s, 9, .{ raw: 2 }, .Commit)
+        assert order(s) == [1, 2, 4, 3]
+        bloodward.wayland.compositor.on_surface(mut s, 9, .{ raw: 1 }, .Commit)
+        assert order(s) == [3, 1, 2, 4]
+        assert layers(s, 1)[3] == Place { surface: 4, x: 3, y: 4 }
+        assert surface_at(s, 1, 4.0, 5.0) is .Some((top, x, _)) && top.raw == 4 && x == 1.0
+        on_subsurface(mut s, 9, .{ raw: 13 }, .PlaceAbove { sibling: .{ raw: 2 } })
+        bloodward.wayland.compositor.on_surface(mut s, 9, .{ raw: 1 }, .Commit)
+        assert order(s) == [1, 2, 4, 3]
+        bloodward.wayland.compositor.on_surface(mut s, 9, .{ raw: 2 }, .Attach { buffer: .None, x: 0, y: 0 })
+        bloodward.wayland.compositor.on_surface(mut s, 9, .{ raw: 2 }, .Commit)
+        bloodward.wayland.compositor.on_surface(mut s, 9, .{ raw: 1 }, .Commit)
+        assert order(s) == [1, 3] // 4 went with its parent
+    }
+}
+test "subsurface commits apply at once only when no ancestor is synchronized" {
+    provide { bloodward.wl.Shim, std.os.Libc } {
+        let s = family()
+        show(mut s, 2, 22)
+        assert width(s, 2) is .None
+        show(mut s, 1, 21)
+        assert width(s, 2) == .Some(4)
+        on_subsurface(mut s, 9, .{ raw: 14 }, .SetDesync)
+        show(mut s, 4, 22)
+        assert width(s, 4) is .None // 2 is still synchronized
+        on_subsurface(mut s, 9, .{ raw: 12 }, .SetDesync)
+        assert width(s, 4) == .Some(4)
+        show(mut s, 4, 21)
+        assert width(s, 4) == .Some(8)
+        on_subsurface(mut s, 9, .{ raw: 14 }, .SetSync)
+        show(mut s, 4, 22)
+        assert width(s, 4) == .Some(8)
+        bloodward.wayland.compositor.on_surface(mut s, 9, .{ raw: 2 }, .Commit)
+        assert width(s, 4) == .Some(4)
+    }
+}
+/// Commits surface `raw` with nothing new of its own.
+priv fn poke(mut s: bloodward.wayland.State, raw: u64) needs { bloodward.wl.Shim, std.os.Libc } { bloodward.wayland.compositor.on_surface(mut s, 9, .{ raw }, .Commit) }
+
+test "subsurface commits reach the root only through each parent's own commit" {
+    provide { bloodward.wl.Shim, std.os.Libc } {
+        let s = family() // 4 is in 2, which is in 1
+        bloodward.wayland.compositor.on_compositor(mut s, 9, .{ raw: 30 }, .CreateSurface { id: .{ raw: 5 } })
+        on_subcompositor(mut s, 9, .{ raw: 31 }, .GetSubsurface { id: .{ raw: 15 }, surface: .{ raw: 5 }, parent: .{ raw: 4 } })
+        show(mut s, 5, 22); show(mut s, 4, 22); show(mut s, 2, 22); show(mut s, 1, 21)
+        assert order(s) == [1, 2, 4, 5] && width(s, 4) == .Some(4)
+        // 4 moves on, but 2 has not committed since.
+        show(mut s, 5, 21); show(mut s, 4, 21)
+        on_subsurface(mut s, 9, .{ raw: 14 }, .SetPosition { x: 7, y: 0 })
+        poke(mut s, 1)
+        assert width(s, 4) == .Some(4) && width(s, 5) == .Some(4)
+        poke(mut s, 2) // takes the 8x8 commits of 4 and 5, and the move
+        show(mut s, 5, 22); show(mut s, 4, 22) // too late for that
+        on_subsurface(mut s, 9, .{ raw: 14 }, .SetPosition { x: 9, y: 0 })
+        poke(mut s, 1)
+        assert width(s, 4) == .Some(8) && width(s, 5) == .Some(8)
+        assert layers(s, 1)[2] == Place { surface: 4, x: 7, y: 0 }
+        poke(mut s, 1)
+        assert width(s, 4) == .Some(8)
+        // 5 is ahead of 4, and 4 of 2: each step moves up by one.
+        show(mut s, 5, 21)
+        poke(mut s, 2); poke(mut s, 1)
+        assert width(s, 4) == .Some(4) && width(s, 5) == .Some(4) && layers(s, 1)[2].x == 9
+        poke(mut s, 4); poke(mut s, 2); poke(mut s, 1)
+        assert width(s, 5) == .Some(8)
+        // Once 2 is free, what it committed shows, but what it has not yet taken still waits.
+        show(mut s, 4, 21); poke(mut s, 2); show(mut s, 4, 22)
+        on_subsurface(mut s, 9, .{ raw: 12 }, .SetDesync)
+        assert width(s, 4) == .Some(8)
+        on_subsurface(mut s, 9, .{ raw: 14 }, .Destroy) // no parent, so nothing to wait for
+        assert width(s, 4) == .Some(4) && order(s) == [1, 2]
+        for raw in [5u64, 4, 2, 3, 1] { bloodward.wayland.compositor.gone(mut s, bloodward.wl.WL_SURFACE, raw) }
+        assert !bloodward.wayland.compositor.holds(s.surfaces, 21) && !bloodward.wayland.compositor.holds(s.surfaces, 22)
+    }
+}
+test "a subsurface is placed only next to its parent or a sibling" {
+    let places = [Place { surface: 1, x: 0, y: 0 }, .{ surface: 2, x: 0, y: 0 }, .{ surface: 3, x: 5, y: 5 }]
+    let list = places.to_vec()
+    for stranger in [2u64, 4, 99] { // itself, a nephew, and no relation
+        assert !edit_stack(mut list, 2, .PlaceAbove { sibling: .{ raw: stranger } })
+        assert !edit_stack(mut list, 2, .PlaceBelow { sibling: .{ raw: stranger } })
+        assert list == places.to_vec()
+    }
+    assert edit_stack(mut list, 2, .PlaceAbove { sibling: .{ raw: 3 } }) && list[2].surface == 2
+    assert edit_stack(mut list, 2, .PlaceBelow { sibling: .{ raw: 1 } }) && list[0].surface == 2
 }

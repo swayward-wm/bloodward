@@ -1,6 +1,119 @@
 namespace bloodward.wayland.touch
 
+/// A finger on a surface. It stays with that surface until it is lifted. Only the `wl_touch`
+/// objects that got its `down` hear the rest of it.
+struct Point { id: i32, focus: bloodward.wayland.seat.Focus, x: f64, y: f64, heard: Vec<u64> }
+/// The first finger down. Its serial lets the client start a drag.
+@derive(Copy) struct Grab { id: i32, serial: u32 }
+
+pub struct State {
+    objects: Vec<bloodward.wayland.seat.Object> = []
+    points: Vec<Point> = []
+    grab: Option<Grab> = .None
+    /// The `wl_touch` objects that got an event since the last frame.
+    unframed: Vec<u64> = []
+}
+pub fn State.new() -> State { State {} }
+
+/// A new `wl_touch` hears of later fingers only.
+pub fn create(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlTouch) { s.touch.objects.push(.{ raw: me.raw, client }) }
 pub fn request(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlTouch, move req: bloodward.wl.WlTouchRequest) needs { bloodward.wl.Shim } {
     match req { .Release => bloodward.wl.Shim.destroy(me.raw) }
 }
-pub fn gone(mut s: bloodward.wayland.State, raw: u64) needs { bloodward.wl.Shim } {}
+pub fn gone(mut s: bloodward.wayland.State, raw: u64) {
+    s.touch.objects.retain { t => t.raw != raw }
+    s.touch.unframed.retain { t => t != raw }
+    for p in mut s.touch.points { p.heard.retain { t => t != raw } }
+}
+
+/// The finger that drags, if one does.
+priv fn dragging(s: bloodward.wayland.State) -> Option<i32> { if s.data.drag is .Some(d) && d.grip is .Finger(id) { .Some(id) } else { .None } }
+
+/// Puts a finger on `surface`. False if its client does not take touch or may not have input;
+/// Sway then moves the pointer instead. A drag by a finger swallows further ones.
+/// ref: wlroots/types/seat/wlr_seat_touch.c:wlr_seat_touch_notify_down
+pub fn down(mut s: bloodward.wayland.State, time: u32, id: i32, surface: bloodward.wl.WlSurface, x: f64, y: f64) -> bool needs { bloodward.wl.Shim } {
+    if dragging(s) is .Some(_) { return true }
+    let .Some(focus) = bloodward.wayland.seat.admit(s, surface) else { return false }
+    let heard: Vec<u64> = []
+    for t in s.touch.objects { if t.client == focus.client { heard.push(t.raw) } }
+    if heard.is_empty() { return false }
+    let serial = s.seat.serial_for(focus.client)
+    for raw in heard { bloodward.wl.WlTouch { raw }.send_down(serial, time, surface, id, bloodward.wayland.seat.fixed(x), bloodward.wayland.seat.fixed(y)) }
+    note(mut s.touch.unframed, heard)
+    s.touch.points.push(Point { id, focus, x, y, heard: move heard })
+    if s.touch.points.len() == 1 { s.touch.grab = .Some(Grab { id, serial }) }
+    true
+}
+
+/// The index of a finger. Cancels its client's touches first if the session was locked since.
+priv fn find(mut s: bloodward.wayland.State, id: i32) -> Option<u64> needs { bloodward.wl.Shim } {
+    let .Some(i) = s.touch.points.find_index { p => p.id == id } else { return .None }
+    if s.lock_gate.accepts_focus(s.touch.points[i].focus.surface) { return .Some(i) }
+    cancel(mut s, id)
+    .None
+}
+
+/// Moves a finger, in the coordinates of the surface it went down on. For the finger that drags,
+/// they are those of the surface that `data_device.hover` named last.
+pub fn motion(mut s: bloodward.wayland.State, time: u32, id: i32, x: f64, y: f64) needs { bloodward.wl.Shim } {
+    let .Some(i) = find(mut s, id) else { return }
+    if dragging(s) is .Some(grip) {
+        if grip == id { bloodward.wayland.data_device.motion(s, time, x, y) }
+        return
+    }
+    s.touch.points[i].x = x; s.touch.points[i].y = y
+    for raw in s.touch.points[i].heard { bloodward.wl.WlTouch { raw }.send_motion(time, id, bloodward.wayland.seat.fixed(x), bloodward.wayland.seat.fixed(y)) }
+    note(mut s.touch.unframed, s.touch.points[i].heard)
+}
+
+pub fn up(mut s: bloodward.wayland.State, time: u32, id: i32) needs { bloodward.wl.Shim } {
+    let .Some(i) = find(mut s, id) else { return }
+    let .Some(Point { focus, heard, .. }) = s.touch.points.try_remove(i) else { return }
+    if dragging(s) is .Some(grip) {
+        if grip == id { bloodward.wayland.data_device.release(mut s) }
+        return
+    }
+    let serial = s.seat.serial_for(focus.client)
+    for raw in heard { bloodward.wl.WlTouch { raw }.send_up(serial, time, id) }
+    note(mut s.touch.unframed, heard)
+}
+
+/// Adds the objects that are not in the list yet.
+priv fn note(mut list: Vec<u64>, heard: [u64]) { for raw in heard { if !list.contains(raw) { list.push(raw) } } }
+
+pub fn frame(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } {
+    for raw in s.touch.unframed { bloodward.wl.WlTouch { raw }.send_frame() }
+    s.touch.unframed.clear()
+}
+
+/// The device took a finger for a gesture. `wl_touch.cancel` covers every finger of the client,
+/// and no frame follows it.
+/// ref: sway/sway/input/cursor.c:handle_touch_cancel
+pub fn cancel(mut s: bloodward.wayland.State, id: i32) needs { bloodward.wl.Shim } {
+    let .Some(i) = s.touch.points.find_index { p => p.id == id } else { return }
+    let client = s.touch.points[i].focus.client
+    let heard: Vec<u64> = []
+    for p in s.touch.points { if p.focus.client == client { note(mut heard, p.heard) } }
+    s.touch.points.retain { p => p.focus.client != client }
+    s.touch.unframed.retain { t => !heard.contains(t) }
+    for raw in heard { bloodward.wl.WlTouch { raw }.send_cancel() }
+    if dragging(s) == .Some(id) { bloodward.wayland.data_device.abort(mut s) }
+}
+pub fn cancel_all(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim } { while !s.touch.points.is_empty() { cancel(mut s, s.touch.points[0].id) } }
+
+/// A finger has nowhere to go once its surface is destroyed, so its client's touches are cancelled.
+/// That ends a drag by the finger too. ref: wlroots/types/seat/wlr_seat_touch.c:handle_touch_point_destroy
+pub fn surface_gone(mut s: bloodward.wayland.State, surface: bloodward.wl.WlSurface) needs { bloodward.wl.Shim } {
+    while s.touch.points.find_index({ p => p.focus.surface == surface }) is .Some(i) { cancel(mut s, s.touch.points[i].id) }
+}
+pub fn client_gone(mut t: State, client: u64) { t.points.retain { p => p.focus.client != client } }
+
+/// The one finger down on `origin`, and where, if its serial is this one.
+/// ref: wlroots/types/seat/wlr_seat_touch.c:wlr_seat_validate_touch_grab_serial
+pub fn grabbed(s: bloodward.wayland.State, origin: bloodward.wl.WlSurface, serial: u32) -> Option<(i32, f64, f64)> {
+    let .Some(grab) = s.touch.grab else { return .None }
+    if s.touch.points.len() != 1 || grab.serial != serial { return .None }
+    let p = s.touch.points[0]
+    if p.id == grab.id && p.focus.surface == origin { .Some((p.id, p.x, p.y)) } else { .None }
+}

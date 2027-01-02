@@ -1,36 +1,90 @@
 namespace bloodward.wayland.shm
 
-@derive(Copy)
-pub struct Buffer {
-    pub raw: u64
-    pub width: i32
-    pub height: i32
+const F_GET_SEALS: i32 = 1034
+const F_SEAL_SHRINK: i32 = 2
+
+@derive(Copy, Eq, Show) pub enum Format { Argb8888, Xrgb8888 }
+priv fn Format.from_wire(code: u32) -> Option<Format> {
+    match code {
+        bloodward.wl.WL_SHM_FORMAT_ARGB8888 => .Some(.Argb8888),
+        bloodward.wl.WL_SHM_FORMAT_XRGB8888 => .Some(.Xrgb8888),
+        _ => .None,
+    }
 }
+
+/// How the bytes that `with_pixels` lends are laid out.
+@derive(Copy, Eq, Show) pub struct Layout { pub width: i32, pub height: i32, pub stride: i32, pub format: Format }
+
+@derive(Copy)
+pub struct Buffer { pub raw: u64, pub width: i32, pub height: i32 }
+
+/// Where a pool's bytes are read from. Reading a mapping whose file has shrunk raises SIGBUS, so
+/// only a file that is sealed against shrinking is mapped. Any other is copied with `pread`.
+@derive(Copy)
+enum Source {
+    Sealed { map: u64 } // a `std.hot` box of the linear `std.ReadMap`
+    Unsealed
+}
+
+/// Storage outlives its client object: a pool lasts as long as its buffers, and a buffer as long
+/// as a surface shows it.
+@derive(Copy, Eq) enum Object { Alive, Destroyed }
+
+@derive(Copy) struct Pool { fd: i32, size: i32, source: Source, object: Object, buffers: u64 }
+@derive(Copy) struct Stored { pool: u64, offset: i32, layout: Layout, object: Object }
 
 pub struct State {
-    pools: Map<u64, i32>
-    buffers: Map<u64, Buffer>
+    pools: Map<u64, Pool>
+    buffers: Map<u64, Stored>
+    /// Reused for every copy out of an unsealed pool.
+    scratch: Vec<u8>
 }
 
-pub fn State.new() -> State { State { pools: Map.new(), buffers: Map.new() } }
+pub fn State.new() -> State { State { pools: Map.new(), buffers: Map.new(), scratch: [] } }
 
-pub fn advertise() needs { bloodward.wl.Shim } {
-    let _ = bloodward.wl.Shim.global(bloodward.wl.WL_SHM, 1, 0)
-}
+pub fn advertise() needs { bloodward.wl.Shim } { let _ = bloodward.wl.Shim.global(bloodward.wl.WL_SHM, 2, 0) }
 
 pub fn bind(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlShm) needs { bloodward.wl.Shim } {
     me.send_format(bloodward.wl.WL_SHM_FORMAT_ARGB8888)
     me.send_format(bloodward.wl.WL_SHM_FORMAT_XRGB8888)
 }
 
+/// Opens `size` bytes of `fd` for reading, without taking the fd. A file shorter than that is not
+/// an error: what it lacks reads as zero, as in wlroots.
+/// ref: wlroots/types/wlr_shm.c:mapping_create, handle_sigbus
+priv fn Source.open(fd: i32, size: i32) -> Source needs { std.os.Libc } fails { std.os.Errno } {
+    let file = std.os.from_raw(fd)
+    defer let_go(move file)
+    if (std.os.Libc.fcntl(fd, F_GET_SEALS, 0) ?? 0) & F_SEAL_SHRINK != 0 {
+        let map: Option<std.ReadMap> = try file.borrow().mmap_ro_fd(size.to_u64())
+        if move map is .Some(m) {
+            match std.hot.try_box_new<std.ReadMap>(move m) {
+                .Ok(raw) => { return .Sealed { map: raw } },
+                .Err(m) => m.close()?,
+            }
+        }
+    }
+    // A pipe or a device could block the compositor, and a write-only file cannot be read at all.
+    if !(std.sys.stat_meta(file.fstat()?).kind is .File) { fail std.os.Errno { code: std.os.EINVAL } }
+    let probe: [u8; 1] = [0]
+    let _ = file.pread(mut probe, 0)?
+    .Unsealed
+}
+priv fn let_go(move file: std.os.Fd) { let _ = std.os.into_raw(move file) }
+
+priv fn Source.close(src: Source) {
+    let .Sealed { map } = src else { return }
+    let _ = try std.hot.box_into_inner<std.ReadMap>(map).close() // munmap of a whole mapping cannot fail
+}
+
 pub fn on_shm(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlShm, move req: bloodward.wl.WlShmRequest) needs { bloodward.wl.Shim, std.os.Libc } {
     match req {
         .CreatePool { id, fd, size } => {
-            // Phase 1 only uses dimensions. It never maps or retains the fd.
+            let source: Option<Source> = if size > 0 { try Source.open(fd, size) } else { .None }
+            if source is .Some(src) { s.shm.pools.insert(id.raw, Pool { fd, size, source: src, object: .Alive, buffers: 0 }); return }
             std.os.close_quiet(std.os.from_raw(fd))
-            if size <= 0 {
-                bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_SHM_ERROR_INVALID_STRIDE, c"pool size must be positive")
-            } else { let _ = s.shm.pools.put(id.raw, size) }
+            if size <= 0 { bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_SHM_ERROR_INVALID_STRIDE, c"pool size must be positive") }
+            else { bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_SHM_ERROR_INVALID_FD, c"cannot read the pool's fd") }
         },
         .Release => bloodward.wl.Shim.destroy(me.raw),
     }
@@ -41,20 +95,33 @@ priv fn valid_extent(size: i32, offset: i32, width: i32, height: i32, stride: i3
         offset.to_i64() + stride.to_i64() * height.to_i64() <= size.to_i64()
 }
 
-pub fn on_pool(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlShmPool, move req: bloodward.wl.WlShmPoolRequest) needs { bloodward.wl.Shim } {
-    let .Some(size) = s.shm.pools.get_cloned(me.raw) else { return }
+pub fn on_pool(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlShmPool, move req: bloodward.wl.WlShmPoolRequest) needs { bloodward.wl.Shim, std.os.Libc } {
+    let .Some(pool) = s.shm.pools.get_cloned(me.raw) else { return }
     match req {
         .CreateBuffer { id, offset, width, height, stride, format } => {
-            if !valid_extent(size, offset, width, height, stride) {
-                bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_SHM_POOL_ERROR_INVALID_STRIDE, c"buffer extent outside pool or invalid stride")
-            } else if format != bloodward.wl.WL_SHM_FORMAT_ARGB8888 && format != bloodward.wl.WL_SHM_FORMAT_XRGB8888 {
-                bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_SHM_POOL_ERROR_INVALID_FORMAT, c"unsupported shm format")
-            } else { let _ = s.shm.buffers.put(id.raw, Buffer { raw: id.raw, width, height }) }
+            if !valid_extent(pool.size, offset, width, height, stride) {
+                bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_SHM_ERROR_INVALID_STRIDE, c"buffer extent outside pool or invalid stride")
+                return
+            }
+            let .Some(known) = Format.from_wire(format) else {
+                bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_SHM_ERROR_INVALID_FORMAT, c"unsupported shm format")
+                return
+            }
+            s.shm.pools.insert(me.raw, Pool { buffers: pool.buffers + 1, ..pool })
+            s.shm.buffers.insert(id.raw, Stored { pool: me.raw, offset, layout: .{ width, height, stride, format: known }, object: .Alive })
         },
-        .Resize { size: next } => {
-            if next < size {
-                bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_SHM_POOL_ERROR_INVALID_STRIDE, c"cannot shrink shm pool")
-            } else { let _ = s.shm.pools.put(me.raw, next) }
+        .Resize { size } => {
+            if size < pool.size {
+                bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_SHM_ERROR_INVALID_STRIDE, c"cannot shrink shm pool")
+                return
+            }
+            let source: Option<Source> = try Source.open(pool.fd, size)
+            let .Some(src) = source else {
+                bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_SHM_ERROR_INVALID_FD, c"cannot read the resized pool")
+                return
+            }
+            pool.source.close()
+            s.shm.pools.insert(me.raw, Pool { size, source: src, ..pool })
         },
         .Destroy => bloodward.wl.Shim.destroy(me.raw),
     }
@@ -64,12 +131,71 @@ pub fn on_buffer(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.W
     bloodward.wl.Shim.destroy(me.raw)
 }
 
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
-    if iface == bloodward.wl.WL_SHM_POOL { let _ = s.shm.pools.remove(raw) }
-    if iface == bloodward.wl.WL_BUFFER { let _ = s.shm.buffers.remove(raw) }
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim, std.os.Libc } {
+    if iface == bloodward.wl.WL_SHM_POOL && s.shm.pools.get_cloned(raw) is .Some(pool) {
+        s.shm.pools.insert(raw, Pool { object: .Destroyed, ..pool })
+        s.shm.reap_pool(raw)
+    }
+    if iface == bloodward.wl.WL_BUFFER && s.shm.buffers.get_cloned(raw) is .Some(stored) {
+        s.shm.buffers.insert(raw, Stored { object: .Destroyed, ..stored })
+        if !bloodward.wayland.compositor.holds(s.surfaces, raw) { s.shm.reap_buffer(raw) }
+    }
 }
 
-pub fn buffer(s: State, raw: u64) -> Option<Buffer> { s.buffers.get_cloned(raw) }
+/// Drops a buffer that its client has destroyed. Called once no surface holds it.
+pub fn State.reap_buffer(mut s: State, raw: u64) needs { std.os.Libc } {
+    let .Some(stored) = s.buffers.get_cloned(raw) else { return }
+    if stored.object == .Alive { return }
+    let _ = s.buffers.remove(raw)
+    let .Some(pool) = s.pools.get_cloned(stored.pool) else { return }
+    s.pools.insert(stored.pool, Pool { buffers: pool.buffers - 1, ..pool })
+    s.reap_pool(stored.pool)
+}
+
+priv fn State.reap_pool(mut s: State, raw: u64) needs { std.os.Libc } {
+    let .Some(pool) = s.pools.get_cloned(raw) else { return }
+    if pool.object == .Alive || pool.buffers != 0 { return }
+    let _ = s.pools.remove(raw)
+    pool.source.close()
+    std.os.close_quiet(std.os.from_raw(pool.fd))
+}
+
+pub fn buffer(s: State, raw: u64) -> Option<Buffer> {
+    let .Some(stored) = s.buffers.get_cloned(raw) else { return .None }
+    .Some(Buffer { raw, width: stored.layout.width, height: stored.layout.height })
+}
+
+/// Lends the pixels of a buffer to `use`, from its first row to its last. `.None` if `raw` is not
+/// a shm buffer. The client may be writing to them at the same time. `use` may not call this again.
+pub fn with_pixels<R>(mut s: State, raw: u64, use: |[u8], Layout| -> R) -> Option<R> needs { std.os.Libc } {
+    let .Some(stored) = s.buffers.get_cloned(raw) else { return .None }
+    let .Some(pool) = s.pools.get_cloned(stored.pool) else { return .None }
+    let (from, len) = (stored.offset.to_u64(), stored.layout.stride.to_u64() * stored.layout.height.to_u64())
+    match pool.source {
+        .Sealed { map } => {
+            let m = std.hot.box_take<std.ReadMap>(map)
+            let r = use(m.view_of()[from..from + len], stored.layout)
+            std.hot.box_put<std.ReadMap>(map, move m)
+            .Some(move r)
+        },
+        .Unsealed => {
+            read_or_zero(pool.fd, from, len, mut s.scratch)
+            .Some(use(s.scratch.view_of(), stored.layout))
+        },
+    }
+}
+
+/// Fills `out` with `len` bytes of a file that may have shrunk or may fail to read.
+priv fn read_or_zero(fd: i32, from: u64, len: u64, mut out: Vec<u8>) needs { std.os.Libc } {
+    out.resize_u8(len, 0)
+    let at = 0u64
+    while at < len {
+        let n = std.os.Libc.pread(fd, mut out[at..len], (from + at).to_i64()) ?? 0
+        if n <= 0 { break }
+        at += n.to_u64()
+    }
+    std.slice.fill(mut out[at..len], 0)
+}
 
 test "shm extent validates the entire buffer without i32 overflow" {
     assert valid_extent(1024, 0, 16, 16, 64)
@@ -80,4 +206,83 @@ test "shm extent validates the entire buffer without i32 overflow" {
     assert !valid_extent(1024, 1, 16, 16, 64)
     assert !valid_extent(std.i32.MAX, 0, std.i32.MAX, 1, 64)
     assert !valid_extent(std.i32.MAX, 0, 16, std.i32.MAX, 64)
+}
+
+// Handles that the shim never issued: it ignores every call on them, so no display is needed.
+const SHM: bloodward.wl.WlShm = bloodward.wl.WlShm { raw: 1 }
+const POOL: bloodward.wl.WlShmPool = bloodward.wl.WlShmPool { raw: 2 }
+
+/// A server with one pool of `text`, and a 1x2 buffer 4 bytes into it. Returns the pool's fd.
+priv fn pool_of(mut s: bloodward.wayland.State, text: str, seals: i32) -> i32 needs { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.os.Libc } fails { std.os.Errno } {
+    let fd = bloodward.wayland.xkb.Xkb.memfd_create(c"shm-test", 3)?
+    std.os.write_raw_all(fd, std.bytes.of_str(text))?
+    if seals != 0 { let _ = std.os.Libc.fcntl(fd, 1033, seals)? }
+    on_shm(mut s, 9, SHM, .CreatePool { id: POOL, fd, size: text.len.to_i32() })
+    on_pool(mut s, 9, POOL, .CreateBuffer { id: .{ raw: 3 }, offset: 4, width: 1, height: 2, stride: 4, format: bloodward.wl.WL_SHM_FORMAT_XRGB8888 })
+    fd
+}
+priv fn pixels(mut s: bloodward.wayland.State, raw: u64) -> Option<str> needs { std.os.Libc } {
+    with_pixels(mut s.shm, raw) { bytes, at => "${at.width}x${at.height}/${at.stride} ${at.format} ${std.text.from_utf8_lossy(bytes)}" }
+}
+priv fn is_open(fd: i32) -> bool needs { std.os.Libc } { (try std.os.Libc.fcntl(fd, 1, 0)).is_ok() }
+
+test "shm maps a pool that cannot shrink and grows with it" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.os.Libc } {
+        let s = bloodward.wayland.State.new(false)
+        let fd = pool_of(mut s, "....abcdefgh", F_SEAL_SHRINK)?
+        assert s.shm.pools.get_cloned(POOL.raw) is .Some(p) && p.source is .Sealed { .. }
+        assert pixels(mut s, 3) == .Some("1x2/4 Format.Xrgb8888 abcdefgh")
+        std.os.write_raw_all(fd, std.bytes.of_str("ijkl"))?
+        on_pool(mut s, 9, POOL, .Resize { size: 16 })
+        on_pool(mut s, 9, POOL, .CreateBuffer { id: .{ raw: 4 }, offset: 12, width: 1, height: 1, stride: 4, format: 0 })
+        assert pixels(mut s, 4) == .Some("1x1/4 Format.Argb8888 ijkl")
+        assert pixels(mut s, 3) == .Some("1x2/4 Format.Xrgb8888 abcdefgh")
+        on_pool(mut s, 9, POOL, .Resize { size: 8 }) // refused
+        assert s.shm.pools.get_cloned(POOL.raw) is .Some(p) && p.size == 16
+        for raw in [3u64, 4] { gone(mut s, bloodward.wl.WL_BUFFER, raw) }
+        assert is_open(fd)
+        gone(mut s, bloodward.wl.WL_SHM_POOL, POOL.raw)
+        assert !is_open(fd) && s.shm.pools.is_empty()
+    }
+}
+test "shm survives a client that truncates its pool" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.os.Libc } {
+        let s = bloodward.wayland.State.new(false)
+        let fd = pool_of(mut s, "....abcdefgh", 0)?
+        assert pixels(mut s, 3) == .Some("1x2/4 Format.Xrgb8888 abcdefgh")
+        let file = std.os.from_raw(fd)
+        let cut = try std.os.ftruncate(mut file, 6)
+        let_go(move file)
+        assert cut.is_ok()
+        assert pixels(mut s, 3) == .Some("1x2/4 Format.Xrgb8888 ab\0\0\0\0\0\0")
+        gone(mut s, bloodward.wl.WL_SHM_POOL, POOL.raw)
+        assert pixels(mut s, 3) is .Some(_) // a buffer keeps its pool
+        gone(mut s, bloodward.wl.WL_BUFFER, 3)
+        assert pixels(mut s, 3) is .None && !is_open(fd)
+    }
+}
+test "shm keeps a destroyed buffer until the surface lets go" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.os.Libc } {
+        let s = bloodward.wayland.State.new(false)
+        let fd = pool_of(mut s, "....abcdefgh", F_SEAL_SHRINK)?
+        let me = bloodward.wl.WlSurface { raw: 5 }
+        bloodward.wayland.compositor.on_compositor(mut s, 9, .{ raw: 6 }, .CreateSurface { id: me })
+        bloodward.wayland.compositor.on_surface(mut s, 9, me, .Attach { buffer: .Some(.{ raw: 3 }), x: 0, y: 0 })
+        bloodward.wayland.compositor.on_surface(mut s, 9, me, .Commit)
+        gone(mut s, bloodward.wl.WL_BUFFER, 3)
+        gone(mut s, bloodward.wl.WL_SHM_POOL, POOL.raw)
+        assert pixels(mut s, 3) is .Some(_) && is_open(fd)
+        bloodward.wayland.compositor.on_surface(mut s, 9, me, .Attach { buffer: .None, x: 0, y: 0 })
+        bloodward.wayland.compositor.on_surface(mut s, 9, me, .Commit)
+        assert pixels(mut s, 3) is .None && !is_open(fd)
+    }
+}
+test "shm refuses an fd that it cannot read" {
+    provide { std.os.Libc } {
+        let (a, b) = std.os.unix_pair()?
+        defer std.os.close_quiet(move a)
+        defer std.os.close_quiet(move b)
+        let opened = try Source.open(a.borrow().raw_fd(), 4)
+        assert opened.is_err()
+    }
 }

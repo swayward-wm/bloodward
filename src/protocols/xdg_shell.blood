@@ -106,8 +106,8 @@ pub fn on_wm_base(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.
         }
         .CreatePositioner { id } => bloodward.protocols.xdg_popup.create(mut s.popups, id.raw),
         .GetXdgSurface { id, surface } => {
-            if s.shell.surfaces.any({ x => x.wl == surface.raw }) {
-                bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.XDG_WM_BASE_ERROR_ROLE, c"wl_surface already has an xdg_surface")
+            if s.shell.surfaces.any({ x => x.wl == surface.raw }) || bloodward.wayland.compositor.role_of(s.surfaces, surface.raw) is .Some(_) {
+                bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.XDG_WM_BASE_ERROR_ROLE, c"wl_surface already has an xdg_surface or another role")
             } else if bloodward.wayland.compositor.buffer_size(s, surface.raw) is .Some(_) {
                 bloodward.wayland.reject(mut s, client, id.raw, bloodward.wl.XDG_SURFACE_ERROR_UNCONFIGURED_BUFFER, c"wl_surface already has a buffer")
             } else { s.shell.surfaces.push(Surface { raw: id.raw, wl: surface.raw, base: me.raw }) }

@@ -1,54 +1,281 @@
 namespace bloodward.wayland.seat
 
-@derive(Copy)
+/// A surface that has the keyboard, the pointer or a finger, and the client to tell.
+@derive(Copy, Eq) pub struct Focus { pub surface: bloodward.wl.WlSurface, pub client: u64 }
+/// A `wl_keyboard`, `wl_pointer`, `wl_touch` or `wl_data_device`, and its client.
+@derive(Copy) pub struct Object { pub raw: u64, pub client: u64 }
+
+@derive(Copy, Eq) pub struct Modifiers { pub depressed: u32 = 0, pub latched: u32 = 0, pub locked: u32 = 0, pub group: u32 = 0 }
+/// A key or a button.
+@derive(Copy, Eq, Show) pub enum Press { Released, Pressed }
+pub fn Press.code(p: Press) -> u32 { match p { .Released => 0, .Pressed => 1 } }
+
+/// What `focus` did.
+@derive(Copy, Eq, Show) pub enum Outcome { Moved, Unchanged, Refused }
+
+/// Serials that one client got in a row.
+@derive(Copy) struct Run { first: u32, last: u32 }
+const MAX_RUNS: u64 = 128 // ref: wlroots/include/wlr/types/wlr_seat.h:WLR_SERIAL_RINGSET_SIZE
+
 pub struct State {
     /// Lives as long as the process, because any later client may ask for a keyboard.
     /// `.None` if libxkbcommon failed; the seat then has no keyboard.
-    keymap: Option<bloodward.wayland.xkb.Keymap>
+    keymap: Option<bloodward.wayland.xkb.Keymap> = .None
+    /// `wl_seat.capability` bits: what the seat has now, and all it ever had.
+    now: u32 = bloodward.wl.WL_SEAT_CAPABILITY_POINTER
+    ever: u32 = bloodward.wl.WL_SEAT_CAPABILITY_POINTER
+    seats: Vec<bloodward.wl.WlSeat> = []
+    keyboards: Vec<Object> = []
+    focus: Option<Focus> = .None
+    pressed: Vec<u32> = []
+    modifiers: Modifiers = Modifiers {}
+    given: Map<u64, Vec<Run>> = Map.new<u64, Vec<Run>>()
 }
-pub fn State.new() -> State { State { keymap: .None } }
+pub fn State.new() -> State { State {} }
 
 /// Builds the keymap once, for every client.
 pub fn advertise(mut s: bloodward.wayland.State) needs { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.os.Libc } {
     s.seat.keymap = bloodward.wayland.xkb.default_keymap()
     if s.seat.keymap is .None { std.os.write_stderr(std.bytes.of_str("bloodward: no default keymap; the seat has no keyboard\n")) }
-    let _ = bloodward.wl.Shim.global(bloodward.wl.WL_SEAT, 8, 0)
+    else { set_capabilities(mut s, bloodward.wl.WL_SEAT_CAPABILITY_POINTER | bloodward.wl.WL_SEAT_CAPABILITY_KEYBOARD) }
+    let _ = bloodward.wl.Shim.global(bloodward.wl.WL_SEAT, 9, 0)
 }
 
-priv fn capabilities(s: State) -> u32 {
-    bloodward.wl.WL_SEAT_CAPABILITY_POINTER | if s.keymap is .Some(_) { bloodward.wl.WL_SEAT_CAPABILITY_KEYBOARD } else { 0 }
+/// Announces which kinds of device the seat has. One that is lost also loses its focus.
+/// ref: wlroots/types/seat/wlr_seat.c:wlr_seat_set_capabilities
+pub fn set_capabilities(mut s: bloodward.wayland.State, now: u32) needs { bloodward.wl.Shim } {
+    let lost = s.seat.now & ~now
+    if s.seat.now == now { return }
+    s.seat.now = now
+    s.seat.ever = s.seat.ever | now
+    if lost & bloodward.wl.WL_SEAT_CAPABILITY_KEYBOARD != 0 { let _ = focus(mut s, .None) }
+    if lost & bloodward.wl.WL_SEAT_CAPABILITY_POINTER != 0 {
+        if s.data.drag is .Some(d) && d.grip is .Button(_) { bloodward.wayland.data_device.abort(mut s) }
+        bloodward.wayland.pointer.enter(mut s, .None, 0.0, 0.0)
+    }
+    if lost & bloodward.wl.WL_SEAT_CAPABILITY_TOUCH != 0 { bloodward.wayland.touch.cancel_all(mut s) }
+    for me in s.seat.seats { me.send_capabilities(now) }
 }
 
 /// ref: wlroots/types/seat/wlr_seat.c:seat_handle_bind
 pub fn bind(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlSeat) needs { bloodward.wl.Shim } {
+    s.seat.seats.push(me)
     me.send_name("seat0")
-    me.send_capabilities(capabilities(s.seat))
+    me.send_capabilities(s.seat.now)
 }
 
 /// Asking for a device the seat never had is an error.
 /// ref: wlroots/types/seat/wlr_seat.c:seat_handle_get_touch
 pub fn on_seat(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlSeat, move req: bloodward.wl.WlSeatRequest) needs { bloodward.wl.Shim } {
-    let missing = bloodward.wl.WL_SEAT_ERROR_MISSING_CAPABILITY
-    match req {
-        .GetPointer { .. } => {}
-        .GetKeyboard { id } => {
-            if s.seat.keymap is .Some(k) {
-                // ref: wlroots/types/seat/wlr_seat_keyboard.c:seat_client_create_keyboard
-                id.send_keymap(bloodward.wl.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, k.fd, k.size)
-                id.send_repeat_info(25, 600) // ref: sway/sway/input/keyboard.c:sway_keyboard_configure
-            } else { bloodward.wayland.reject(mut s, client, me.raw, missing, c"seat has no keyboard") }
-        }
-        .GetTouch { .. } => bloodward.wayland.reject(mut s, client, me.raw, missing, c"seat has no touch device"),
-        .Release => bloodward.wl.Shim.destroy(me.raw),
+    let (device, missing) = match req {
+        .GetPointer { .. } => (bloodward.wl.WL_SEAT_CAPABILITY_POINTER, c"seat has no pointer"),
+        .GetKeyboard { .. } => (bloodward.wl.WL_SEAT_CAPABILITY_KEYBOARD, c"seat has no keyboard"),
+        .GetTouch { .. } => (bloodward.wl.WL_SEAT_CAPABILITY_TOUCH, c"seat has no touch device"),
+        .Release => { bloodward.wl.Shim.destroy(me.raw); return },
     }
+    if s.seat.ever & device == 0 { bloodward.wayland.reject(mut s, client, me.raw, bloodward.wl.WL_SEAT_ERROR_MISSING_CAPABILITY, missing); return }
+    match req {
+        .GetPointer { id } => bloodward.wayland.pointer.create(mut s, client, id),
+        .GetKeyboard { id } => create_keyboard(mut s, client, id),
+        .GetTouch { id } => bloodward.wayland.touch.create(mut s, client, id),
+        .Release => {}
+    }
+}
+
+/// ref: wlroots/types/seat/wlr_seat_keyboard.c:seat_client_create_keyboard
+priv fn create_keyboard(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlKeyboard) needs { bloodward.wl.Shim } {
+    let .Some(k) = s.seat.keymap else { return }
+    me.send_keymap(bloodward.wl.WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, k.fd, k.size)
+    me.send_repeat_info(25, 600) // ref: sway/sway/input/keyboard.c:sway_keyboard_configure
+    let focus = heard(mut s) // before the new keyboard could get a `leave`
+    s.seat.keyboards.push(.{ raw: me.raw, client })
+    if focus is .Some(f) && f.client == client { let serial = s.seat.serial_for(client); s.seat.enter(me, f.surface, serial) }
 }
 
 pub fn on_keyboard(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlKeyboard, move req: bloodward.wl.WlKeyboardRequest) needs { bloodward.wl.Shim } {
     match req { .Release => bloodward.wl.Shim.destroy(me.raw) }
 }
-pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {}
 
-test "seat capabilities follow the keymap" {
-    assert capabilities(State.new()) == 1
-    assert capabilities(State { keymap: .Some(.{ fd: 9, size: 1 }) }) == 3
+/// Who owns `surface`, if it may have input at all. While the session is locked only a lock
+/// surface may. Keyboard, pointer, touch and drags all ask here.
+pub fn admit(s: bloodward.wayland.State, surface: bloodward.wl.WlSurface) -> Option<Focus> {
+    if !s.lock_gate.accepts_focus(surface) { return .None }
+    if bloodward.wayland.compositor.client_of(s.surfaces, surface.raw) is .Some(client) { .Some(Focus { surface, client }) } else { .None }
+}
+
+/// Whether a client may use what it was offered. While the session is locked, only one that owns a
+/// lock surface may.
+pub fn serves(s: bloodward.wayland.State, client: u64) -> bool {
+    if s.lock_gate.allows_normal() { return true }
+    for surface in s.lock_gate.surfaces.values_view() { if admit(s, surface) is .Some(f) && f.client == client { return true } }
+    false
+}
+
+/// The only way the keyboard focus moves: for IPC, activation, layer shell and X11 alike.
+/// Refusing leaves the focus where it was.
+/// ref: wlroots/types/seat/wlr_seat_keyboard.c:wlr_seat_keyboard_enter
+/// ref: sway/sway/input/seat.c:seat_is_input_allowed
+pub fn focus(mut s: bloodward.wayland.State, target: Option<bloodward.wl.WlSurface>) -> Outcome needs { bloodward.wl.Shim } {
+    let next: Option<Focus> = if target is .Some(surface) { admit(s, surface) } else { .None }
+    if target is .Some(_) && next is .None { return .Refused }
+    let old = s.seat.focus
+    if next == old { return .Unchanged }
+    s.seat.focus = next
+    if old is .Some(f) {
+        let serial = s.seat.serial_for(f.client)
+        for k in s.seat.keyboards { if k.client == f.client { bloodward.wl.WlKeyboard { raw: k.raw }.send_leave(serial, f.surface) } }
+    }
+    if next is .Some(f) {
+        let serial = s.seat.serial_for(f.client)
+        for k in s.seat.keyboards { if k.client == f.client { s.seat.enter(.{ raw: k.raw }, f.surface, serial) } }
+        bloodward.wayland.data_device.offer_selection(mut s, f.client)
+    }
+    .Moved
+}
+
+/// Names the keys that are already down, then the modifiers.
+priv fn State.enter(s: State, me: bloodward.wl.WlKeyboard, surface: bloodward.wl.WlSurface, serial: u32) needs { bloodward.wl.Shim } {
+    let keys: Vec<u8> = []
+    for k in s.pressed { keys.push_u32_le(k) }
+    me.send_enter(serial, surface, keys)
+    me.send_modifiers(serial, s.modifiers.depressed, s.modifiers.latched, s.modifiers.locked, s.modifiers.group)
+}
+
+/// The focus. Drops it first if the session was locked since. Everything that acts for the focus
+/// asks here, not `State.focus`.
+pub fn heard(mut s: bloodward.wayland.State) -> Option<Focus> needs { bloodward.wl.Shim } {
+    let .Some(f) = s.seat.focus else { return .None }
+    if admit(s, f.surface) is .Some(_) { return .Some(f) }
+    let _ = focus(mut s, .None)
+    .None
+}
+
+/// Sends a key to the focus. Nothing hears keys during a drag.
+/// ref: wlroots/types/data_device/wlr_drag.c:drag_handle_keyboard_key
+pub fn key(mut s: bloodward.wayland.State, time: u32, code: u32, press: Press) needs { bloodward.wl.Shim } {
+    s.seat.pressed.retain { k => k != code }
+    if press == .Pressed { s.seat.pressed.push(code) }
+    let .Some(f) = heard(mut s) else { return }
+    if s.data.drag is .Some(_) { return }
+    let serial = s.seat.serial_for(f.client)
+    for k in s.seat.keyboards { if k.client == f.client { bloodward.wl.WlKeyboard { raw: k.raw }.send_key(serial, time, code, press.code()) } }
+}
+
+pub fn set_modifiers(mut s: bloodward.wayland.State, m: Modifiers) needs { bloodward.wl.Shim } {
+    if s.seat.modifiers == m { return }
+    s.seat.modifiers = m
+    let .Some(f) = heard(mut s) else { return }
+    let serial = s.seat.serial_for(f.client)
+    for k in s.seat.keyboards { if k.client == f.client { bloodward.wl.WlKeyboard { raw: k.raw }.send_modifiers(serial, m.depressed, m.latched, m.locked, m.group) } }
+}
+
+/// A new serial for an input event to `client`, kept so that `gave` can vouch for it later.
+/// ref: wlroots/types/seat/wlr_seat.c:wlr_seat_client_next_serial
+pub fn State.serial_for(mut s: State, client: u64) -> u32 needs { bloodward.wl.Shim } {
+    let serial = bloodward.wl.Shim.serial()
+    s.note_serial(client, serial)
+    serial
+}
+priv fn State.note_serial(mut s: State, client: u64, serial: u32) {
+    let runs = s.given.take_or(client, [])
+    let n = runs.len()
+    if n > 0 && runs[n - 1].last.wrapping_add(1) == serial { runs[n - 1].last = serial } else { runs.push(Run { first: serial, last: serial }) }
+    if runs.len() > MAX_RUNS { runs.drop_front(1) }
+    s.given.insert(client, move runs)
+}
+
+/// Whether an input event gave `client` this serial, so that it may set the selection.
+/// ref: wlroots/types/seat/wlr_seat.c:wlr_seat_client_validate_event_serial
+pub fn State.gave(s: State, client: u64, serial: u32) -> bool {
+    let .Some(runs) = s.given.get_view(client) else { return false }
+    for r in runs { if serial.wrapping_sub(r.first) <= r.last.wrapping_sub(r.first) { return true } }
+    false
+}
+
+/// A pixel position as the wire's 24.8 fixed point.
+pub fn fixed(v: f64) -> i32 { (v * 256.0).round().to_i32_sat() }
+
+pub fn gone(mut s: bloodward.wayland.State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
+    if iface == bloodward.wl.WL_SEAT { s.seat.seats.retain { o => o.raw != raw } }
+    if iface == bloodward.wl.WL_KEYBOARD { s.seat.keyboards.retain { o => o.raw != raw } }
+}
+
+/// The shim drops the `leave` events that would name the dead surface.
+pub fn surface_gone(mut s: bloodward.wayland.State, surface: bloodward.wl.WlSurface) needs { bloodward.wl.Shim } {
+    if s.seat.focus is .Some(f) && f.surface == surface { let _ = focus(mut s, .None) }
+    bloodward.wayland.pointer.surface_gone(mut s, surface)
+    bloodward.wayland.touch.surface_gone(mut s, surface)
+    bloodward.wayland.data_device.surface_gone(mut s, surface)
+}
+
+/// Another client may later get the same address, so nothing may still know this one.
+pub fn client_gone(mut s: bloodward.wayland.State, client: u64) needs { bloodward.wl.Shim } {
+    let _ = s.seat.given.remove(client)
+    bloodward.wayland.touch.client_gone(mut s.touch, client)
+    bloodward.wayland.data_device.client_gone(mut s, client)
+}
+
+/// A server where clients 7 and 8 own surfaces 1 and 2, and surface 2 is the lock surface.
+priv fn locked_seat(phase: bloodward.wayland.LockPhase) -> bloodward.wayland.State needs { bloodward.wl.Shim } {
+    let s = bloodward.wayland.State.new(false)
+    for (raw, client) in [(1u64, 7u64), (2, 8)] { bloodward.wayland.compositor.on_compositor(mut s, client, .{ raw: 3 }, .CreateSurface { id: .{ raw } }) }
+    s.lock_gate.surfaces.insert(1, .{ raw: 2 })
+    s.lock_gate.phase = phase
+    s.touch.objects = [Object { raw: 4, client: 7 }, Object { raw: 5, client: 8 }].to_vec()
+    s
+}
+
+test "lock_focus refuses every surface but a lock surface until the session opens" {
+    provide { bloodward.wl.Shim } {
+        let q = bloodward.ffi.queue_new()
+        defer std.hot.box_drop<bloodward.ffi.Batch>(q)
+        assert bloodward.wl.Shim.open(q) >= 0 // serials come from the display
+        defer bloodward.wl.Shim.close()
+        let (normal, lock) = (bloodward.wl.WlSurface { raw: 1 }, bloodward.wl.WlSurface { raw: 2 })
+        for phase in [bloodward.wayland.LockPhase.Arming, .Locked, .Abandoned] {
+            let s = locked_seat(phase)
+            assert focus(mut s, .Some(normal)) == .Refused && s.seat.focus is .None
+            assert focus(mut s, .Some(lock)) == .Moved
+            assert focus(mut s, .Some(normal)) == .Refused
+            assert s.seat.focus is .Some(f) && f.surface == lock && f.client == 8
+            assert focus(mut s, .None) == .Moved
+            bloodward.wayland.pointer.enter(mut s, .Some(normal), 1.0, 1.0)
+            assert s.pointer.focus is .None
+            bloodward.wayland.pointer.enter(mut s, .Some(lock), 1.0, 1.0)
+            assert s.pointer.focus is .Some(f) && f.surface == lock
+            assert !bloodward.wayland.touch.down(mut s, 0, 0, normal, 1.0, 1.0)
+            assert bloodward.wayland.touch.down(mut s, 0, 0, lock, 1.0, 1.0)
+        }
+        let s = locked_seat(.Open)
+        assert focus(mut s, .Some(normal)) == .Moved && focus(mut s, .Some(normal)) == .Unchanged
+        assert focus(mut s, .Some(.{ raw: 99 })) == .Refused // no such surface
+        assert s.seat.focus is .Some(f) && f.surface == normal
+    }
+}
+test "lock_focus silences input that was focused before the lock" {
+    provide { bloodward.wl.Shim } {
+        let q = bloodward.ffi.queue_new()
+        defer std.hot.box_drop<bloodward.ffi.Batch>(q)
+        assert bloodward.wl.Shim.open(q) >= 0
+        defer bloodward.wl.Shim.close()
+        let s = locked_seat(.Open)
+        let normal = bloodward.wl.WlSurface { raw: 1 }
+        assert focus(mut s, .Some(normal)) == .Moved
+        bloodward.wayland.pointer.enter(mut s, .Some(normal), 1.0, 1.0)
+        assert bloodward.wayland.touch.down(mut s, 0, 0, normal, 1.0, 1.0)
+        assert heard(mut s) is .Some(_)
+        s.lock_gate.phase = .Arming
+        assert heard(mut s) is .None && s.seat.focus is .None
+        bloodward.wayland.pointer.motion(mut s, 1, 2.0, 2.0)
+        bloodward.wayland.touch.motion(mut s, 1, 0, 2.0, 2.0)
+        assert s.pointer.focus is .None && s.touch.points.is_empty()
+    }
+}
+test "seat vouches only for serials it gave that client" {
+    let s = State.new()
+    for n in [5u32, 6, 9] { s.note_serial(1, n) }
+    s.note_serial(1, std.u32.MAX); s.note_serial(1, 0)
+    for n in [5u32, 6, 9, std.u32.MAX, 0] { assert s.gave(1, n) }
+    for n in [4u32, 7, 8, 10, 1] { assert !s.gave(1, n) }
+    assert !s.gave(2, 5)
 }

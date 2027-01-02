@@ -1,0 +1,630 @@
+namespace bloodward.wayland.wire_tests
+
+// A real client on a real socket, in the test's own process and written at the byte level, so
+// these tests see exactly which events each protocol version gets.
+
+const Q_SIZE: u64 = 65536
+const REGISTRY: u32 = 2
+
+struct Event { object: u32, op: u32, args: Vec<u32> }
+
+/// The server, and one client of it. `at` is the newest object ID that the client used.
+struct Rig { q: u64, s: bloodward.wayland.State, fd: i32, at: u32 = REGISTRY, globals: Vec<(u32, str)> = [] }
+
+/// `again` is for a test that had a server before: the shim fills its protocol tables once per process.
+fn open(again: bool = false) -> Rig needs { bloodward.wl.Shim, std.os.Libc, std.sys.Env, std.sys.Stdio } fails { std.os.Errno, std.Malformed } {
+    let q = bloodward.ffi.queue_new()
+    assert bloodward.wl.Shim.open(q) >= 0
+    if !again { bloodward.wl.register() }
+    let s = bloodward.wayland.State.new(false)
+    bloodward.wayland.compositor.advertise()
+    bloodward.wayland.subcompositor.advertise()
+    bloodward.wayland.data_device.advertise()
+    bloodward.protocols.xdg_shell.advertise()
+    let _ = bloodward.wl.Shim.global(bloodward.wl.WL_SEAT, 9, 0) // without a keymap
+    bloodward.wayland.output.advertise(mut s, .{ number: 1, name: "A", description: "a", width: 10, height: 10, refresh_mhz: 1, scale: 2 })
+    let n = bloodward.wl.Shim.socket()
+    assert n > 0 // needs a writable XDG_RUNTIME_DIR
+    let fd = std.os.into_raw(std.os.unix_connect("${std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""}/wayland-$n")?)
+    std.os.fcntl_nonblocking(fd, true)?
+    let r = Rig { q, s: move s, fd }
+    for e in r.ask(1, 1, [REGISTRY]) {
+        let bytes: Vec<u8> = []
+        for w in e.args[2..e.args.len() - 1] { bytes.push_u32_le(w) }
+        r.globals.push((e.args[0], std.text.from_utf8_slice(bytes[0..e.args[1].to_u64() - 1])?))
+    }
+    move r
+}
+fn close(move r: Rig) needs { bloodward.wl.Shim, std.os.Libc } {
+    std.os.close_quiet(std.os.from_raw(r.fd))
+    bloodward.wl.Shim.close()
+    std.hot.box_drop<bloodward.ffi.Batch>(r.q)
+}
+
+/// Sends one request, then returns every event that is waiting.
+fn Rig.ask(mut r: Rig, object: u32, op: u32, args: [u32]) -> Vec<Event> needs { bloodward.wl.Shim, std.os.Libc, std.sys.Stdio } {
+    let out: Vec<u8> = []
+    out.push_u32_le(object)
+    out.push_u32_le((8 + args.len.to_u32() * 4) << 16 | op)
+    for a in args { out.push_u32_le(a) }
+    assert (try std.os.write_raw_all(r.fd, out)).is_ok()
+    r.hear()
+}
+fn Rig.hear(mut r: Rig) -> Vec<Event> needs { bloodward.wl.Shim, std.os.Libc, std.sys.Stdio } {
+    let batch = bloodward.ffi.Batch.new()
+    for _ in 0..3u64 { // accept, read, and whatever handling those queued
+        let _ = bloodward.wl.Shim.dispatch()
+        batch = bloodward.ffi.queue_swap(r.q, move batch)
+        for e in batch.events { bloodward.wayland.handle(mut r.s, e, batch) }
+    }
+    bloodward.wl.Shim.flush()
+    let buf = Vec.zeroed_u8(Q_SIZE)
+    let n = std.os.Libc.read(r.fd, mut buf) ?? 0
+    let (words, out) = (Vec.new<u32>(), Vec.new<Event>())
+    for i in 0..n.to_u64() / 4 { words.push(buf[4 * i].to_u32() | buf[4 * i + 1].to_u32() << 8 | buf[4 * i + 2].to_u32() << 16 | buf[4 * i + 3].to_u32() << 24) }
+    let at = 0u64
+    while at < words.len() {
+        let len = (words[at + 1] >> 18).to_u64()
+        out.push(Event { object: words[at], op: words[at + 1] & 0xffff, args: words[at + 2..at + len].to_vec() })
+        at += len
+    }
+    out
+}
+fn Rig.fresh(mut r: Rig) -> u32 { r.at += 1; r.at }
+
+fn words_of(text: str) -> Vec<u32> {
+    let (bytes, out) = (std.bytes.of_str(text), [text.len.to_u32() + 1].to_vec())
+    while bytes.len() % 4 != 0 || bytes.len() == text.len { bytes.push(0) }
+    for i in 0..bytes.len() / 4 { out.push(bytes[4 * i].to_u32() | bytes[4 * i + 1].to_u32() << 8 | bytes[4 * i + 2].to_u32() << 16 | bytes[4 * i + 3].to_u32() << 24) }
+    out
+}
+fn Rig.bind(mut r: Rig, iface: str, version: u32) -> u32 needs { bloodward.wl.Shim, std.os.Libc, std.sys.Stdio } {
+    let args: Vec<u32> = []
+    for (name, known) in r.globals { if known == iface { args.push(name) } }
+    args.append_move(words_of(iface))
+    let id = r.fresh()
+    args.push(version); args.push(id)
+    let _ = r.ask(REGISTRY, 0, args)
+    id
+}
+/// A request that makes one object, whose ID it takes first.
+fn Rig.make(mut r: Rig, object: u32, op: u32, rest: [u32] = []) -> u32 needs { bloodward.wl.Shim, std.os.Libc, std.sys.Stdio } {
+    let args = [r.fresh()].to_vec()
+    for a in rest { args.push(a) }
+    let _ = r.ask(object, op, args)
+    r.at
+}
+/// The server's handle of the newest surface.
+fn Rig.surface(r: Rig) -> bloodward.wl.WlSurface { .{ raw: r.s.surfaces.objects.keys_view()[r.s.surfaces.objects.len() - 1] } }
+/// `object.opcode` of each event, in order.
+fn names(events: Vec<Event>) -> str { std.text.join(events.map { e => "${e.object}.${e.op}" }, " ") }
+
+test "wire: a surface hears of its output and preferred scale by version" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = open()?
+        let (old, new, out) = (r.bind("wl_compositor", 4), r.bind("wl_compositor", 6), r.bind("wl_output", 4))
+        let a = r.make(old, 0); let ha = r.surface()
+        let b = r.make(new, 0); let hb = r.surface()
+        bloodward.wayland.compositor.show_on(mut r.s, ha, [1u64].to_vec())
+        assert names(r.hear()) == "$a.0"
+        bloodward.wayland.compositor.show_on(mut r.s, hb, [1u64].to_vec())
+        let got = r.hear()
+        assert names(got) == "$b.0 $b.2 $b.3" && got[0].args[0] == out && got[1].args[0] == 2
+        bloodward.wayland.compositor.show_on(mut r.s, hb, [1u64].to_vec())
+        assert names(r.hear()) == ""
+        let later = r.fresh()
+        r.at -= 1
+        let id = r.bind("wl_output", 2)
+        assert id == later && bloodward.wayland.output.objects(r.s.outputs, 1).len() == 2
+        r.s.outputs.list[0].scale = 3
+        bloodward.wayland.output.changed(r.s.outputs, 1)
+        assert names(r.hear()) == "$out.0 $out.1 $out.3 $out.2 $id.0 $id.1 $id.3 $id.2"
+        bloodward.wayland.compositor.show_on(mut r.s, hb, [])
+        assert names(r.hear()) == "$b.1 $b.1"
+        assert names(r.ask(b, 1, [0, 1, 0])) == "1.0" // attach with an offset is an error since version 5
+        close(move r)
+    }
+}
+
+test "wire: each wl_pointer gets the scroll events of its version" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = open()?
+        let comp = r.bind("wl_compositor", 6)
+        let (p3, p5, p9) = (r.make(r.bind("wl_seat", 3), 0), r.make(r.bind("wl_seat", 5), 0), r.make(r.bind("wl_seat", 9), 0))
+        let surface = r.make(comp, 0)
+        let h = r.surface()
+        bloodward.wayland.pointer.enter(mut r.s, .Some(h), 1.5, 2.0)
+        let got = r.hear()
+        assert names(got) == "$p3.0 $p5.0 $p5.5 $p9.0 $p9.5"
+        assert got[0].args[1] == surface && got[0].args[2] == 384 && got[0].args[3] == 512
+        bloodward.wayland.pointer.motion(mut r.s, 1, 1.5, 2.0) // it did not move
+        bloodward.wayland.pointer.motion(mut r.s, 2, 2.0, 2.0)
+        bloodward.wayland.pointer.button(mut r.s, 3, 272, .Pressed)
+        bloodward.wayland.pointer.button(mut r.s, 3, 272, .Pressed) // a second mouse
+        bloodward.wayland.pointer.button(mut r.s, 4, 272, .Released)
+        bloodward.wayland.pointer.button(mut r.s, 5, 272, .Released)
+        bloodward.wayland.pointer.frame(mut r.s)
+        assert names(r.hear()) == "$p3.2 $p5.2 $p9.2 $p3.3 $p5.3 $p9.3 $p3.3 $p5.3 $p9.3 $p5.5 $p9.5"
+        let half = bloodward.wayland.pointer.Scroll { axis: .Vertical, value: 7.5, value120: 60, source: .Wheel, direction: .Inverted }
+        bloodward.wayland.pointer.axis(mut r.s, 6, half)
+        bloodward.wayland.pointer.frame(mut r.s)
+        assert names(r.hear()) == "$p9.6 $p9.10 $p9.9 $p9.4 $p9.5" // half a click: version 8 and later only, and no empty frame
+        bloodward.wayland.pointer.axis(mut r.s, 7, half)
+        let whole = r.hear()
+        assert names(whole) == "$p3.4 $p5.6 $p5.8 $p5.4 $p9.6 $p9.10 $p9.9 $p9.4"
+        assert whole[0].args[2] == 15 * 256 && whole[2].args[1] == 1 && whole[6].args[1] == 60
+        bloodward.wayland.pointer.axis(mut r.s, 8, .{ value: 0.0, value120: 0, ..half })
+        assert names(r.hear()) == "$p5.7 $p9.7" // axis_stop
+        // The focused client picks a cursor. Moving its surface moves the hotspot the other way.
+        let image = r.make(comp, 0)
+        let _ = r.ask(p9, 0, [0, image, 4, 5])
+        let _ = r.ask(image, 10, [1, 1])
+        let _ = r.ask(image, 6, [])
+        assert bloodward.wayland.pointer.hotspot(r.s) is .Some((_, x, y)) && x == 3 && y == 4
+        assert names(r.ask(image, 0, [])) == "" && r.s.pointer.cursor == .Hidden
+        // No `leave` can name a dead surface. Each `delete_id` (1.1) waits for the next real event.
+        assert names(r.ask(surface, 0, [])) == "1.1 1.1 $p5.5 $p9.5"
+        assert r.s.pointer.focus is .None && r.s.pointer.cursor == .Default
+        close(move r)
+    }
+}
+
+test "wire: wheel_tilt is a source since version 6, and each pointer hears its source once" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = open()?
+        let comp = r.bind("wl_compositor", 6)
+        let (p5, p6) = (r.make(r.bind("wl_seat", 5), 0), r.make(r.bind("wl_seat", 6), 0))
+        let p9 = r.make(r.bind("wl_seat", 9), 0)
+        let _ = r.make(comp, 0)
+        let h = r.surface()
+        bloodward.wayland.pointer.enter(mut r.s, .Some(h), 1.0, 1.0)
+        let _ = r.hear()
+        let half = bloodward.wayland.pointer.Scroll { axis: .Horizontal, value: 7.5, value120: 60, source: .WheelTilt, direction: .Identical }
+        bloodward.wayland.pointer.axis(mut r.s, 1, half)
+        assert names(r.hear()) == "$p9.6 $p9.10 $p9.9 $p9.4"
+        bloodward.wayland.pointer.axis(mut r.s, 1, half) // the click is whole within one frame
+        let got = r.hear()
+        assert names(got) == "$p5.8 $p5.4 $p6.6 $p6.8 $p6.4 $p9.10 $p9.9 $p9.4" && got[2].args[0] == 3
+        bloodward.wayland.pointer.frame(mut r.s)
+        bloodward.wayland.pointer.frame(mut r.s) // nothing to end
+        assert names(r.hear()) == "$p9.5 $p5.5 $p6.5"
+        bloodward.wayland.pointer.axis(mut r.s, 2, .{ source: .Wheel, value120: 120, ..half })
+        assert names(r.hear()) == "$p5.6 $p5.8 $p5.4 $p6.6 $p6.8 $p6.4 $p9.6 $p9.10 $p9.9 $p9.4"
+        close(move r)
+    }
+}
+
+test "wire: a surface has one role, whichever protocol gives it" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        for (late, toplevel) in [(false, false), (true, false), (true, true)] {
+            for role in 0..3u64 { // a cursor, a drag icon, a subsurface
+                let r = open(late || role > 0)?
+                let (comp, seat, manager) = (r.bind("wl_compositor", 6), r.bind("wl_seat", 9), r.bind("wl_data_device_manager", 3))
+                let (sub, shell) = (r.bind("wl_subcompositor", 1), r.bind("xdg_wm_base", 5))
+                let (pointer, device) = (r.make(seat, 0), r.make(manager, 1, [seat]))
+                let (surface, parent) = (r.make(comp, 0), r.make(comp, 0))
+                // An `xdg_surface` that is gone without a role leaves the surface free, a live one does not.
+                let _ = r.ask(r.make(shell, 2, [surface]), 0, [])
+                let xdg = if late { r.make(shell, 2, [surface]) } else { 0 }
+                if toplevel { let _ = r.make(xdg, 1) }
+                let (giver, code) = [(pointer, bloodward.wl.WL_POINTER_ERROR_ROLE), (device, bloodward.wl.WL_DATA_DEVICE_ERROR_ROLE), (sub, bloodward.wl.WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE)][role]
+                let given = if role == 0 { r.ask(pointer, 0, [0, surface, 0, 0]) } else if role == 1 { r.ask(device, 0, [0, parent, surface, 0]) } else { r.ask(sub, 1, [r.fresh(), surface, parent]) }
+                given.retain { e => e.object != 1 || e.op != 1 } // `delete_id`
+                if late { assert names(given) == "1.0" && given[0].args[0] == giver && given[0].args[1] == code }
+                else {
+                    assert names(given) == ""
+                    let got = r.ask(shell, 2, [r.fresh(), surface]).filter { e => e.object != 1 || e.op != 1 }
+                    assert names(got) == "1.0" && got[0].args[0] == shell && got[0].args[1] == bloodward.wl.XDG_WM_BASE_ERROR_ROLE
+                }
+                close(move r)
+            }
+        }
+    }
+}
+
+test "wire: placing a subsurface by a stranger is an error" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        for op in [2u32, 3] {
+            let r = open(op != 2)?
+            let (comp, sub) = (r.bind("wl_compositor", 6), r.bind("wl_subcompositor", 1))
+            let (root, child, stranger) = (r.make(comp, 0), r.make(comp, 0), r.make(comp, 0))
+            let role = r.make(sub, 1, [child, root])
+            assert names(r.ask(role, op, [root])) == ""
+            let got = r.ask(role, op, [stranger])
+            assert names(got) == "1.0" && got[0].args[0] == role && got[0].args[1] == bloodward.wl.WL_SUBSURFACE_ERROR_BAD_SURFACE
+            close(move r)
+        }
+    }
+}
+
+test "wire: a finger does not outlive its surface or its client" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = open()?
+        let (comp, seat) = (r.bind("wl_compositor", 6), r.bind("wl_seat", 9))
+        bloodward.wayland.seat.set_capabilities(mut r.s, 5)
+        let touch = r.make(seat, 2)
+        let first = r.make(comp, 0); let a = r.surface()
+        let _ = r.make(comp, 0); let b = r.surface()
+        assert bloodward.wayland.touch.down(mut r.s, 1, 0, a, 1.0, 1.0)
+        assert names(r.hear()) == "$touch.0"
+        assert names(r.ask(first, 0, [])) == "1.1 $touch.4"
+        bloodward.wayland.touch.motion(mut r.s, 2, 0, 2.0, 2.0)
+        bloodward.wayland.touch.up(mut r.s, 3, 0)
+        bloodward.wayland.touch.frame(mut r.s)
+        assert names(r.hear()) == "" && r.s.touch.points.is_empty()
+        // The client breaks the protocol, and so is cut off, with a frame still owed.
+        assert bloodward.wayland.touch.down(mut r.s, 4, 0, b, 1.0, 1.0)
+        bloodward.wayland.touch.up(mut r.s, 5, 0)
+        assert bloodward.wayland.touch.down(mut r.s, 6, 1, b, 1.0, 1.0)
+        assert r.s.touch.unframed.len() == 1
+        let _ = r.ask(0xffff, 0, [])
+        let _ = r.hear()
+        assert r.s.surfaces.objects.is_empty()
+        assert r.s.touch.points.is_empty() && r.s.touch.unframed.is_empty()
+        close(move r)
+    }
+}
+test "touch forgets the frame it owes a wl_touch that is gone" {
+    provide { bloodward.wl.Shim } {
+        let s = bloodward.wayland.State.new(false)
+        s.touch.unframed = [7u64, 8].to_vec()
+        bloodward.wayland.touch.gone(mut s, 7)
+        assert s.touch.unframed == [8u64]
+    }
+}
+
+test "wire: a wl_touch hears only of the fingers whose down it got" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = open()?
+        let (comp, seat) = (r.bind("wl_compositor", 6), r.bind("wl_seat", 9))
+        bloodward.wayland.seat.set_capabilities(mut r.s, 5)
+        let old = r.make(seat, 2)
+        let _ = r.make(comp, 0)
+        let h = r.surface()
+        assert bloodward.wayland.touch.down(mut r.s, 1, 0, h, 1.0, 1.0)
+        assert names(r.hear()) == "$old.0"
+        let new = r.make(seat, 2) // within the frame of that `down`
+        bloodward.wayland.touch.frame(mut r.s)
+        bloodward.wayland.touch.motion(mut r.s, 2, 0, 2.0, 1.0)
+        bloodward.wayland.touch.frame(mut r.s)
+        assert names(r.hear()) == "$old.3 $old.2 $old.3"
+        // A second finger is news to both, and the first still is not.
+        assert bloodward.wayland.touch.down(mut r.s, 3, 1, h, 1.0, 1.0)
+        bloodward.wayland.touch.up(mut r.s, 3, 0)
+        bloodward.wayland.touch.frame(mut r.s)
+        assert names(r.hear()) == "$old.0 $new.0 $old.1 $old.3 $new.3"
+        // Without the older object, the finger goes on for the newer one.
+        let _ = r.ask(old, 0, [])
+        bloodward.wayland.touch.motion(mut r.s, 4, 1, 2.0, 1.0)
+        bloodward.wayland.touch.frame(mut r.s)
+        assert names(r.hear().filter { e => e.object != 1 }) == "$new.2 $new.3"
+        let newest = r.make(seat, 2)
+        bloodward.wayland.touch.cancel(mut r.s, 1)
+        assert names(r.hear().filter { e => e.object != 1 }) == "$new.4" && newest != new
+        close(move r)
+    }
+}
+
+test "wire: touch goes to the surface it began on, and cancel ends all of a client's" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = open()?
+        let (comp, seat) = (r.bind("wl_compositor", 6), r.bind("wl_seat", 9))
+        bloodward.wayland.seat.set_capabilities(mut r.s, 5)
+        assert names(r.hear()) == "$seat.0"
+        let touch = r.make(seat, 2)
+        let _ = r.make(comp, 0)
+        let h = r.surface()
+        assert bloodward.wayland.touch.down(mut r.s, 1, 0, h, 1.0, 1.0)
+        assert bloodward.wayland.touch.down(mut r.s, 1, 1, h, 2.0, 1.0)
+        bloodward.wayland.touch.frame(mut r.s)
+        bloodward.wayland.touch.motion(mut r.s, 2, 1, 3.0, 1.0)
+        bloodward.wayland.touch.up(mut r.s, 3, 0)
+        bloodward.wayland.touch.frame(mut r.s)
+        bloodward.wayland.touch.frame(mut r.s) // nothing to end
+        assert names(r.hear()) == "$touch.0 $touch.0 $touch.3 $touch.2 $touch.1 $touch.3"
+        bloodward.wayland.touch.cancel(mut r.s, 1)
+        bloodward.wayland.touch.up(mut r.s, 4, 1)
+        assert names(r.hear()) == "$touch.4"
+        close(move r)
+    }
+}
+
+/// Surface `h` has the keyboard and the pointer, with a button down, and only then may the session
+/// lock. Returns the serial of the press.
+fn Rig.press_then(mut r: Rig, h: bloodward.wl.WlSurface, phase: bloodward.wayland.LockPhase) -> u32 needs { bloodward.wl.Shim, std.os.Libc, std.sys.Stdio } {
+    r.s.lock_gate.phase = .Open
+    let _ = bloodward.wayland.seat.focus(mut r.s, .None)
+    bloodward.wayland.pointer.enter(mut r.s, .None, 0.0, 0.0)
+    let _ = bloodward.wayland.seat.focus(mut r.s, .Some(h))
+    bloodward.wayland.pointer.enter(mut r.s, .Some(h), 1.0, 1.0)
+    bloodward.wayland.pointer.button(mut r.s, 1, 272, .Pressed)
+    let got = r.hear()
+    r.s.lock_gate.phase = phase
+    got[got.len() - 1].args[0]
+}
+/// Makes an object, and answers whether it got event `op` at once.
+fn Rig.greets(mut r: Rig, object: u32, request: u32, rest: [u32], op: u32) -> bool needs { bloodward.wl.Shim, std.os.Libc, std.sys.Stdio } {
+    let id = r.fresh()
+    let args = [id].to_vec()
+    for a in rest { args.push(a) }
+    r.ask(object, request, args).any({ e => e.object == id && e.op == op })
+}
+
+test "wire: lock_focus holds for everything that used a focus from before the lock" {
+    provide { bloodward.wl.Shim, bloodward.wayland.xkb.Xkb, std.os.Libc, std.sys.Host } {
+        for (phase, free) in [(bloodward.wayland.LockPhase.Open, true), (.Arming, false), (.Locked, false), (.Abandoned, false)] {
+            let r = open(!free)?
+            let (comp, seat, manager) = (r.bind("wl_compositor", 6), r.bind("wl_seat", 9), r.bind("wl_data_device_manager", 3))
+            r.s.seat.keymap = bloodward.wayland.xkb.default_keymap()
+            let .Some(keymap) = r.s.seat.keymap else { assert false; return }
+            bloodward.wayland.seat.set_capabilities(mut r.s, 7)
+            let (pointer, device) = (r.make(seat, 0), r.make(manager, 1, [seat]))
+            let (first, second, dragged) = (r.make(manager, 0), r.make(manager, 0), r.make(manager, 0))
+            let _ = r.ask(first, 0, words_of("text/plain"))
+            let image = r.make(comp, 0)
+            let surface = r.make(comp, 0)
+            let h = r.surface()
+            let client = r.s.surfaces.objects.values_view()[0].client
+            let early = r.press_then(h, .Open)
+            assert offer_in(r.ask(device, 1, [first, early]), device) != 0
+            // New input objects hear of the focus, and a new data device of the selection.
+            let _ = r.press_then(h, phase)
+            assert r.greets(seat, 0, [], 0) == free && r.s.pointer.focus.is_some() == free
+            let _ = r.press_then(h, phase)
+            assert r.greets(seat, 1, [], 1) == free && r.s.seat.focus.is_some() == free
+            let _ = r.press_then(h, phase)
+            assert r.greets(manager, 1, [seat], 5) == free
+            let _ = r.press_then(h, .Open)
+            let touch = r.make(seat, 2)
+            assert bloodward.wayland.touch.down(mut r.s, 1, 0, h, 1.0, 1.0)
+            r.s.lock_gate.phase = phase
+            let finger = r.make(seat, 2)
+            bloodward.wayland.touch.motion(mut r.s, 2, 0, 2.0, 2.0)
+            let moved = r.hear()
+            assert moved.any({ e => e.object == touch && e.op == 2 }) == free
+            assert !moved.any({ e => e.object == finger }) // it never saw this finger go down
+            // The cursor.
+            let _ = r.press_then(h, phase)
+            let _ = r.ask(pointer, 0, [0, image, 0, 0])
+            assert (r.s.pointer.cursor is .Image { .. }) == free
+            // An offer from before the lock. This skips the socket, which would have to carry the fd.
+            let _ = r.press_then(h, phase)
+            let held = r.s.data.offers.keys_view()[0]
+            bloodward.wayland.data_device.on_offer(mut r.s, client, .{ raw: held }, .Receive { mime_type: "text/plain", fd: bloodward.wayland.xkb.Xkb.memfd_create(c"receive", 1)? })
+            assert r.hear().any({ e => e.object == first && e.op == 1 }) == free
+            // A new selection, and the end of one.
+            let serial = r.press_then(h, phase)
+            assert (offer_in(r.ask(device, 1, [second, serial]), device) != 0) == free
+            let _ = r.press_then(h, phase)
+            assert r.ask(second, 1, []).any({ e => e.object == device && e.op == 5 }) == free
+            // A drag from a press before the lock.
+            let press = r.press_then(h, phase)
+            let begun = r.ask(device, 0, [dragged, surface, 0, press])
+            assert r.s.data.drag.is_some() == free && begun.any({ e => e.object == dragged && e.op == 2 }) != free
+            close(move r)
+            std.os.close_quiet(std.os.from_raw(keymap.fd))
+        }
+    }
+}
+
+/// The ID that a `wl_data_device.data_offer` event gives the new offer.
+fn offer_in(events: Vec<Event>, device: u32) -> u32 { for e in events { if e.object == device && e.op == 0 { return e.args[0] } }; 0 }
+
+test "wire: a selection needs a serial the client was given, and follows the focus" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = open()?
+        let (comp, seat, manager) = (r.bind("wl_compositor", 6), r.bind("wl_seat", 9), r.bind("wl_data_device_manager", 3))
+        let device = r.make(manager, 1, [seat])
+        let (first, second) = (r.make(manager, 0), r.make(manager, 0))
+        let _ = r.ask(first, 0, words_of("text/plain"))
+        let _ = r.make(comp, 0)
+        let h = r.surface()
+        assert bloodward.wayland.seat.focus(mut r.s, .Some(h)) == .Moved
+        let got = r.hear()
+        assert names(got) == "$device.5" && got[0].args[0] == 0 // no selection yet
+        assert names(r.ask(device, 1, [first, 0xffff])) == "" // made up
+        let serial = r.s.seat.serial_for(r.s.surfaces.objects.values_view()[0].client)
+        let set = r.ask(device, 1, [first, serial])
+        let offer = offer_in(set, device)
+        assert names(set) == "$device.0 $offer.0 $device.5" && set[2].args[0] == offer
+        let newer = r.ask(device, 1, [second, serial])
+        assert offer_in(newer, device) != offer && newer.any({ e => e.object == first && e.op == 2 }) // `first` is cancelled
+        let cleared = r.ask(second, 1, [])
+        assert cleared.any({ e => e.object == device && e.op == 5 && e.args[0] == 0 })
+        close(move r)
+    }
+}
+
+test "wire: a drag offers, settles on an action, drops and finishes" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = open()?
+        let (comp, seat, manager) = (r.bind("wl_compositor", 6), r.bind("wl_seat", 9), r.bind("wl_data_device_manager", 3))
+        let (pointer, device) = (r.make(seat, 0), r.make(manager, 1, [seat]))
+        let (stale, source) = (r.make(manager, 0), r.make(manager, 0))
+        let _ = r.ask(source, 0, words_of("text/plain"))
+        let _ = r.ask(source, 2, [3])
+        let surface = r.make(comp, 0)
+        let h = r.surface()
+        bloodward.wayland.pointer.enter(mut r.s, .Some(h), 1.0, 1.0)
+        bloodward.wayland.pointer.button(mut r.s, 1, 272, .Pressed)
+        let pressed = r.hear()
+        let serial = pressed[pressed.len() - 1].args[0]
+        assert names(r.ask(device, 0, [stale, surface, 0, serial - 1])) == "$stale.2" // cancelled: no press had this serial
+        assert names(r.ask(device, 0, [source, surface, 0, serial])) == "$pointer.1 $pointer.5"
+        bloodward.wayland.pointer.enter(mut r.s, .Some(h), 2.0, 2.0)
+        bloodward.wayland.pointer.motion(mut r.s, 2, 3.0, 3.0)
+        let over = r.hear()
+        let offer = offer_in(over, device)
+        assert names(over) == "$device.0 $offer.0 $offer.1 $device.1 $device.3" && over[2].args[0] == 3
+        let accept = [0u32].to_vec()
+        accept.append_move(words_of("text/plain"))
+        assert names(r.ask(offer, 0, accept)) == "$source.0"
+        let agreed = r.ask(offer, 4, [3, 2])
+        assert names(agreed) == "$source.5 $offer.2" && agreed[0].args[0] == 2
+        bloodward.wayland.pointer.button(mut r.s, 3, 272, .Released)
+        assert names(r.hear()) == "$device.4 $source.3 $device.2"
+        assert r.s.data.drag is .None
+        assert names(r.ask(offer, 3, [])) == "$source.4"
+        assert names(r.ask(offer, 2, [])) == "" && r.s.data.offers.is_empty()
+        close(move r)
+    }
+}
+
+test "wire: a finger drags without disturbing the pointer, and a cancel ends it" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = open()?
+        let (comp, seat, manager) = (r.bind("wl_compositor", 6), r.bind("wl_seat", 9), r.bind("wl_data_device_manager", 3))
+        bloodward.wayland.seat.set_capabilities(mut r.s, 5)
+        let (pointer, touch) = (r.make(seat, 0), r.make(seat, 2))
+        let (device, source) = (r.make(manager, 1, [seat]), r.make(manager, 0))
+        let surface = r.make(comp, 0)
+        let h = r.surface()
+        assert bloodward.wayland.touch.down(mut r.s, 1, 7, h, 1.0, 1.0)
+        let down = r.hear()
+        let begun = r.ask(device, 0, [source, surface, 0, down[0].args[0]])
+        let offer = offer_in(begun, device)
+        assert names(begun) == "$device.0 $offer.1 $device.1" // it is over its origin at once
+        bloodward.wayland.touch.motion(mut r.s, 2, 7, 3.0, 3.0)
+        bloodward.wayland.pointer.enter(mut r.s, .Some(h), 2.0, 2.0)
+        assert names(r.hear()) == "$device.3 $pointer.0 $pointer.5"
+        bloodward.wayland.touch.cancel(mut r.s, 7)
+        assert names(r.hear()) == "$touch.4 $device.2 $source.2"
+        close(move r)
+    }
+}
+
+test "wire: a drag that nobody accepts is cancelled" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = open()?
+        let (comp, seat, manager) = (r.bind("wl_compositor", 6), r.bind("wl_seat", 9), r.bind("wl_data_device_manager", 3))
+        let (device, source) = (r.make(manager, 1, [seat]), r.make(manager, 0))
+        let _ = r.make(seat, 0)
+        let surface = r.make(comp, 0)
+        let h = r.surface()
+        bloodward.wayland.pointer.enter(mut r.s, .Some(h), 1.0, 1.0)
+        bloodward.wayland.pointer.button(mut r.s, 1, 272, .Pressed)
+        let pressed = r.hear()
+        let _ = r.ask(device, 0, [source, surface, 0, pressed[pressed.len() - 1].args[0]])
+        bloodward.wayland.pointer.enter(mut r.s, .Some(h), 2.0, 2.0)
+        let offer = offer_in(r.hear(), device)
+        bloodward.wayland.pointer.button(mut r.s, 3, 272, .Released)
+        assert names(r.hear()) == "$device.2 $source.2"
+        assert r.s.data.drag is .None && r.s.data.offers.is_empty()
+        assert names(r.ask(offer, 3, [])) == "" // the offer is inert now, so this is no error
+        close(move r)
+    }
+}
+
+test "wire: each offer of a drag settles for itself" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        for early in [true, false] {
+            let r = open(!early)?
+            let (comp, seat, manager) = (r.bind("wl_compositor", 6), r.bind("wl_seat", 9), r.bind("wl_data_device_manager", 3))
+            let (one, two, source) = (r.make(manager, 1, [seat]), r.make(manager, 1, [seat]), r.make(manager, 0))
+            let _ = r.make(seat, 0)
+            let _ = r.ask(source, 2, [3])
+            let surface = r.make(comp, 0)
+            let h = r.surface()
+            let serial = r.press_then(h, .Open)
+            let _ = r.ask(one, 0, [source, surface, 0, serial])
+            bloodward.wayland.pointer.enter(mut r.s, .Some(h), 2.0, 2.0)
+            let over = r.hear()
+            let (taken, other) = (offer_in(over, one), offer_in(over, two))
+            let accept = [0u32].to_vec()
+            accept.append_move(words_of("text/plain"))
+            let _ = r.ask(taken, 0, accept)
+            let _ = r.ask(taken, 4, [2, 2]) // move
+            let _ = r.ask(other, 4, [1, 1]) // copy, but it accepts nothing
+            let _ = r.ask(other, 0, [0, 0])
+            if early { assert !r.ask(other, 2, []).any({ e => e.object == source }) }
+            bloodward.wayland.pointer.button(mut r.s, 3, 272, .Released)
+            // The source last heard of `other`'s copy, so it is told of the move that won.
+            let dropped = r.hear().filter { e => e.object != 1 }
+            assert names(dropped) == "$source.5 $one.4 $source.3 $one.2 $two.2" && dropped[0].args[0] == 2
+            assert r.s.data.offers.len() == 1 // `other` is inert, if it is still there
+            if !early { assert !r.ask(other, 2, []).any({ e => e.object == source }) }
+            assert names(r.ask(taken, 3, []).filter { e => e.object != 1 }) == "$source.4"
+            close(move r)
+        }
+    }
+}
+
+test "wire: a drag drops on one device, however many agreed" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        for loser_first in [true, false] {
+            let r = open(!loser_first)?
+            let (comp, seat, manager) = (r.bind("wl_compositor", 6), r.bind("wl_seat", 9), r.bind("wl_data_device_manager", 3))
+            let (one, two, source) = (r.make(manager, 1, [seat]), r.make(manager, 1, [seat]), r.make(manager, 0))
+            let _ = r.make(seat, 0)
+            let _ = r.ask(source, 2, [3])
+            let surface = r.make(comp, 0)
+            let h = r.surface()
+            let serial = r.press_then(h, .Open)
+            let _ = r.ask(one, 0, [source, surface, 0, serial])
+            bloodward.wayland.pointer.enter(mut r.s, .Some(h), 2.0, 2.0)
+            let over = r.hear()
+            let (won, lost) = (offer_in(over, one), offer_in(over, two))
+            for (offer, action) in [(won, 2u32), (lost, 1)] { // move, then copy
+                let accept = [0u32].to_vec()
+                accept.append_move(words_of("text/plain"))
+                let _ = r.ask(offer, 0, accept)
+                assert names(r.ask(offer, 4, [action, action])) == "$source.5 $offer.2"
+            }
+            bloodward.wayland.pointer.button(mut r.s, 3, 272, .Released)
+            let dropped = r.hear()
+            assert names(dropped) == "$source.5 $one.4 $source.3 $one.2 $two.2" && dropped[0].args[0] == 2
+            assert r.s.data.offers.len() == 1
+            // The offer that lost is inert: it can neither change the action nor finish the drag.
+            let after = if loser_first { [lost, won] } else { [won, lost] }
+            for offer in after {
+                let told = if offer == won { "$source.4" } else { "" }
+                if offer == lost { assert names(r.ask(offer, 4, [1, 1])) == "" }
+                assert names(r.ask(offer, 3, [])) == told
+                assert !r.ask(offer, 2, []).any({ e => e.object == source })
+            }
+            close(move r)
+        }
+    }
+}
+
+test "wire: a target older than version 3 may drop without accepting" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        for version in [1u32, 2] {
+            let r = open(version != 1)?
+            let (comp, seat) = (r.bind("wl_compositor", 6), r.bind("wl_seat", 9))
+            let (new, old) = (r.bind("wl_data_device_manager", 3), r.bind("wl_data_device_manager", version))
+            let (device, source) = (r.make(old, 1, [seat]), r.make(new, 0))
+            let _ = r.make(seat, 0)
+            let _ = r.ask(source, 2, [3])
+            let surface = r.make(comp, 0)
+            let h = r.surface()
+            let serial = r.press_then(h, .Open)
+            let _ = r.ask(device, 0, [source, surface, 0, serial])
+            bloodward.wayland.pointer.enter(mut r.s, .Some(h), 2.0, 2.0)
+            let over = r.hear()
+            let offer = offer_in(over, device)
+            assert names(over) == "$device.0 $source.5 $device.1" && over[1].args[0] == 1 // such a target copies
+            bloodward.wayland.pointer.button(mut r.s, 3, 272, .Released)
+            assert names(r.hear()) == "$device.4 $source.3 $device.2"
+            assert names(r.ask(offer, 2, []).filter { e => e.object != 1 }) == "$source.4"
+            close(move r)
+        }
+    }
+}
+
+test "wire: only the button whose press is named can start a drag" {
+    provide { bloodward.wl.Shim, std.os.Libc, std.sys.Host } {
+        let r = open()?
+        let (comp, seat, manager) = (r.bind("wl_compositor", 6), r.bind("wl_seat", 9), r.bind("wl_data_device_manager", 3))
+        let (device, source) = (r.make(manager, 1, [seat]), r.make(manager, 0))
+        let _ = r.make(seat, 0)
+        let surface = r.make(comp, 0)
+        let h = r.surface()
+        let serial = r.press_then(h, .Open)
+        bloodward.wayland.pointer.button(mut r.s, 2, 273, .Pressed)
+        bloodward.wayland.pointer.button(mut r.s, 3, 272, .Released)
+        let _ = r.hear()
+        assert names(r.ask(device, 0, [source, surface, 0, serial])) == "$source.2" && r.s.data.drag is .None
+        close(move r)
+    }
+}

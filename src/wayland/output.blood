@@ -1,5 +1,7 @@
 namespace bloodward.wayland.output
 
+fn no_size() -> (i32, i32) { (0, 0) }
+
 pub struct Output {
     /// Also the token of its global, so a bind can find it again.
     pub number: u64
@@ -12,6 +14,11 @@ pub struct Output {
     /// Make, model and serial, which is what a config may name it by. Headless outputs have none.
     /// ref: sway/config/output.c:output_get_identifier
     pub identifier: str = "Unknown Unknown Unknown"
+    pub make: str = "Unknown"
+    pub model: str = "Unknown"
+    pub physical_mm: (i32, i32) = no_size()
+    /// A `wl_output.transform` value.
+    pub transform: i32 = 0
 }
 
 pub struct State {
@@ -35,18 +42,57 @@ pub fn advertise(mut s: bloodward.wayland.State, move o: Output) needs { bloodwa
     s.outputs.list.push(move o)
 }
 
+/// What `bind` and `changed` both say. The shim drops the events that an older version lacks.
+/// Sway always reports the position as (0, 0); xdg-output has the real one.
+/// ref: wlroots/types/output/output.c:send_geometry
+priv fn Output.describe(o: Output, me: bloodward.wl.WlOutput) needs { bloodward.wl.Shim } {
+    me.send_geometry(0, 0, o.physical_mm.0, o.physical_mm.1, bloodward.wl.WL_OUTPUT_SUBPIXEL_UNKNOWN.to_i32(), o.make, o.model, o.transform)
+    me.send_mode(bloodward.wl.WL_OUTPUT_MODE_CURRENT, o.width, o.height, o.refresh_mhz)
+    me.send_scale(o.scale)
+}
+
 /// ref: wlroots/types/output/output.c:output_bind
 pub fn bind(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlOutput, token: u64) needs { bloodward.wl.Shim } {
     for o in s.outputs.list {
         if o.number != token { continue }
         s.outputs.bound.insert(me.raw, token)
-        me.send_geometry(0, 0, 0, 0, bloodward.wl.WL_OUTPUT_SUBPIXEL_UNKNOWN.to_i32(), "Unknown", "Unknown", bloodward.wl.WL_OUTPUT_TRANSFORM_NORMAL.to_i32())
-        me.send_mode(bloodward.wl.WL_OUTPUT_MODE_CURRENT, o.width, o.height, o.refresh_mhz)
-        me.send_scale(o.scale)
+        o.describe(me)
         me.send_name(o.name)
         me.send_description(o.description)
         me.send_done()
     }
+    bloodward.wayland.compositor.output_bound(s.surfaces, token, me)
+}
+
+/// Repeats an output whose mode, scale or transform changed to every client that bound it.
+pub fn changed(s: State, number: u64) needs { bloodward.wl.Shim } {
+    for o in s.list { if o.number == number { for me in objects(s, number) { o.describe(me); me.send_done() } } }
+}
+
+/// Takes an output away. Clients keep their `wl_output`, which no longer names anything.
+pub fn withdraw(mut s: bloodward.wayland.State, number: u64) needs { bloodward.wl.Shim } {
+    bloodward.wl.Shim.global_remove(number)
+    s.outputs.list.retain { o => o.number != number }
+    bloodward.wayland.compositor.output_gone(mut s.surfaces, number)
+}
+
+/// Every `wl_output` that stands for an output, whichever client it belongs to.
+pub fn objects(s: State, number: u64) -> Vec<bloodward.wl.WlOutput> {
+    let out: Vec<bloodward.wl.WlOutput> = []
+    s.bound.for_each(|raw, n| if n == number { out.push(.{ raw }) })
+    out
+}
+
+/// What suits a surface on all of `numbers`: the largest scale, and the transform of the first.
+pub fn preferred(s: State, numbers: Vec<u64>) -> Option<bloodward.wayland.compositor.Preferred> {
+    let best: Option<bloodward.wayland.compositor.Preferred> = .None
+    for n in numbers {
+        for o in s.list {
+            if o.number != n { continue }
+            best = if best is .Some(b) { .Some(.{ scale: std.num.max(b.scale, o.scale), transform: b.transform }) } else { .Some(.{ scale: o.scale, transform: o.transform }) }
+        }
+    }
+    best
 }
 
 pub fn on_output(mut s: bloodward.wayland.State, client: u64, me: bloodward.wl.WlOutput, move req: bloodward.wl.WlOutputRequest) needs { bloodward.wl.Shim } {

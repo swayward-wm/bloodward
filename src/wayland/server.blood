@@ -10,6 +10,8 @@ pub struct State {
     pub shm: shm.State
     pub data: data_device.State
     pub seat: seat.State
+    pub pointer: pointer.State
+    pub touch: touch.State
     pub outputs: output.State
     pub shell: bloodward.protocols.xdg_shell.State
     pub popups: bloodward.protocols.xdg_popup.State
@@ -42,7 +44,7 @@ pub fn State.new(trace: bool) -> State {
     State {
         trace, dead: Set.new<u64>()
         surfaces: compositor.State.new(), subsurfaces: subcompositor.State.new(), shm: shm.State.new()
-        data: data_device.State.new(), seat: seat.State.new(), outputs: output.State.new()
+        data: data_device.State.new(), seat: seat.State.new(), pointer: pointer.State.new(), touch: touch.State.new(), outputs: output.State.new()
         shell: bloodward.protocols.xdg_shell.State.new(), popups: bloodward.protocols.xdg_popup.State.new()
         toplevels: bloodward.protocols.foreign_toplevel.State.new()
         lock_gate: LockGate.new()
@@ -130,6 +132,7 @@ pub fn handle(mut s: State, e: bloodward.ffi.Event, batch: bloodward.ffi.Batch) 
         gone(mut s, e.iface, e.target)
     } else if e.kind == bloodward.ffi.EV_CLIENT_GONE {
         let _ = s.dead.remove(e.client)
+        seat.client_gone(mut s, e.client)
     } else if s.dead.contains(e.client) {
         if e.kind == bloodward.ffi.EV_REQUEST { bloodward.wl.close_fds(e.iface, e.op, a) }
     } else if e.kind == bloodward.ffi.EV_BIND {
@@ -243,7 +246,7 @@ priv fn request(mut s: State, e: bloodward.ffi.Event, a: [u64], b: [u8]) needs {
     }
 }
 
-priv fn gone(mut s: State, iface: u32, raw: u64) needs { bloodward.wl.Shim } {
+priv fn gone(mut s: State, iface: u32, raw: u64) needs { bloodward.wl.Shim, std.os.Libc } {
     match iface {
         bloodward.wl.WL_COMPOSITOR | bloodward.wl.WL_SURFACE | bloodward.wl.WL_REGION => compositor.gone(mut s, iface, raw),
         bloodward.wl.WL_SUBCOMPOSITOR | bloodward.wl.WL_SUBSURFACE => subcompositor.gone(mut s, iface, raw),
